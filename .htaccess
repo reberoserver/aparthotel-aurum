@@ -1,0 +1,22 @@
+# DO NOT REMOVE. CLOUDLINUX PASSENGER CONFIGURATION BEGIN
+PassengerAppRoot "/home/newsycpt/staging.aparthotel.space"
+PassengerBaseURI "/"
+PassengerNodejs "/home/newsycpt/nodevenv/staging.aparthotel.space/20/bin/node"
+PassengerAppType node
+PassengerStartupFile app.js
+# DO NOT REMOVE. CLOUDLINUX PASSENGER CONFIGURATION END
+
+# AURUM STAGING SECURITY RULES
+<IfModule mod_rewrite.c>
+RewriteEngine On
+
+# Block hidden files and directories, except .well-known
+RewriteRule (^|/)\.(?!well-known(?:/|$)) - [F,L,NC]
+
+# Block internal application directories
+RewriteRule (^|/)(\.git|db|backup|backups|data|logs|dist-server|node_modules|src|tests?)(/|$) - [F,L,NC]
+
+# Block application files, documentation, archives and database dumps
+RewriteRule (^|/)(app\.js|package(-lock)?\.json|DEPLOYMENT_CPANEL\.md|.*\.(sql|sqlite|db|log|bak|old|orig|swp|zip|gz|tar|md))$ - [F,L,NC]
+</IfModule>
+# END AURUM STAGING SECURITY RULES

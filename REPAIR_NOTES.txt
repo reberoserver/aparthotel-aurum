@@ -1,0 +1,29 @@
+AURUM v1.3.1 — V15 MariaDB 11.4 compatibility repair
+
+SCOPE
+- Replace only db/migrations/015_wallet_membership_checkout.sql
+- Replace only db/MIGRATION_CHECKSUMS.sha256
+- Target: staging.aparthotel.space / newsycpt_paidstaged ONLY
+
+WHY
+MariaDB 11.4 rejects ADD CONSTRAINT IF NOT EXISTS. The original V15 migration
+had already completed its first four statements in staging but failed while
+adding wallet foreign keys. V15 was not recorded in schema_migrations.
+
+REPAIR
+The two wallet foreign keys are now added through conditional prepared DDL
+using information_schema. This is retry-safe if one constraint was created
+before a later failure. Existing columns/indexes remain guarded by their
+original IF NOT EXISTS clauses. No tables or records are dropped or truncated.
+
+IMPORTANT
+1. Back up the two existing files in the staging document root before replacing.
+2. Extract this archive into /home/newsycpt/staging.aparthotel.space, preserving
+   the db/ folder structure and allowing overwrite of the two named files only.
+3. Run `node migrate.js --status` and confirm the target is newsycpt_paidstaged,
+   V15-V20 are pending, and there are no checksum mismatches.
+4. Run `node migrate.js --dry-run`; do not apply if it reports any checksum error.
+5. Apply only after the status and dry-run checks pass.
+
+DO NOT install this patch in production. Do not run it against newsycpt_paid.
+The archive does not contain application code, credentials, or database data.

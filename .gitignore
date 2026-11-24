@@ -1,0 +1,37 @@
+# Environment files and credentials
+.env
+.env.*
+!.env.example
+.env.example
+
+# Dependencies and runtime files
+node_modules/
+*.log
+tmp/
+backup/
+data/
+*.zip
+
+# Local databases and exports
+*.sqlite
+*.sqlite3
+*.db
+
+# Temporary and backup copies
+*.bak
+*.before-*
+*.pre-validation.bak
+.htaccess.before-*
+
+# Hosting-generated certificate validation files
+.well-known/pki-validation/
+
+# Operating system files
+.DS_Store
+__pycache__/
+*.pyc
+
+# SQL files are excluded by default; application migrations are source code
+*.sql
+!db/migrations/
+!db/migrations/*.sql
