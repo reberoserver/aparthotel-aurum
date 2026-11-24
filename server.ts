@@ -1,0 +1,480 @@
+import express, { Request, Response, NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import { db, initSqliteDevDatabase } from './src/server/db.ts';
+import { mysqlDb, MigrationExecutionError } from './src/server/dbMysql.ts';
+import { seedInitialData } from './src/server/seed.ts';
+import { apiRouter } from './src/server/routes.ts';
+import { APP_VERSION, APP_RELEASE_DATE, LATEST_MIGRATION_VERSION } from './src/version.ts';
+
+function resolveAppPath(...segments: string[]): string {
+  const candidates = [
+    path.resolve(process.cwd(), ...segments),
+    ...(typeof __dirname !== 'undefined'
+      ? [
+          path.resolve(__dirname, '..', ...segments),
+          path.resolve(__dirname, ...segments),
+        ]
+      : []),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+const envPath = resolveAppPath('.env');
+if (fs.existsSync(envPath)) {
+  dotenv.config({ path: envPath });
+} else {
+  dotenv.config();
+}
+
+type MigrationCliAction = 'status' | 'dry-run' | 'apply';
+
+function resolveMigrationCliAction(): MigrationCliAction | null {
+  const args = new Set(process.argv.slice(2));
+  if (args.has('--migrate-status')) return 'status';
+  if (args.has('--migrate-dry-run')) return 'dry-run';
+  if (args.has('--migrate')) return 'apply';
+
+  const envAction = (process.env.AURUM_MIGRATE_ACTION || '').trim().toLowerCase();
+  if (envAction === 'status' || envAction === 'dry-run' || envAction === 'apply') {
+    return envAction;
+  }
+  return null;
+}
+
+async function runControlledMigrationCli(action: MigrationCliAction): Promise<void> {
+  const explicitDriver = (process.env.DATABASE_DRIVER || '').trim().toLowerCase();
+  if (explicitDriver === 'sqlite') {
+    console.error(
+      JSON.stringify(
+        {
+          success: false,
+          mode: action,
+          error: 'Controlled SQL migrations apply to MySQL/MariaDB only (DATABASE_DRIVER is set to sqlite).',
+        },
+        null,
+        2
+      )
+    );
+    process.exit(1);
+  }
+
+  let connected = false;
+  try {
+    connected = await mysqlDb.connect();
+    if (!connected) {
+      console.error(
+        JSON.stringify(
+          {
+            success: false,
+            mode: action,
+            error: 'Unable to connect to MySQL/MariaDB. Verify MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER, and MYSQL_PASSWORD in .env.',
+          },
+          null,
+          2
+        )
+      );
+      process.exit(1);
+    }
+
+    if (action === 'status') {
+      const verification = await mysqlDb.verifyMigrationState();
+      console.log(
+        JSON.stringify(
+          {
+            success: verification.canSafelyMigrate,
+            mode: 'status',
+            ...verification,
+          },
+          null,
+          2
+        )
+      );
+      if (!verification.canSafelyMigrate) {
+        process.exit(2);
+      }
+      return;
+    }
+
+    const dryRun = action === 'dry-run';
+    const allowPartialResume =
+      process.argv.includes('--resume-partial') || process.env.AURUM_MIGRATE_RESUME_PARTIAL === 'true';
+    const result = await mysqlDb.runSchemaMigration({ dryRun, allowPartialResume });
+    console.log(
+      JSON.stringify(
+        {
+          mode: action,
+          ...result,
+        },
+        null,
+        2
+      )
+    );
+  } catch (err: any) {
+    if (err instanceof MigrationExecutionError) {
+      console.error(
+        JSON.stringify(
+          {
+            success: false,
+            mode: action,
+            failure: err.details,
+          },
+          null,
+          2
+        )
+      );
+    } else {
+      console.error(
+        JSON.stringify(
+          {
+            success: false,
+            mode: action,
+            error: err?.message || String(err),
+          },
+          null,
+          2
+        )
+      );
+    }
+    process.exit(1);
+  } finally {
+    if (connected) {
+      await mysqlDb.close();
+    }
+  }
+}
+
+async function startServer() {
+  const migrationCliAction = resolveMigrationCliAction();
+  if (migrationCliAction) {
+    await runControlledMigrationCli(migrationCliAction);
+    return;
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const explicitDriver = (process.env.DATABASE_DRIVER || '').trim().toLowerCase();
+  const hasMysqlConfig = Boolean(process.env.MYSQL_DATABASE && process.env.MYSQL_USER);
+  const driver =
+    explicitDriver === 'mysql' || explicitDriver === 'sqlite'
+      ? explicitDriver
+      : isProd && hasMysqlConfig
+        ? 'mysql'
+        : 'sqlite';
+
+  console.log(`[AURUM] Starting Platform Server (Environment: ${isProd ? 'PRODUCTION' : 'DEVELOPMENT'})...`);
+  console.log(`[AURUM] Configured Database Driver: ${driver.toUpperCase()}`);
+
+  if (driver === 'mysql') {
+    console.log('[AURUM] Initializing MySQL/MariaDB Database Connection...');
+    const connected = await mysqlDb.connect();
+
+    if (!connected && isProd) {
+      console.error('[AURUM-FATAL] PRODUCTION REFUSED TO START: MySQL/MariaDB database is required and cannot be reached.');
+      console.error('[AURUM-FATAL] In production with DATABASE_DRIVER=mysql, AURUM strictly prohibits fallback to SQLite.');
+      process.exit(1);
+    }
+
+    if (connected) {
+      const autoMigrateOnStartup = process.env.AUTO_MIGRATE_ON_STARTUP === 'true';
+      if (isProd && !autoMigrateOnStartup) {
+        console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production Guard)...');
+        const verification = await mysqlDb.verifyMigrationState();
+        if (verification.checksumMismatches.length > 0) {
+          console.error(
+            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`
+          );
+          await mysqlDb.close();
+          process.exit(1);
+        }
+        if (verification.missingFiles.length > 0) {
+          console.error(
+            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Required migration files missing: ${verification.missingFiles.join(', ')}`
+          );
+          await mysqlDb.close();
+          process.exit(1);
+        }
+        if (verification.partialMigrations.length > 0) {
+          console.error(
+            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Incomplete or failed migration run(s) detected: ${JSON.stringify(verification.partialMigrations)}. ` +
+              'Inspect database schema state with "node migrate.js --status" and recover or restore backup before restarting.'
+          );
+          await mysqlDb.close();
+          process.exit(1);
+        }
+        if (!verification.schemaMigrationsTableExists || verification.pendingVersions.length > 0) {
+          console.error(
+            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Database schema is not at target version (${verification.latestTargetVersion}). ` +
+              `Pending migrations: ${verification.pendingVersions.join(', ') || 'schema_migrations table missing'}. ` +
+              'Production startup never runs unexpected DDL automatically unless AUTO_MIGRATE_ON_STARTUP=true. ' +
+              'Execute "node migrate.js --status" followed by "node migrate.js --apply" during your controlled maintenance window.'
+          );
+          await mysqlDb.close();
+          process.exit(1);
+        }
+        console.log(
+          `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
+        );
+      } else {
+        if (isProd && autoMigrateOnStartup) {
+          console.warn('[AURUM-WARN] AUTO_MIGRATE_ON_STARTUP=true enabled; executing controlled schema migration during startup...');
+        } else {
+          console.log('[AURUM] Executing MySQL/MariaDB Schema Migration & Version Check...');
+        }
+        const migrationRes = await mysqlDb.runSchemaMigration();
+        console.log(
+          `[AURUM] Schema Migration Status: ${migrationRes.alreadyApplied ? 'Up to date' : 'Applied'} (Version: ${migrationRes.version})`
+        );
+      }
+    } else {
+      console.log('[AURUM-DEV] MySQL is unreachable in development. Using local SQLite developer database.');
+      await initSqliteDevDatabase();
+    }
+  } else {
+    console.log(`[AURUM] Initializing Embedded SQLite Database (${isProd ? 'Production Standalone' : 'Developer'})...`);
+    await initSqliteDevDatabase(undefined, true);
+  }
+
+  // Seed baseline administrative roles and operational configurations
+  console.log('[AURUM] Verifying Baseline Data & Security Policies (Argon2id)...');
+  await seedInitialData();
+
+  const app = express();
+  const PORT = Number(process.env.PORT) || 3000;
+
+  if (isProd) {
+    app.set('trust proxy', 1);
+  }
+
+  // Block accidental exposure of secrets, database files, logs, backups, or private uploads
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqPath = req.path.toLowerCase();
+    const hasBlockedPrefix =
+      reqPath.startsWith('/.env') ||
+      reqPath.includes('/.env') ||
+      reqPath.startsWith('/.git') ||
+      reqPath.startsWith('/db') ||
+      reqPath.startsWith('/data') ||
+      reqPath.startsWith('/logs') ||
+      reqPath.startsWith('/log/') ||
+      reqPath.startsWith('/backup') ||
+      reqPath.startsWith('/uploads') ||
+      reqPath.startsWith('/private');
+
+    const hasBlockedExtension =
+      reqPath.endsWith('.env') ||
+      reqPath.endsWith('.sql') ||
+      reqPath.endsWith('.db') ||
+      reqPath.endsWith('.sqlite') ||
+      reqPath.endsWith('.sqlite3') ||
+      reqPath.endsWith('.log') ||
+      reqPath.endsWith('.bak') ||
+      reqPath.endsWith('.old') ||
+      reqPath.endsWith('.orig') ||
+      reqPath.endsWith('.swp') ||
+      reqPath.endsWith('.tar') ||
+      reqPath.endsWith('.tar.gz') ||
+      reqPath.endsWith('.tgz') ||
+      reqPath.endsWith('.gz');
+
+    if (hasBlockedPrefix || hasBlockedExtension) {
+      return res.status(404).send('Not Found');
+    }
+
+    if (
+      isProd &&
+      (reqPath.startsWith('/.') ||
+        reqPath.startsWith('/src') ||
+        reqPath.startsWith('/dist-server') ||
+        reqPath.startsWith('/node_modules') ||
+        reqPath.startsWith('/releases') ||
+        reqPath === '/package.json' ||
+        reqPath === '/package-lock.json' ||
+        reqPath === '/tsconfig.json' ||
+        reqPath === '/app.js' ||
+        reqPath === '/migrate.js' ||
+        reqPath === '/server.ts' ||
+        reqPath === '/deployment_cpanel.md' ||
+        reqPath === '/release_manifest.md' ||
+        reqPath === '/changelog.md' ||
+        reqPath === '/release-metadata.json' ||
+        reqPath.endsWith('.zip'))
+    ) {
+      return res.status(404).send('Not Found');
+    }
+
+    next();
+  });
+
+  // Mount Unified API Router
+  app.use('/api', apiRouter);
+
+  const loadReleaseMetadata = () => {
+    const metaPath = resolveAppPath('release-metadata.json');
+    let parsed: any = null;
+    if (fs.existsSync(metaPath)) {
+      try {
+        parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      } catch {
+        parsed = null;
+      }
+    }
+    const activeVersion = parsed?.version || APP_VERSION;
+    const releasesDir = resolveAppPath('releases');
+    const archivedVersions: string[] = [];
+    if (fs.existsSync(releasesDir)) {
+      for (const entry of fs.readdirSync(releasesDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name)) {
+          archivedVersions.push(entry.name.slice(1));
+        }
+      }
+      archivedVersions.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    }
+    return {
+      version: activeVersion,
+      previousVersion: parsed?.previousVersion || null,
+      releaseDate: parsed?.releaseDate || APP_RELEASE_DATE,
+      latestMigration: parsed?.latestMigration || LATEST_MIGRATION_VERSION,
+      testSummary: parsed?.testSummary || null,
+      buildStatus: parsed?.buildStatus || null,
+      packages: parsed?.packages || {
+        cpanel: { fileName: `aurum-cpanel-release-v${activeVersion}.zip` },
+        development: { fileName: `aurum-development-complete-v${activeVersion}.zip` },
+        migrations: { fileName: `aurum-db-migrations-v${activeVersion}.zip` },
+      },
+      archivedVersions,
+    };
+  };
+
+  const resolveReleaseZipDownload = (requestedName: string): { zipPath: string; downloadName: string } | null => {
+    const match = /^aurum-(cpanel-release|development-complete|db-migrations(?:-006-009)?)(?:-v(\d+\.\d+\.\d+))?\.zip$/.exec(
+      requestedName
+    );
+    if (!match) return null;
+
+    const kind = match[1] === 'db-migrations-006-009' ? 'db-migrations' : match[1];
+    const meta = loadReleaseMetadata();
+    const targetVersion = match[2] || meta.version;
+    const versionedFileName = `aurum-${kind}-v${targetVersion}.zip`;
+    const archivePath = resolveAppPath('releases', `v${targetVersion}`, versionedFileName);
+    if (fs.existsSync(archivePath)) {
+      return { zipPath: archivePath, downloadName: versionedFileName };
+    }
+
+    const legacyRootPath = resolveAppPath(requestedName);
+    if (fs.existsSync(legacyRootPath)) {
+      return { zipPath: legacyRootPath, downloadName: requestedName };
+    }
+    return null;
+  };
+
+  if (!isProd) {
+    // Development-only release metadata & archive download helpers (disabled in production)
+    app.get('/api/dev/release-info', (_req: Request, res: Response) => {
+      return res.json(loadReleaseMetadata());
+    });
+
+    app.get('/api/dev/download/:fileName', (req: Request, res: Response) => {
+      const resolved = resolveReleaseZipDownload(String(req.params.fileName || ''));
+      if (!resolved) {
+        return res.status(404).json({ error: 'Release archive not found' });
+      }
+      return res.download(resolved.zipPath, resolved.downloadName);
+    });
+  }
+
+  // Explicit JSON 404 for unknown /api/* routes so they never fall through to SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  if (!isProd) {
+    // Development-only direct release archive download helper (blocked in production)
+    app.get('/download/:fileName', (req: Request, res: Response) => {
+      const resolved = resolveReleaseZipDownload(String(req.params.fileName || ''));
+      if (!resolved) {
+        return res.status(404).json({ error: 'Release archive not found' });
+      }
+      return res.download(resolved.zipPath, resolved.downloadName);
+    });
+
+    // Development mode with Vite middlewares (dynamically loaded only outside production)
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        host: '0.0.0.0',
+        port: PORT,
+        hmr: process.env.DISABLE_HMR !== 'true',
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
+      appType: 'spa',
+    });
+
+    app.use(vite.middlewares);
+  } else {
+    // Production static serving from compiled dist/
+    const distPath = resolveAppPath('dist');
+    const indexHtmlPath = path.resolve(distPath, 'index.html');
+    if (!fs.existsSync(indexHtmlPath)) {
+      throw new Error(`[AURUM-FATAL] Compiled frontend build missing at ${indexHtmlPath}. Run "npm run build" before starting production.`);
+    }
+
+    app.use(
+      express.static(distPath, {
+        dotfiles: 'ignore',
+        index: 'index.html',
+        maxAge: '1h',
+      })
+    );
+
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(indexHtmlPath);
+    });
+  }
+
+  // Global error handler
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[AURUM-HTTP-ERR]', err?.message || err);
+    if (res.headersSent) return;
+    res.status(err?.status || 500).json({ error: isProd ? 'Internal server error' : (err?.message || 'Internal server error') });
+  });
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[AURUM] Platform server running on http://0.0.0.0:${PORT}`);
+    console.log(`[AURUM] Active Database Engine: ${db.engine.toUpperCase()}`);
+    console.log(`[AURUM] Payout Day: Friday | Operational Currency: USD ($) | Legacy CDF/RWF Segregated`);
+  });
+
+  // Graceful shutdown handling
+  const shutdown = async (signal: string) => {
+    console.log(`[AURUM] Received ${signal}. Gracefully closing connections...`);
+    server.close(async () => {
+      try {
+        if (mysqlDb.getIsConnected()) {
+          await mysqlDb.close();
+        } else {
+          await db.close();
+        }
+        console.log('[AURUM] Database connections closed cleanly.');
+      } catch (err: any) {
+        console.error('[AURUM] Error during shutdown:', err.message);
+      }
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+startServer().catch((err) => {
+  console.error('[AURUM] Fatal startup failure:', err?.message || err);
+  process.exit(1);
+});

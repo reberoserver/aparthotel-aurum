@@ -1,0 +1,585 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * AURUM Platform — Automated Versioning & Release Package Synchronization
+ *
+ * Usage:
+ *   node scripts/release.mjs                  (defaults to --bump=patch)
+ *   node scripts/release.mjs --bump=minor --summary="..."
+ *   node scripts/release.mjs --bump=major
+ *   node scripts/release.mjs --version=1.1.0 --summary="..."
+ *   node scripts/release.mjs --bump=none --force   (rebuild archives for current version)
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execSync, execFileSync } from 'node:child_process';
+
+const ROOT = process.cwd();
+
+function parseArgs(argv) {
+  const opts = {
+    bump: 'patch',
+    explicitVersion: null,
+    summary: '',
+    force: false,
+  };
+  for (const arg of argv) {
+    if (arg.startsWith('--bump=')) {
+      opts.bump = arg.slice('--bump='.length).trim().toLowerCase();
+    } else if (arg.startsWith('--version=')) {
+      opts.explicitVersion = arg.slice('--version='.length).trim().replace(/^v/, '');
+    } else if (arg.startsWith('--summary=')) {
+      opts.summary = arg.slice('--summary='.length).trim();
+    } else if (arg === '--force') {
+      opts.force = true;
+    }
+  }
+  return opts;
+}
+
+function parseSemver(ver) {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(ver || '').trim());
+  if (!m) throw new Error(`Invalid semantic version '${ver}'. Expected MAJOR.MINOR.PATCH.`);
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function bumpSemver(current, bumpType) {
+  const [maj, min, pat] = parseSemver(current);
+  if (bumpType === 'major') return `${maj + 1}.0.0`;
+  if (bumpType === 'minor') return `${maj}.${min + 1}.0`;
+  if (bumpType === 'patch') return `${maj}.${min}.${pat + 1}`;
+  if (bumpType === 'none') return current;
+  throw new Error(`Unsupported --bump='${bumpType}'. Use patch | minor | major | none.`);
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex');
+}
+
+function listSqlMigrationFiles() {
+  const migrationsDir = path.join(ROOT, 'db', 'migrations');
+  const files = ['db/mysql_migration.sql'];
+  if (fs.existsSync(migrationsDir)) {
+    const entries = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => /^\d+.*\.sql$/i.test(f))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (const f of entries) {
+      files.push(`db/migrations/${f}`);
+    }
+  }
+  return files;
+}
+
+function extractLatestMigrationVersion() {
+  const dbMysqlPath = path.join(ROOT, 'src', 'server', 'dbMysql.ts');
+  const src = fs.readFileSync(dbMysqlPath, 'utf8');
+  const matches = [...src.matchAll(/version:\s*'(20\d{2}\.\d{2}\.\d{2}_[^']+)'/g)];
+  return matches.length > 0 ? matches[matches.length - 1][1] : 'unknown';
+}
+
+function writeVersionTs({ version, previousVersion, releaseDate, latestMigration }) {
+  const content = `/**
+ * Authoritative AURUM Platform Release & Version Metadata
+ * Synchronized automatically with package.json and release-metadata.json by scripts/release.mjs.
+ */
+
+export const APP_VERSION = '${version}';
+export const APP_PREVIOUS_VERSION = '${previousVersion}';
+export const APP_RELEASE_DATE = '${releaseDate}';
+export const LATEST_MIGRATION_VERSION = '${latestMigration}';
+
+export const RELEASE_PACKAGES = {
+  cpanel: \`aurum-cpanel-release-v\${APP_VERSION}.zip\`,
+  development: \`aurum-development-complete-v\${APP_VERSION}.zip\`,
+  migrations: \`aurum-db-migrations-v\${APP_VERSION}.zip\`,
+} as const;
+`;
+  fs.writeFileSync(path.join(ROOT, 'src', 'version.ts'), content, 'utf8');
+}
+
+function updatePackageManifests(nextVersion) {
+  const pkgPath = path.join(ROOT, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const previousVersion = pkg.version;
+  pkg.version = nextVersion;
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+
+  const lockPath = path.join(ROOT, 'package-lock.json');
+  if (fs.existsSync(lockPath)) {
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    lock.version = nextVersion;
+    if (lock.packages && lock.packages['']) {
+      lock.packages[''].version = nextVersion;
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+  }
+  return previousVersion;
+}
+
+function updateMigrationChecksums() {
+  const sqlFiles = listSqlMigrationFiles();
+  const lines = sqlFiles.map((rel) => `${sha256File(path.join(ROOT, rel))}  ${rel}`);
+  fs.writeFileSync(path.join(ROOT, 'db', 'MIGRATION_CHECKSUMS.sha256'), lines.join('\n') + '\n', 'utf8');
+  return sqlFiles.map((rel) => ({
+    file: rel,
+    sha256: sha256File(path.join(ROOT, rel)),
+  }));
+}
+
+function updateChangelog({ version, releaseDate, summary }) {
+  const changelogPath = path.join(ROOT, 'CHANGELOG.md');
+  const existing = fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, 'utf8') : '# Changelog\n\n';
+  if (existing.includes(`## [${version}]`)) {
+    return;
+  }
+  const note = summary || 'Verified release synchronization, automated build, and package regeneration.';
+  const section = `## [${version}] - ${releaseDate}\n### Changed\n- ${note}\n\n`;
+  const markerIdx = existing.indexOf('## [');
+  const updated =
+    markerIdx >= 0
+      ? existing.slice(0, markerIdx) + section + existing.slice(markerIdx)
+      : existing.trimEnd() + '\n\n' + section;
+  fs.writeFileSync(changelogPath, updated, 'utf8');
+}
+
+function runChecksAndBuild() {
+  console.log('[AURUM-RELEASE] 1/5 Running TypeScript lint (npm run lint)...');
+  execSync('npm run lint', { cwd: ROOT, stdio: 'inherit' });
+
+  console.log('[AURUM-RELEASE] 2/5 Running automated test suite (npm test)...');
+  const rawTestOutput = execSync('npx tsx src/server/runTestsCli.ts', {
+    cwd: ROOT,
+    env: process.env,
+    encoding: 'utf8',
+    maxBuffer: 25 * 1024 * 1024,
+  });
+  const marker = rawTestOutput.lastIndexOf('{\n  "total":');
+  const jsonStart = marker >= 0 ? marker : rawTestOutput.lastIndexOf('\n{') >= 0 ? rawTestOutput.lastIndexOf('\n{') + 1 : rawTestOutput.indexOf('{');
+  if (jsonStart < 0) {
+    throw new Error('Test runner did not emit JSON summary.');
+  }
+  const testResult = JSON.parse(rawTestOutput.slice(jsonStart));
+  const notExecuted = Number(testResult.notExecuted || 0);
+  if (testResult.failed !== 0 || testResult.passed + notExecuted !== testResult.total) {
+    throw new Error(
+      `Test suite failed: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed.`
+    );
+  }
+  console.log(
+    `[AURUM-RELEASE] Tests verified: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed.`
+  );
+
+  console.log('[AURUM-RELEASE] 3/5 Running production client + server build (npm run build)...');
+  execSync('npm run build', { cwd: ROOT, stdio: 'inherit' });
+
+  const distIndex = path.join(ROOT, 'dist', 'index.html');
+  const serverBundle = path.join(ROOT, 'dist-server', 'server.cjs');
+  if (!fs.existsSync(distIndex) || !fs.existsSync(serverBundle)) {
+    throw new Error('Production build missing dist/index.html or dist-server/server.cjs.');
+  }
+
+  const liveMariaDbTest = Array.isArray(testResult.results)
+    ? testResult.results.find((r) => r && r.id === 'TEST-163') || null
+    : null;
+  const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN') : 'NOT_FOUND';
+  const liveMariaDbMessage = liveMariaDbTest
+    ? String(liveMariaDbTest.details || liveMariaDbTest.message || '')
+    : '';
+  const liveMariaDbVerified = liveMariaDbStatus === 'PASSED';
+  const verMatch = /MariaDB\s+([^\s(;]+)/i.exec(liveMariaDbMessage);
+  const liveMariaDbVersion = liveMariaDbVerified && verMatch ? verMatch[1] : null;
+
+  return {
+    total: testResult.total,
+    passed: testResult.passed,
+    failed: testResult.failed,
+    notExecuted,
+    isolationVerified: Boolean(testResult.isolationVerified),
+    liveMariaDbStatus,
+    liveMariaDbVerified,
+    liveMariaDbVersion,
+    liveMariaDbMessage,
+    timestamp: testResult.timestamp,
+  };
+}
+
+function buildManifestMarkdown(ctx) {
+  const pkgLines = ctx.packageRecords
+    ? ctx.packageRecords
+        .map(
+          (p) =>
+            `| \`${p.fileName}\` | ${p.bytes.toLocaleString()} bytes | \`${p.sha256}\` |`
+        )
+        .join('\n')
+    : [
+        `| \`aurum-cpanel-release-v${ctx.version}.zip\` | Computed upon archive packaging | See \`releases/v${ctx.version}/CHECKSUMS.sha256\` |`,
+        `| \`aurum-development-complete-v${ctx.version}.zip\` | Computed upon archive packaging | See \`releases/v${ctx.version}/CHECKSUMS.sha256\` |`,
+        `| \`aurum-db-migrations-v${ctx.version}.zip\` | Computed upon archive packaging | See \`releases/v${ctx.version}/CHECKSUMS.sha256\` |`,
+      ].join('\n');
+
+  const sqlLines = ctx.migrationChecksums
+    .map((m) => `| \`${m.file}\` | \`${m.sha256}\` |`)
+    .join('\n');
+
+  const mariaDbBadge = ctx.testSummary.liveMariaDbVerified
+    ? `**Live MariaDB Verification (\`TEST-163\`):** PASSED on isolated \`${ctx.testSummary.liveMariaDbVersion || 'MariaDB'}\``
+    : `**Live MariaDB Verification (\`TEST-163\`):** ${ctx.testSummary.liveMariaDbStatus || 'NOT_EXECUTED'} (not executed against a live MariaDB server in this run)`;
+
+  const mariaDbLimitationBullet = ctx.testSummary.liveMariaDbVerified
+    ? `- Live MariaDB verification (\`TEST-163\`) **PASSED** against an isolated test instance (\`${ctx.testSummary.liveMariaDbVersion || 'MariaDB'}\`) covering V1–V13 + Migrations 014–023, foreign-key integrity, idempotency, and partial-migration recovery${ctx.testSummary.liveMariaDbMessage ? ` (\`${ctx.testSummary.liveMariaDbMessage}\`)` : ''}. Production deployment still requires an authorized maintenance window, a verified \`mysqldump\` backup, and running \`db/pre_migration_022_report.sql\` before applying Migration 022.`
+    : `- **Live MariaDB verification (\`TEST-163\`) was NOT EXECUTED** during this build (${ctx.testSummary.liveMariaDbStatus}: \`AURUM_MARIADB_TEST_HOST\` was not configured). Only static DDL parity, plan ordering, SHA-256 checksums (\`TEST-164\`, \`TEST-165\`), and SQLite test assertions were executed here. Live execution on an isolated MariaDB 11.4+ database and running \`db/pre_migration_022_report.sql\` remain mandatory prerequisites prior to staging or production deployment.`;
+
+  return `# AURUM Platform — Release Manifest (v${ctx.version})
+
+- **Release Version:** \`v${ctx.version}\`
+- **Previous Version:** \`v${ctx.previousVersion}\`
+- **Release Date:** \`${ctx.releaseDate}\`
+- **Latest Schema Migration:** \`${ctx.latestMigration}\`
+- **Build Status:** PASSED (\`vite build\` + \`esbuild --platform=node --target=node20 --format=cjs\`)
+- **Lint Status:** PASSED (\`tsc --noEmit\`)
+- **Test Results:** ${ctx.testSummary.notExecuted ? `PARTIAL (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, ${ctx.testSummary.notExecuted} NOT EXECUTED)` : `PASSED (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, 0 not executed, isolated=${ctx.testSummary.isolationVerified})`}
+- ${mariaDbBadge}
+
+## Summary of Changes
+${ctx.summary}
+
+## Core Runtime & Modified Source Areas
+- Authoritative versioning & metadata: \`package.json\`, \`package-lock.json\`, \`src/version.ts\`, \`release-metadata.json\`, \`CHANGELOG.md\`
+- DRC Market Config & Trilingual i18n (FR / EN / LN): \`src/config/market.ts\`, \`src/i18n/LanguageContext.tsx\`, \`src/i18n/translations.ts\`, \`src/i18n/locales/*.ts\`, \`src/server/i18n.ts\`
+- Server, RBAC, Referrals, Wallets & Database: \`server.ts\`, \`src/server/routes.ts\`, \`src/server/referralService.ts\`, \`src/server/rbacService.ts\`, \`src/server/rbacCatalog.ts\`, \`src/server/businessDirectoryService.ts\`, \`src/server/companyFundingService.ts\`, \`src/server/walletService.ts\`, \`src/server/db.ts\`, \`src/server/dbMysql.ts\`, \`src/server/seed.ts\`, \`src/server/tests.ts\`, \`src/server/rbacTests.ts\`, \`src/server/bilingualTests.ts\`
+- Frontend & Admin Governance: \`src/App.tsx\`, \`src/api.ts\`, \`src/types.ts\`, \`src/hooks/usePermissions.ts\`, \`src/components/rbac/PermissionGate.tsx\`, \`src/components/AdminSidebarConfig.ts\`, \`src/components/AdminRolesPermissionsTab.tsx\`, \`src/components/AdminDashboard.tsx\`, \`src/components/AdminReferralsTab.tsx\`, \`src/components/ReferralDashboardSection.tsx\`, \`src/components/AuthModal.tsx\`, \`src/components/Navbar.tsx\`, \`src/components/PublicLanding.tsx\`, \`src/components/BusinessDirectorySection.tsx\`, \`src/components/MemberDashboard.tsx\`, \`src/components/MemberWalletSection.tsx\`, \`src/components/ClientDashboard.tsx\`, \`src/components/AdminDirectoryTab.tsx\`, \`src/components/AdminWalletsTab.tsx\`
+- Database Migrations, Pre-Migration Audit & Docs: \`db/migrations/011_*.sql\` through \`db/migrations/023_*.sql\`, \`db/pre_migration_022_report.sql\`, \`db/MIGRATION_CHECKSUMS.sha256\`, \`db/MIGRATION_README.txt\`, \`DEPLOYMENT_CPANEL.md\`
+
+## Release Packages & Checksums
+| Package Filename | Size | SHA-256 Checksum |
+| --- | --- | --- |
+${pkgLines}
+
+## Database Migration Checksums (V1–V${ctx.migrationChecksums.length})
+| SQL File | SHA-256 Checksum |
+| --- | --- |
+${sqlLines}
+
+## Deployment Instructions (Staging / Authorized Production Window)
+1. Back up the MariaDB database (\`mysqldump --single-transaction --routines --triggers\`) and preserve existing \`.env\` and \`uploads/deposit-evidence/\`.
+2. Run \`db/pre_migration_022_report.sql\` read-only to review RWF/CDF/USD/unknown/conflict counts before applying Migration 022.
+3. Stop the Node.js application in cPanel **Setup Node.js App** without deleting it.
+4. Extract \`aurum-cpanel-release-v${ctx.version}.zip\` and copy \`dist/\`, \`dist-server/\`, \`db/\`, \`app.js\`, \`migrate.js\`, \`package.json\`, \`package-lock.json\`, \`DEPLOYMENT_CPANEL.md\`, \`release-metadata.json\`, \`RELEASE_MANIFEST.md\`, and \`CHANGELOG.md\` (never delete \`uploads/\`).
+5. Activate Node.js 20 virtualenv and run \`npm ci --omit=dev\`.
+6. Run \`node migrate.js --status\` and \`node migrate.js --dry-run\` (read-only), then \`node migrate.js --apply\` during the maintenance window.
+7. Start the Node.js application and verify \`/api/health\` returns \`"version":"${ctx.version}"\`.
+
+## Rollback Instructions
+1. Stop the Node.js application in cPanel.
+2. Restore the previous release archive from \`releases/v${ctx.previousVersion}/\` (or pre-release backup tarball) while keeping \`.env\` and \`uploads/\` intact.
+3. Run \`npm ci --omit=dev\` and restore the pre-upgrade database backup only if reverting schema/data changes is explicitly required.
+4. Restart the application in cPanel.
+
+## Known Limitations & Operational Prerequisites
+${mariaDbLimitationBullet}
+- Historical CDF/RWF records, legacy campaign \`ref_camp_default\`, and any \`UNKNOWN\`/\`REQUIRES_REVIEW\`/\`CONFLICT_REQUIRES_REVIEW\` historical referral records remain preserved untouched and fail closed on new USD approval/disbursement actions until reconciled manually.
+- Demo marketplace, demo navigation, demo accounts, and \`ROLE_DEMO_ADMIN\` are permanently removed/deactivated (Migrations 021–022).
+- Company Funding 3-way separation of duties requires at least **3 distinct active** \`ROLE_FINANCE_ADMIN\` / \`ROLE_SUPER_ADMIN\` accounts in production.
+`;
+}
+
+function buildZipArchives(version, releaseDir) {
+  const cpanelZip = path.join(releaseDir, `aurum-cpanel-release-v${version}.zip`);
+  const devZip = path.join(releaseDir, `aurum-development-complete-v${version}.zip`);
+  const sqlZip = path.join(releaseDir, `aurum-db-migrations-v${version}.zip`);
+
+  const pyScript = `
+import os, sys, zipfile
+
+root = sys.argv[1]
+cpanel_zip = sys.argv[2]
+dev_zip = sys.argv[3]
+sql_zip = sys.argv[4]
+
+FORBIDDEN_EXTS = ('.db', '.db-wal', '.db-shm', '.sqlite', '.sqlite3', '.zip', '.log')
+
+def is_env_secret(rel):
+    base = os.path.basename(rel)
+    if base == '.env' or (base.startswith('.env.') and base != '.env.example'):
+        return True
+    if base.startswith('staging_demo_credentials'):
+        return True
+    return False
+
+def add_file(zf, rel):
+    full = os.path.join(root, rel)
+    if os.path.isfile(full):
+        zf.write(full, rel)
+
+def add_tree(zf, rel_dir, exclude_fn=None):
+    base_dir = os.path.join(root, rel_dir)
+    if not os.path.isdir(base_dir):
+        return
+    for dirpath, dirnames, filenames in os.walk(base_dir):
+        dirnames[:] = sorted([d for d in dirnames if d not in ('node_modules', '.git', 'releases', 'backups', '__pycache__')])
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root).replace('\\\\', '/')
+            if is_env_secret(rel) or rel.endswith(FORBIDDEN_EXTS) or fn == '.DS_Store':
+                continue
+            if exclude_fn and exclude_fn(rel):
+                continue
+            zf.write(full, rel)
+
+# 1. cPanel Production Release ZIP
+with zipfile.ZipFile(cpanel_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    add_tree(zf, 'dist')
+    add_file(zf, 'dist-server/server.cjs')
+    for f in (
+        'app.js', 'migrate.js', 'package.json', 'package-lock.json',
+        'DEPLOYMENT_CPANEL.md', 'CHANGELOG.md', 'RELEASE_MANIFEST.md',
+        'release-metadata.json', '.env.example'
+    ):
+        add_file(zf, f)
+    add_tree(zf, 'db')
+
+# 2. Development Complete Source ZIP
+with zipfile.ZipFile(dev_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    add_tree(zf, 'src')
+    add_tree(zf, 'scripts')
+    add_tree(zf, 'db')
+    for f in (
+        'server.ts', 'app.js', 'migrate.js', 'index.html', 'metadata.json',
+        'tsconfig.json', 'vite.config.mts', 'package.json', 'package-lock.json',
+        '.env.example', '.gitignore', 'README.md', 'DEPLOYMENT_CPANEL.md',
+        'CHANGELOG.md', 'RELEASE_MANIFEST.md',
+        'release-metadata.json'
+    ):
+        add_file(zf, f)
+
+# 3. Database Migrations ZIP
+with zipfile.ZipFile(sql_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    add_tree(zf, 'db')
+    add_file(zf, 'RELEASE_MANIFEST.md')
+    add_file(zf, 'release-metadata.json')
+`;
+
+  execFileSync('python3', ['-c', pyScript, ROOT, cpanelZip, devZip, sqlZip], { stdio: 'inherit' });
+  return { cpanelZip, devZip, sqlZip };
+}
+
+function verifyArchives(version, { cpanelZip, devZip, sqlZip }) {
+  for (const zp of [cpanelZip, devZip, sqlZip]) {
+    execFileSync('unzip', ['-t', '-qq', zp], { stdio: 'inherit' });
+  }
+
+  const pyVerify = `
+import json, sys, zipfile
+
+version = sys.argv[1]
+cpanel_zip, dev_zip, sql_zip = sys.argv[2], sys.argv[3], sys.argv[4]
+
+def inspect_zip(path):
+    legacy_demo_secret = 'Aurum' + 'DemoKin' + '2026!'
+    with zipfile.ZipFile(path, 'r') as zf:
+        names = zf.namelist()
+        bad = [
+            n for n in names
+            if n.endswith(('.db', '.sqlite', '.sqlite3', '.zip'))
+            or n.split('/')[-1] == '.env'
+            or (n.split('/')[-1].startswith('.env.') and n.split('/')[-1] != '.env.example')
+            or 'staging_demo_credentials' in n
+            or 'node_modules/' in n
+            or n.startswith('releases/')
+        ]
+        if bad:
+            raise RuntimeError(f"Forbidden files in {path}: {bad}")
+        for n in names:
+            if n.endswith(('.ts', '.tsx', '.js', '.cjs', '.mjs', '.sql', '.md', '.json', '.example', '.txt', '.css', '.html')):
+                content = zf.read(n).decode('utf-8', errors='ignore')
+                if legacy_demo_secret in content:
+                    raise RuntimeError(f"Forbidden hardcoded demo password found inside {path} -> {n}")
+                if path == cpanel_zip and (n.startswith('dist/') or n == 'dist-server/server.cjs'):
+                    for forbidden in ('Demo Env & Tasks', 'MEMBERS_DEMO', 'OVERVIEW_DEMO', 'REVIEWS_DEMO', 'demoSwitcherEnabled', 'demoMarketplaceEnabled'):
+                        if forbidden in content:
+                            raise RuntimeError(f"Forbidden active demo symbol '{forbidden}' leaked into {path} -> {n}")
+        pkg = None
+        if 'package.json' in names:
+            pkg = json.loads(zf.read('package.json').decode('utf-8'))
+            if pkg.get('version') != version:
+                raise RuntimeError(f"package.json version mismatch in {path}: {pkg.get('version')} != {version}")
+        return names
+
+V11_TO_V23 = (
+    'db/migrations/011_company_funding_workflow.sql',
+    'db/migrations/012_drc_localization_demo_marketplace.sql',
+    'db/migrations/013_drc_launch_demo_directory_ledger.sql',
+    'db/migrations/014_v122_security_rbac_directory_reconciliation.sql',
+    'db/migrations/015_wallet_membership_checkout.sql',
+    'db/migrations/016_database_driven_rbac_and_audit.sql',
+    'db/migrations/017_user_language_and_bilingual_content.sql',
+    'db/migrations/018_departments_and_departmental_rbac.sql',
+    'db/migrations/019_department_history_and_campaign_bilingual.sql',
+    'db/migrations/020_user_management_password_reset_rbac_delegation.sql',
+    'db/migrations/021_usd_only_and_remove_demo.sql',
+    'db/migrations/022_usd_referral_accounting_and_hardening.sql',
+    'db/migrations/023_member_deposits_and_wallet_reconciliation.sql',
+)
+
+c_names = inspect_zip(cpanel_zip)
+for req in ('dist/index.html', 'dist-server/server.cjs', 'app.js', 'migrate.js', 'package.json', 'package-lock.json', 'db/mysql_migration.sql', *V11_TO_V23, 'db/pre_migration_022_report.sql', 'db/MIGRATION_CHECKSUMS.sha256', 'RELEASE_MANIFEST.md', 'DEPLOYMENT_CPANEL.md'):
+    if req not in c_names:
+        raise RuntimeError(f"Missing {req} in {cpanel_zip}")
+if any(n.startswith('src/') or n == 'server.ts' for n in c_names):
+    raise RuntimeError(f"Development source unexpectedly leaked into {cpanel_zip}")
+
+d_names = inspect_zip(dev_zip)
+for req in ('src/version.ts', 'src/config/market.ts', 'src/i18n/translations.ts', 'src/server/referralService.ts', 'src/server/rbacService.ts', 'src/server/rbacCatalog.ts', 'src/server/rbacTests.ts', 'src/server/bilingualTests.ts', 'src/server/businessDirectoryService.ts', 'src/server/companyFundingService.ts', 'src/server/walletService.ts', 'src/components/admin/UserManagement.tsx', 'src/components/AuthModal.tsx', 'src/components/AdminRolesPermissionsTab.tsx', 'src/components/AdminSidebarConfig.ts', 'src/components/AdminReferralsTab.tsx', 'src/components/ReferralDashboardSection.tsx', 'src/components/AdminDirectoryTab.tsx', 'src/components/BusinessDirectorySection.tsx', 'src/components/MemberWalletSection.tsx', 'src/components/AdminWalletsTab.tsx', 'scripts/release.mjs', 'server.ts', 'package.json', *V11_TO_V23, 'db/pre_migration_022_report.sql', 'RELEASE_MANIFEST.md'):
+    if req not in d_names:
+        raise RuntimeError(f"Missing {req} in {dev_zip}")
+if any(n.startswith('dist/') or n.startswith('dist-server/') for n in d_names):
+    raise RuntimeError(f"Compiled build artifacts unexpectedly leaked into {dev_zip}")
+
+s_names = inspect_zip(sql_zip)
+for req in ('db/mysql_migration.sql', 'db/migrations/002_phase1_external_clients_funding.sql', *V11_TO_V23, 'db/pre_migration_022_report.sql', 'db/MIGRATION_CHECKSUMS.sha256', 'db/MIGRATION_README.txt', 'RELEASE_MANIFEST.md'):
+    if req not in s_names:
+        raise RuntimeError(f"Missing {req} in {sql_zip}")
+print("ZIP_VERIFICATION_OK")
+`;
+
+  execFileSync('python3', ['-c', pyVerify, version, cpanelZip, devZip, sqlZip], { stdio: 'inherit' });
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const pkgPath = path.join(ROOT, 'package.json');
+  const currentPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const currentVersion = currentPkg.version;
+  const nextVersion = opts.explicitVersion || bumpSemver(currentVersion, opts.bump);
+  parseSemver(nextVersion);
+
+  const releaseDir = path.join(ROOT, 'releases', `v${nextVersion}`);
+  if (fs.existsSync(releaseDir) && !opts.force) {
+    throw new Error(
+      `Release directory releases/v${nextVersion} already exists. Bump version or supply --version=<next> so prior releases are never overwritten.`
+    );
+  }
+
+  const releaseDate = new Date().toISOString().slice(0, 10);
+  const latestMigration = extractLatestMigrationVersion();
+  const prevMetaPath = path.join(ROOT, 'release-metadata.json');
+  const prevMeta = fs.existsSync(prevMetaPath) ? JSON.parse(fs.readFileSync(prevMetaPath, 'utf8')) : null;
+  const previousVersion =
+    nextVersion === currentVersion
+      ? prevMeta?.version && prevMeta.version !== nextVersion
+        ? prevMeta.version
+        : prevMeta?.previousVersion || '1.0.0'
+      : currentVersion;
+
+  const summary =
+    opts.summary ||
+    `AURUM v${nextVersion}: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V2, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.`;
+
+  console.log(`[AURUM-RELEASE] Preparing release v${nextVersion} (previous: v${previousVersion})...`);
+  updatePackageManifests(nextVersion);
+  writeVersionTs({ version: nextVersion, previousVersion, releaseDate, latestMigration });
+  const migrationChecksums = updateMigrationChecksums();
+  updateChangelog({ version: nextVersion, releaseDate, summary });
+
+  const testSummary = runChecksAndBuild();
+
+  // Write initial release-metadata & manifest before zipping so both inside-ZIP manifest and metadata match version/tests/migrations
+  const initialMeta = {
+    version: nextVersion,
+    previousVersion,
+    releaseDate,
+    latestMigration,
+    summary,
+    buildStatus: 'PASSED',
+    lintStatus: 'PASSED',
+    testSummary,
+    packages: {
+      cpanel: { fileName: `aurum-cpanel-release-v${nextVersion}.zip` },
+      development: { fileName: `aurum-development-complete-v${nextVersion}.zip` },
+      migrations: { fileName: `aurum-db-migrations-v${nextVersion}.zip` },
+    },
+    history: prevMeta?.history || [],
+  };
+  fs.writeFileSync(prevMetaPath, JSON.stringify(initialMeta, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(
+    path.join(ROOT, 'RELEASE_MANIFEST.md'),
+    buildManifestMarkdown({
+      version: nextVersion,
+      previousVersion,
+      releaseDate,
+      latestMigration,
+      summary,
+      testSummary,
+      migrationChecksums,
+      packageRecords: null,
+    }),
+    'utf8'
+  );
+
+  fs.mkdirSync(releaseDir, { recursive: true });
+  console.log(`[AURUM-RELEASE] 4/5 Generating versioned ZIP archives in releases/v${nextVersion}/...`);
+  const zipPaths = buildZipArchives(nextVersion, releaseDir);
+
+  console.log('[AURUM-RELEASE] 5/5 Verifying ZIP integrity, contents & computing SHA-256 checksums...');
+  verifyArchives(nextVersion, zipPaths);
+
+  const packageRecords = [
+    { key: 'cpanel', fileName: path.basename(zipPaths.cpanelZip), fullPath: zipPaths.cpanelZip },
+    { key: 'development', fileName: path.basename(zipPaths.devZip), fullPath: zipPaths.devZip },
+    { key: 'migrations', fileName: path.basename(zipPaths.sqlZip), fullPath: zipPaths.sqlZip },
+  ].map((item) => ({
+    key: item.key,
+    fileName: item.fileName,
+    bytes: fs.statSync(item.fullPath).size,
+    sha256: sha256File(item.fullPath),
+  }));
+
+  fs.writeFileSync(
+    path.join(releaseDir, 'CHECKSUMS.sha256'),
+    packageRecords.map((p) => `${p.sha256}  ${p.fileName}`).join('\n') + '\n',
+    'utf8'
+  );
+
+  const finalManifest = buildManifestMarkdown({
+    version: nextVersion,
+    previousVersion,
+    releaseDate,
+    latestMigration,
+    summary,
+    testSummary,
+    migrationChecksums,
+    packageRecords,
+  });
+  fs.writeFileSync(path.join(releaseDir, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
+  fs.writeFileSync(path.join(ROOT, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
+
+  const historyEntry = {
+    version: nextVersion,
+    releaseDate,
+    summary,
+    packages: Object.fromEntries(
+      packageRecords.map((p) => [p.key, { fileName: p.fileName, sizeBytes: p.bytes, sha256: p.sha256 }])
+    ),
+  };
+  const updatedHistory = [
+    historyEntry,
+    ...(prevMeta?.history || []).filter((h) => h.version !== nextVersion),
+  ];
+  const finalMeta = {
+    ...initialMeta,
+    packages: historyEntry.packages,
+    history: updatedHistory,
+  };
+  fs.writeFileSync(prevMetaPath, JSON.stringify(finalMeta, null, 2) + '\n', 'utf8');
+
+  console.log('\n[AURUM-RELEASE] SUCCESS');
+  console.log(JSON.stringify({ version: nextVersion, previousVersion, releaseDate, packages: packageRecords }, null, 2));
+}
+
+main();

@@ -1,0 +1,936 @@
+/**
+ * AURUM — MySQL 8 Production Database Layer (Phase 3)
+ *
+ * Implements:
+ * - MySQL 8.0+ / InnoDB storage engine
+ * - utf8mb4 / utf8mb4_unicode_ci character collation
+ * - Parameterized query execution to prevent SQL injection
+ * - Connection pooling with health-check and auto-reconnect
+ * - ACID transactions with row-level locking (SELECT ... FOR UPDATE)
+ * - Foreign key constraints and cascading rules
+ * - Controlled and versioned schema migrations via `schema_migrations`
+ * - Production startup assertions (zero silent SQLite fallback in production)
+ */
+
+import mysql, { Pool, PoolConnection } from 'mysql2/promise';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { MysqlAdapter, setDatabaseClient } from './db.ts';
+
+export interface MysqlConfig {
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+  database: string;
+  connectionLimit: number;
+  connectTimeout: number;
+  ssl?: any;
+}
+
+export interface MigrationPlanStep {
+  order: number;
+  version: string;
+  name: string;
+  relativeParts: string[];
+  required: boolean;
+}
+
+export interface MigrationChecksumMismatch {
+  version: string;
+  file: string;
+  recordedChecksum: string;
+  currentChecksum: string;
+}
+
+export interface MigrationVerificationItem {
+  order: number;
+  version: string;
+  name: string;
+  file: string;
+  fileExists: boolean;
+  currentChecksum: string | null;
+  applied: boolean;
+  recordedAt: string | null;
+  recordedChecksum: string | null;
+  checksumStatus: 'MATCH' | 'MISMATCH' | 'MISSING_RECORDED_CHECKSUM' | 'PENDING' | 'FILE_MISSING';
+}
+
+export interface PartialMigrationRun {
+  version: string;
+  name: string;
+  status: 'IN_PROGRESS' | 'FAILED';
+  statementsExecuted: number;
+  totalStatements: number;
+  lastStatementIndex: number;
+  errorMessage: string | null;
+  startedAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface MigrationVerificationResult {
+  schemaMigrationsTableExists: boolean;
+  schemaMigrationRunsTableExists: boolean;
+  totalMigrations: number;
+  appliedCount: number;
+  pendingVersions: string[];
+  checksumMismatches: MigrationChecksumMismatch[];
+  missingFiles: string[];
+  partialMigrations: PartialMigrationRun[];
+  items: MigrationVerificationItem[];
+  isUpToDate: boolean;
+  canSafelyMigrate: boolean;
+  latestTargetVersion: string;
+}
+
+export interface MigrationRunResult {
+  success: boolean;
+  dryRun: boolean;
+  version: string;
+  appliedVersions: string[];
+  statementsExecuted: number;
+  alreadyApplied: boolean;
+  verification: MigrationVerificationResult;
+}
+
+export interface MigrationFailureDetails {
+  failedVersion: string;
+  migrationName: string;
+  migrationFile: string;
+  statementIndex: number;
+  totalStatements: number;
+  statementPreview: string;
+  committedPriorStatementsCount: number;
+  appliedVersionsBeforeFailure: string[];
+  checksum: string;
+  recordedInSchemaMigrations: false;
+  implicitDdlCommitWarning: string;
+  sqlError: string;
+  sqlCode?: string;
+  sqlErrno?: number;
+}
+
+export class MigrationExecutionError extends Error {
+  public readonly details: MigrationFailureDetails;
+
+  constructor(details: MigrationFailureDetails) {
+    super(
+      `[AURUM-MIGRATION-FAILED] Migration ${details.failedVersion} (${details.migrationFile}) failed at statement ${details.statementIndex}/${details.totalStatements}: ${details.sqlError}`
+    );
+    this.name = 'MigrationExecutionError';
+    this.details = details;
+  }
+}
+
+export class MysqlDatabase {
+  private pool: Pool | null = null;
+  private overrides?: Partial<MysqlConfig>;
+  private isConnected = false;
+  private adapter: MysqlAdapter | null = null;
+
+  constructor(config?: Partial<MysqlConfig>) {
+    this.overrides = config;
+  }
+
+  private getConfig(): MysqlConfig {
+    return {
+      host: this.overrides?.host || process.env.MYSQL_HOST || '127.0.0.1',
+      port: this.overrides?.port || Number(process.env.MYSQL_PORT) || 3306,
+      user: this.overrides?.user || process.env.MYSQL_USER || '',
+      password: this.overrides?.password ?? process.env.MYSQL_PASSWORD ?? '',
+      database: this.overrides?.database || process.env.MYSQL_DATABASE || '',
+      connectionLimit: this.overrides?.connectionLimit || Number(process.env.MYSQL_POOL_SIZE) || 10,
+      connectTimeout: this.overrides?.connectTimeout || Number(process.env.MYSQL_CONNECT_TIMEOUT_MS) || 8000,
+    };
+  }
+
+  public validateProductionConfig(): { valid: boolean; missing: string[] } {
+    const cfg = this.getConfig();
+    const missing: string[] = [];
+    if (!cfg.host) missing.push('MYSQL_HOST');
+    if (!cfg.user) missing.push('MYSQL_USER');
+    if (!cfg.database) missing.push('MYSQL_DATABASE');
+    return { valid: missing.length === 0, missing };
+  }
+
+  private validateDeploymentDatabaseTarget(): void {
+    const cfg = this.getConfig();
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    const aurumEnv = String(process.env.AURUM_ENV || '').trim().toLowerCase();
+    const database = String(cfg.database || '').trim().toLowerCase();
+    const prodDatabase = String(process.env.MYSQL_PROD_DATABASE || '').trim().toLowerCase();
+    const stagingAllowlist = String(process.env.AURUM_STAGING_DB_ALLOWLIST || '')
+      .split(/[;,]/).map((v) => v.trim().toLowerCase()).filter(Boolean);
+    const knownProductionDatabases = new Set([
+      'aurum_production', 'aurum_prod', 'production', 'aurum_live', 'aurum', 'newsycpt_paid',
+    ]);
+
+    if (nodeEnv === 'production' && aurumEnv !== 'staging' && aurumEnv !== 'production') {
+      throw new Error('[AURUM-DB-GUARD] NODE_ENV=production requires AURUM_ENV=staging or AURUM_ENV=production.');
+    }
+
+    if (aurumEnv === 'staging') {
+      if (!database) throw new Error('[AURUM-DB-GUARD] Staging requires MYSQL_DATABASE.');
+      if (stagingAllowlist.length === 0) {
+        throw new Error('[AURUM-DB-GUARD] Staging requires AURUM_STAGING_DB_ALLOWLIST.');
+      }
+      if (!stagingAllowlist.includes(database)) {
+        throw new Error(`[AURUM-DB-GUARD] Refusing unapproved staging database target: ${database}.`);
+      }
+      if (knownProductionDatabases.has(database) || (prodDatabase && database === prodDatabase)) {
+        throw new Error('[AURUM-DB-GUARD] Refusing to connect staging to a production database.');
+      }
+    } else if (aurumEnv === 'production') {
+      if (!prodDatabase) {
+        throw new Error('[AURUM-DB-GUARD] Production requires MYSQL_PROD_DATABASE to identify the approved database.');
+      }
+      if (!database || database !== prodDatabase) {
+        throw new Error('[AURUM-DB-GUARD] MYSQL_DATABASE does not match MYSQL_PROD_DATABASE.');
+      }
+      if (stagingAllowlist.includes(database)) {
+        throw new Error('[AURUM-DB-GUARD] Production database must not appear in AURUM_STAGING_DB_ALLOWLIST.');
+      }
+    }
+  }
+
+  public async connect(): Promise<boolean> {
+    const cfg = this.getConfig();
+    this.validateDeploymentDatabaseTarget();
+    if (process.env.NODE_ENV === 'production') {
+      const check = this.validateProductionConfig();
+      if (!check.valid) {
+        throw new Error(
+          `[AURUM-FATAL-PROD] Production refused to start: Missing required MySQL environment variables: ${check.missing.join(', ')}`
+        );
+      }
+    }
+
+    if (!cfg.user || !cfg.database) {
+      return false;
+    }
+
+    try {
+      this.pool = mysql.createPool({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
+        waitForConnections: true,
+        connectionLimit: cfg.connectionLimit,
+        queueLimit: 0,
+        charset: 'UTF8MB4_UNICODE_CI',
+        decimalNumbers: true,
+        connectTimeout: cfg.connectTimeout,
+        timezone: 'Z',
+      });
+
+      this.pool.on('connection', (connection: any) => {
+        connection.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'");
+      });
+
+      // Verify connection with authoritative health query
+      await this.pool.query('SELECT 1 AS health_check, UTC_TIMESTAMP() AS utc_now');
+      this.isConnected = true;
+      this.adapter = new MysqlAdapter(this.pool);
+      // Register global async database adapter
+      setDatabaseClient(this.adapter);
+
+      console.log(`[AURUM-MYSQL] Connected successfully to MySQL/MariaDB on ${cfg.host}:${cfg.port}/${cfg.database}`);
+      return true;
+    } catch (err: any) {
+      this.isConnected = false;
+      if (this.pool) {
+        await this.pool.end().catch(() => {});
+        this.pool = null;
+      }
+      const msg = `MySQL connection failed on ${cfg.host}:${cfg.port}/${cfg.database}: ${err.message}`;
+      if (process.env.NODE_ENV === 'production') {
+        console.error(`[AURUM-FATAL-PROD] ${msg}`);
+        throw new Error(`[AURUM-FATAL-PROD] Production refused to start: MySQL 8 database is required and unreachable. ${err.message}`);
+      }
+      console.log(`[AURUM-MYSQL-DEV] ${msg}`);
+      return false;
+    }
+  }
+
+  public getIsConnected(): boolean {
+    return this.isConnected;
+  }
+
+  public getPool(): Pool | null {
+    return this.pool;
+  }
+
+  public getAdapter(): MysqlAdapter | null {
+    return this.adapter;
+  }
+
+  /**
+   * Attach an existing or mock mysql2 Pool (used by automated migration runner tests)
+   */
+  public attachPoolForTesting(pool: Pool): void {
+    this.pool = pool;
+    this.isConnected = true;
+    this.adapter = new MysqlAdapter(pool);
+  }
+
+  /**
+   * Health check method verifying pool responsiveness
+   */
+  public async ping(): Promise<{ healthy: boolean; latencyMs: number }> {
+    if (!this.pool || !this.isConnected) {
+      return { healthy: false, latencyMs: -1 };
+    }
+    const start = Date.now();
+    try {
+      await this.pool.query('SELECT 1');
+      return { healthy: true, latencyMs: Date.now() - start };
+    } catch {
+      return { healthy: false, latencyMs: -1 };
+    }
+  }
+
+  /**
+   * Execute parameterized query returning typed rows
+   */
+  public async query<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const [results] = await this.pool.execute(sql, params);
+    return results as T[];
+  }
+
+  /**
+   * Execute parameterized command returning execution metadata
+   */
+  public async execute(sql: string, params: any[] = []): Promise<any> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const [result] = await this.pool.execute(sql, params);
+    return result;
+  }
+
+  /**
+   * Execute block within an ACID transaction with automated rollback on error
+   */
+  public async transaction<T>(callback: (connection: PoolConnection) => Promise<T>): Promise<T> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const connection = await this.pool.getConnection();
+    await connection.beginTransaction();
+    try {
+      const result = await callback(connection);
+      await connection.commit();
+      return result;
+    } catch (err) {
+      await connection.rollback();
+      throw err;
+    } finally {
+      connection.release();
+    }
+  }
+
+  private resolveMigrationFile(relativeParts: string[]): string | null {
+    const candidates = [
+      path.resolve(process.cwd(), ...relativeParts),
+      ...(typeof __dirname !== 'undefined'
+        ? [
+            path.resolve(__dirname, '..', ...relativeParts),
+            path.resolve(__dirname, '..', '..', ...relativeParts),
+          ]
+        : []),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  private splitSqlStatements(sqlContent: string): string[] {
+    const cleanedSql = sqlContent
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith('--'))
+      .join('\n');
+
+    return cleanedSql
+      .split(/;\s*(?:\r?\n|$)/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 5);
+  }
+
+  public getMigrationPlan(): MigrationPlanStep[] {
+    return [
+      {
+        order: 1,
+        version: '2026.03.01_v1',
+        name: 'production_mysql8_innodb_core_schema',
+        relativeParts: ['db', 'mysql_migration.sql'],
+        required: true,
+      },
+      {
+        order: 2,
+        version: '2026.03.15_v2_phase1_external_clients',
+        name: 'phase1_external_clients_and_prepaid_funding',
+        relativeParts: ['db', 'migrations', '002_phase1_external_clients_funding.sql'],
+        required: true,
+      },
+      {
+        order: 3,
+        version: '2026.03.22_v3_phase2_client_tasks',
+        name: 'phase2_client_tasks_and_approval_workflow',
+        relativeParts: ['db', 'migrations', '003_phase2_client_tasks_approval.sql'],
+        required: true,
+      },
+      {
+        order: 4,
+        version: '2026.04.01_v4_phase3_referral_programme',
+        name: 'phase3_one_level_referral_programme',
+        relativeParts: ['db', 'migrations', '004_phase3_referral_programme.sql'],
+        required: true,
+      },
+      {
+        order: 5,
+        version: '2026.04.10_v5_phase3_referral_completion',
+        name: 'phase3_referral_client_journey_and_manual_payout_confirmation',
+        relativeParts: ['db', 'migrations', '005_phase3_referral_completion.sql'],
+        required: true,
+      },
+      {
+        order: 6,
+        version: '2026.04.20_v6_google_oauth',
+        name: 'phase3_google_oauth_oidc_identity_linking',
+        relativeParts: ['db', 'migrations', '006_phase3_google_oauth.sql'],
+        required: true,
+      },
+      {
+        order: 7,
+        version: '2026.05.01_v7_wallet_financial_control',
+        name: 'wallet_and_financial_control_system',
+        relativeParts: ['db', 'migrations', '007_wallet_financial_control.sql'],
+        required: true,
+      },
+      {
+        order: 8,
+        version: '2026.05.10_v8_wallet_withdrawal_settlement',
+        name: 'wallet_withdrawal_lifecycle_and_settlement_control',
+        relativeParts: ['db', 'migrations', '008_wallet_withdrawal_settlement_control.sql'],
+        required: true,
+      },
+      {
+        order: 9,
+        version: '2026.05.20_v9_fraud_status_compatibility',
+        name: 'fraud_flags_status_enum_compatibility',
+        relativeParts: ['db', 'migrations', '009_fraud_status_compatibility.sql'],
+        required: true,
+      },
+      {
+        order: 10,
+        version: '2026.06.01_v10_purchase_referral_commissions',
+        name: 'purchase_based_10pct_referral_commissions',
+        relativeParts: ['db', 'migrations', '010_purchase_referral_commissions.sql'],
+        required: true,
+      },
+      {
+        order: 11,
+        version: '2026.06.15_v11_company_funding_workflow',
+        name: 'company_funding_allocation_and_authorization_workflow',
+        relativeParts: ['db', 'migrations', '011_company_funding_workflow.sql'],
+        required: true,
+      },
+      {
+        order: 12,
+        version: '2026.06.20_v12_drc_localization_demo_marketplace',
+        name: 'drc_localization_and_sample_task_marketplace',
+        relativeParts: ['db', 'migrations', '012_drc_localization_demo_marketplace.sql'],
+        required: true,
+      },
+      {
+        order: 13,
+        version: '2026.06.25_v13_launch_demo_directory_ledger',
+        name: 'drc_launch_population_directory_and_demo_ledger',
+        relativeParts: ['db', 'migrations', '013_drc_launch_demo_directory_ledger.sql'],
+        required: true,
+      },
+      {
+        order: 14,
+        version: '2026.07.05_v14_security_rbac_directory_reconciliation',
+        name: 'v14_security_rbac_directory_and_demo_reconciliation',
+        relativeParts: ['db', 'migrations', '014_v122_security_rbac_directory_reconciliation.sql'],
+        required: true,
+      },
+      {
+        order: 15,
+        version: '2026.07.15_v15_wallet_membership_checkout',
+        name: 'v15_wallet_funded_membership_checkout_and_cdf_pricing',
+        relativeParts: ['db', 'migrations', '015_wallet_membership_checkout.sql'],
+        required: true,
+      },
+      {
+        order: 16,
+        version: '2026.07.25_v16_database_driven_rbac_and_audit',
+        name: 'v16_database_driven_rbac_and_audit_logs',
+        relativeParts: ['db', 'migrations', '016_database_driven_rbac_and_audit.sql'],
+        required: true,
+      },
+      {
+        order: 17,
+        version: '2026.11.19_v17_user_language_and_bilingual_content',
+        name: 'user_language_preference_and_bilingual_content',
+        relativeParts: ['db', 'migrations', '017_user_language_and_bilingual_content.sql'],
+        required: true,
+      },
+      {
+        order: 18,
+        version: '2026.11.20_v18_departments_and_departmental_rbac',
+        name: 'v18_departments_and_departmental_rbac',
+        relativeParts: ['db', 'migrations', '018_departments_and_departmental_rbac.sql'],
+        required: true,
+      },
+      {
+        order: 19,
+        version: '2026.11.21_v19_department_history_and_campaign_bilingual',
+        name: 'v19_department_history_and_campaign_bilingual',
+        relativeParts: ['db', 'migrations', '019_department_history_and_campaign_bilingual.sql'],
+        required: true,
+      },
+      {
+        order: 20,
+        version: '2026.11.22_v20_user_management_password_reset_rbac_delegation',
+        name: 'v20_user_management_password_reset_rbac_delegation',
+        relativeParts: ['db', 'migrations', '020_user_management_password_reset_rbac_delegation.sql'],
+        required: true,
+      },
+      {
+        order: 21,
+        version: '2026.11.23_v21_usd_only_and_remove_demo',
+        name: 'v21_usd_only_and_remove_demo',
+        relativeParts: ['db', 'migrations', '021_usd_only_and_remove_demo.sql'],
+        required: true,
+      },
+      {
+        order: 22,
+        version: '2026.11.24_v22_usd_referral_accounting_and_hardening',
+        name: 'v22_usd_referral_accounting_and_hardening',
+        relativeParts: ['db', 'migrations', '022_usd_referral_accounting_and_hardening.sql'],
+        required: true,
+      },
+      {
+        order: 23,
+        version: '2026.11.24_v23_member_deposits_and_wallet_reconciliation',
+        name: 'v23_member_deposits_and_wallet_reconciliation',
+        relativeParts: ['db', 'migrations', '023_member_deposits_and_wallet_reconciliation.sql'],
+        required: true,
+      },
+      {
+        order: 24,
+        version: '2026.11.24_v24_clean_usd_referral_schema',
+        name: 'v24_clean_usd_referral_schema',
+        relativeParts: ['db', 'migrations', '024_clean_usd_referral_schema.sql'],
+        required: true,
+      },
+    ];
+  }
+
+  /**
+   * Read-only schema migration & SHA-256 checksum verification.
+   * Never creates tables or executes DDL; safe to call during production startup.
+   */
+  public async verifyMigrationState(): Promise<MigrationVerificationResult> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+
+    const migrationPlan = this.getMigrationPlan();
+    const conn = await this.pool.getConnection();
+    try {
+      const [tables] = await conn.query("SHOW TABLES LIKE 'schema_migrations'");
+      const schemaMigrationsTableExists = Array.isArray(tables) && tables.length > 0;
+
+      const recordedMap = new Map<
+        string,
+        { version: string; name: string; applied_at: string | null; checksum: string | null }
+      >();
+
+      if (schemaMigrationsTableExists) {
+        const [rows] = await conn.query(
+          'SELECT version, name, applied_at, checksum FROM schema_migrations ORDER BY applied_at ASC'
+        );
+        if (Array.isArray(rows)) {
+          for (const row of rows as any[]) {
+            recordedMap.set(String(row.version), {
+              version: String(row.version),
+              name: String(row.name || ''),
+              applied_at: row.applied_at ? String(row.applied_at) : null,
+              checksum: row.checksum ? String(row.checksum).trim() : null,
+            });
+          }
+        }
+      }
+
+      const items: MigrationVerificationItem[] = [];
+      const pendingVersions: string[] = [];
+      const checksumMismatches: MigrationChecksumMismatch[] = [];
+      const missingFiles: string[] = [];
+
+      for (const step of migrationPlan) {
+        const fileRel = step.relativeParts.join('/');
+        const filePath = this.resolveMigrationFile(step.relativeParts);
+        const fileExists = Boolean(filePath);
+        const currentChecksum = filePath
+          ? crypto.createHash('sha256').update(fs.readFileSync(filePath, 'utf-8')).digest('hex')
+          : null;
+
+        if (!fileExists && step.required) {
+          missingFiles.push(`${step.version} (${fileRel})`);
+        }
+
+        const recorded = recordedMap.get(step.version);
+        const applied = Boolean(recorded);
+        let checksumStatus: MigrationVerificationItem['checksumStatus'];
+
+        if (!fileExists) {
+          checksumStatus = 'FILE_MISSING';
+        } else if (!applied) {
+          checksumStatus = 'PENDING';
+          pendingVersions.push(step.version);
+        } else if (!recorded?.checksum) {
+          checksumStatus = 'MISSING_RECORDED_CHECKSUM';
+        } else if (recorded.checksum === currentChecksum) {
+          checksumStatus = 'MATCH';
+        } else {
+          checksumStatus = 'MISMATCH';
+          checksumMismatches.push({
+            version: step.version,
+            file: fileRel,
+            recordedChecksum: recorded.checksum,
+            currentChecksum: currentChecksum!,
+          });
+        }
+
+        items.push({
+          order: step.order,
+          version: step.version,
+          name: step.name,
+          file: fileRel,
+          fileExists,
+          currentChecksum,
+          applied,
+          recordedAt: recorded?.applied_at || null,
+          recordedChecksum: recorded?.checksum || null,
+          checksumStatus,
+        });
+      }
+
+      const [runTables] = await conn.query("SHOW TABLES LIKE 'schema_migration_runs'");
+      const schemaMigrationRunsTableExists = Array.isArray(runTables) && runTables.length > 0;
+      const partialMigrations: PartialMigrationRun[] = [];
+      if (schemaMigrationRunsTableExists) {
+        const [runRows] = await conn.query(
+          `SELECT version, name, status, statements_executed, total_statements, last_statement_index, error_message, started_at, updated_at
+           FROM schema_migration_runs
+           WHERE status IN ('IN_PROGRESS', 'FAILED')
+           ORDER BY updated_at DESC`
+        );
+        if (Array.isArray(runRows)) {
+          for (const row of runRows as any[]) {
+            const ver = String(row.version);
+            if (recordedMap.has(ver)) {
+              continue;
+            }
+            partialMigrations.push({
+              version: ver,
+              name: String(row.name || ''),
+              status: String(row.status).toUpperCase() === 'IN_PROGRESS' ? 'IN_PROGRESS' : 'FAILED',
+              statementsExecuted: Number(row.statements_executed || 0),
+              totalStatements: Number(row.total_statements || 0),
+              lastStatementIndex: Number(row.last_statement_index || 0),
+              errorMessage: row.error_message ? String(row.error_message) : null,
+              startedAt: row.started_at ? String(row.started_at) : null,
+              updatedAt: row.updated_at ? String(row.updated_at) : null,
+            });
+          }
+        }
+      }
+
+      const appliedCount = items.filter((item) => item.applied).length;
+      const canSafelyMigrate =
+        checksumMismatches.length === 0 && missingFiles.length === 0 && partialMigrations.length === 0;
+      const isUpToDate = canSafelyMigrate && pendingVersions.length === 0 && schemaMigrationsTableExists;
+      const latestTargetVersion = migrationPlan[migrationPlan.length - 1].version;
+
+      return {
+        schemaMigrationsTableExists,
+        schemaMigrationRunsTableExists,
+        totalMigrations: migrationPlan.length,
+        appliedCount,
+        pendingVersions,
+        checksumMismatches,
+        missingFiles,
+        partialMigrations,
+        items,
+        isUpToDate,
+        canSafelyMigrate,
+        latestTargetVersion,
+      };
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
+   * Halts immediately before DDL if any applied migration has a changed SHA-256 checksum
+   * or if an unrecovered partial/failed migration run is detected (unless allowPartialResume is set).
+   * Never records a failed migration in `schema_migrations`.
+   */
+  public async runSchemaMigration(options: { dryRun?: boolean; allowPartialResume?: boolean } = {}): Promise<MigrationRunResult> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+
+    const dryRun = Boolean(options.dryRun);
+    const allowPartialResume = Boolean(options.allowPartialResume);
+    const migrationPlan = this.getMigrationPlan();
+    const precheck = await this.verifyMigrationState();
+
+    if (precheck.missingFiles.length > 0) {
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Required migration file(s) missing: ${precheck.missingFiles.join(', ')}`
+      );
+    }
+
+    if (precheck.checksumMismatches.length > 0) {
+      const details = precheck.checksumMismatches
+        .map(
+          (m) =>
+            `${m.version} (${m.file}): recorded=${m.recordedChecksum} current=${m.currentChecksum}`
+        )
+        .join('; ');
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Checksum mismatch detected for previously applied migration(s). Deployment halted to protect database integrity: ${details}`
+      );
+    }
+
+    if (precheck.partialMigrations.length > 0 && !allowPartialResume) {
+      const details = precheck.partialMigrations
+        .map(
+          (p) =>
+            `${p.version} [${p.status}] stopped at statement ${p.lastStatementIndex}/${p.totalStatements}${p.errorMessage ? ` (${p.errorMessage})` : ''}`
+        )
+        .join('; ');
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Partial/failed migration run detected without explicit recovery flag: ${details}. ` +
+          'Inspect schema state with "node migrate.js --status" or restore backup; pass "--resume-partial" ONLY after verifying idempotency.'
+      );
+    }
+
+    for (const item of precheck.items) {
+      if (item.checksumStatus === 'MISSING_RECORDED_CHECKSUM') {
+        console.warn(
+          `[AURUM-MYSQL-WARN] Migration ${item.version} (${item.file}) is recorded in schema_migrations without a stored checksum.`
+        );
+      }
+    }
+
+    if (dryRun) {
+      let plannedStatements = 0;
+      for (const step of migrationPlan) {
+        if (!precheck.pendingVersions.includes(step.version)) {
+          continue;
+        }
+        const filePath = this.resolveMigrationFile(step.relativeParts)!;
+        const sqlContent = fs.readFileSync(filePath, 'utf-8');
+        plannedStatements += this.splitSqlStatements(sqlContent).length;
+      }
+
+      const latestVersion = migrationPlan[migrationPlan.length - 1].version;
+      return {
+        success: true,
+        dryRun: true,
+        version: latestVersion,
+        appliedVersions: [],
+        statementsExecuted: plannedStatements,
+        alreadyApplied: precheck.pendingVersions.length === 0,
+        verification: precheck,
+      };
+    }
+
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version VARCHAR(100) PRIMARY KEY,
+          name VARCHAR(150) NOT NULL,
+          applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          checksum VARCHAR(64)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+      await conn.query('ALTER TABLE schema_migrations MODIFY COLUMN version VARCHAR(100) NOT NULL');
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS schema_migration_runs (
+          version VARCHAR(100) PRIMARY KEY,
+          name VARCHAR(150) NOT NULL,
+          checksum VARCHAR(64) NOT NULL,
+          status ENUM('IN_PROGRESS', 'COMPLETED', 'FAILED') NOT NULL DEFAULT 'IN_PROGRESS',
+          statements_executed INT NOT NULL DEFAULT 0,
+          total_statements INT NOT NULL DEFAULT 0,
+          last_statement_index INT NOT NULL DEFAULT 0,
+          error_message TEXT NULL,
+          started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          completed_at TIMESTAMP NULL DEFAULT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      let totalStatements = 0;
+      const newlyApplied: string[] = [];
+
+      for (const step of migrationPlan) {
+        const fileRel = step.relativeParts.join('/');
+        const filePath = this.resolveMigrationFile(step.relativeParts);
+        if (!filePath) {
+          if (step.required) {
+            throw new Error(`Migration file not found for ${step.version}: ${fileRel}`);
+          }
+          continue;
+        }
+
+        const sqlContent = fs.readFileSync(filePath, 'utf-8');
+        const checksum = crypto.createHash('sha256').update(sqlContent).digest('hex');
+
+        const [existing] = await conn.query(
+          'SELECT version, checksum FROM schema_migrations WHERE version = ?',
+          [step.version]
+        );
+
+        if (Array.isArray(existing) && existing.length > 0) {
+          const firstRow = existing[0] as any;
+          const existingChecksum = firstRow?.checksum ? String(firstRow.checksum).trim() : null;
+          if (existingChecksum && existingChecksum !== checksum) {
+            throw new Error(
+              `[AURUM-MIGRATION-HALT] Checksum mismatch for already applied migration ${step.version} (${fileRel}): recorded=${existingChecksum} current=${checksum}`
+            );
+          }
+          console.log(`[AURUM-MYSQL] Migration ${step.version} already applied and checksum verified.`);
+          continue;
+        }
+
+        const statements = this.splitSqlStatements(sqlContent);
+        await conn.query(
+          `INSERT INTO schema_migration_runs (version, name, checksum, status, statements_executed, total_statements, last_statement_index, error_message, started_at, updated_at, completed_at)
+           VALUES (?, ?, ?, 'IN_PROGRESS', 0, ?, 0, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL)
+           ON DUPLICATE KEY UPDATE
+             name = VALUES(name),
+             checksum = VALUES(checksum),
+             status = 'IN_PROGRESS',
+             statements_executed = 0,
+             total_statements = VALUES(total_statements),
+             last_statement_index = 0,
+             error_message = NULL,
+             started_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP,
+             completed_at = NULL`,
+          [step.version, step.name, checksum, statements.length]
+        );
+
+        await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+        let stepCount = 0;
+        try {
+          for (let i = 0; i < statements.length; i++) {
+            const stmt = statements[i];
+            try {
+              await conn.query(stmt);
+              stepCount++;
+              await conn.query(
+                `UPDATE schema_migration_runs
+                 SET statements_executed = ?, last_statement_index = ?, updated_at = CURRENT_TIMESTAMP
+                 WHERE version = ?`,
+                [stepCount, i + 1, step.version]
+              );
+            } catch (sqlErr: any) {
+              const errMsg = sqlErr?.message || String(sqlErr);
+              await conn
+                .query(
+                  `UPDATE schema_migration_runs
+                   SET status = 'FAILED', statements_executed = ?, last_statement_index = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE version = ?`,
+                  [stepCount, i + 1, errMsg.slice(0, 2000), step.version]
+                )
+                .catch(() => {});
+              const failureDetails: MigrationFailureDetails = {
+                failedVersion: step.version,
+                migrationName: step.name,
+                migrationFile: fileRel,
+                statementIndex: i + 1,
+                totalStatements: statements.length,
+                statementPreview: stmt.replace(/\s+/g, ' ').slice(0, 220),
+                committedPriorStatementsCount: i,
+                appliedVersionsBeforeFailure: [...newlyApplied],
+                checksum,
+                recordedInSchemaMigrations: false,
+                implicitDdlCommitWarning:
+                  `MariaDB/MySQL DDL statements (CREATE TABLE, ALTER TABLE) trigger implicit commits and are NOT rolled back on error. ` +
+                  `${i} statement(s) prior to statement #${i + 1} in ${fileRel} may already be committed. ` +
+                  `Version ${step.version} was NOT recorded in schema_migrations. Inspect schema state or restore pre-migration backup before retrying.`,
+                sqlError: errMsg,
+                sqlCode: sqlErr?.code,
+                sqlErrno: sqlErr?.errno,
+              };
+              console.error('[AURUM-MIGRATION-FAILED]', JSON.stringify(failureDetails));
+              throw new MigrationExecutionError(failureDetails);
+            }
+          }
+        } finally {
+          await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+        }
+
+        // Recorded ONLY after all statements in this migration file succeeded
+        await conn.query(
+          `UPDATE schema_migration_runs
+           SET status = 'COMPLETED', statements_executed = ?, last_statement_index = ?, error_message = NULL, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+           WHERE version = ?`,
+          [stepCount, statements.length, step.version]
+        );
+        await conn.query(
+          'INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
+          [step.version, step.name, checksum]
+        );
+        await conn.query(
+          "UPDATE schema_migrations SET checksum = ? WHERE version = ? AND (checksum IS NULL OR checksum = '')",
+          [checksum, step.version]
+        );
+
+        totalStatements += stepCount;
+        newlyApplied.push(step.version);
+        console.log(`[AURUM-MYSQL] Schema migration ${step.version} applied successfully (${stepCount} statements)`);
+      }
+
+      const postCheck = await this.verifyMigrationState();
+      const latestVersion = migrationPlan[migrationPlan.length - 1].version;
+      return {
+        success: true,
+        dryRun: false,
+        version: latestVersion,
+        appliedVersions: newlyApplied,
+        statementsExecuted: totalStatements,
+        alreadyApplied: newlyApplied.length === 0,
+        verification: postCheck,
+      };
+    } finally {
+      conn.release();
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.pool) {
+      await this.pool.end().catch(() => {});
+      this.pool = null;
+      this.isConnected = false;
+      this.adapter = null;
+    }
+  }
+}
+
+export const mysqlDb = new MysqlDatabase();
