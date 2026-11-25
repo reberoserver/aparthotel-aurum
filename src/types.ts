@@ -885,6 +885,8 @@ export interface WalletWithdrawalRequest {
   reversal_verification_notes?: string | null;
   reversal_evidence_reference?: string | null;
   reversal_evidence_source?: 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE' | string | null;
+  reversal_verification_mode?: 'ADMIN_MANUAL_REVIEW' | 'PROVIDER_API_CONFIRMED' | 'UNVERIFIED_PROVIDER_CLAIM' | string | null;
+  reversal_provider_api_confirmed?: boolean;
   reversal_evidence_original_name?: string | null;
   reversal_evidence_mime_type?: string | null;
   reversal_evidence_size_bytes?: number | null;

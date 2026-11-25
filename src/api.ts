@@ -1299,7 +1299,7 @@ export const api = {
       reversalReference?: string;
       reversalExternalReference?: string;
       reversalEvidenceReference?: string;
-      evidenceVerificationSource?: 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE';
+      evidenceVerificationSource?: 'MANUALLY_VERIFIED_EVIDENCE';
       evidenceBase64?: string;
       evidenceFileName?: string;
       evidenceMimeType?: string;

@@ -15294,8 +15294,8 @@ export async function runAutomatedTestSuite(): Promise<{
           return `missingRef=400, missingBinary=400, spoofedMagicBytes=400, oversized=400`;
         });
 
-        // WSEC-16: Evidence source classification validation (MANUALLY_VERIFIED_EVIDENCE vs PROVIDER_CONFIRMED_EVIDENCE)
-        await test('WSEC-16', 'PAYOUT_REVERSAL_SECURITY', 'Requires Explicit Evidence Source & Distinguishes Manually Verified vs Provider Confirmed Proof', async () => {
+        // WSEC-16: Evidence source classification validation (rejects unintegrated PROVIDER_CONFIRMED_EVIDENCE claim; enforces MANUALLY_VERIFIED_EVIDENCE)
+        await test('WSEC-16', 'PAYOUT_REVERSAL_SECURITY', 'Rejects Unintegrated PROVIDER_CONFIRMED_EVIDENCE Claims and Records Explicit Admin Manual Review Classification', async () => {
           const settled = await createSettledWsecWithdrawal(wsecMemA, 'evid_src', 1200);
           const badSrc = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
             token: usdAdmin3.token,
@@ -15311,7 +15311,7 @@ export async function runAutomatedTestSuite(): Promise<{
               notes: 'Invalid verification source probe',
             },
           });
-          const provSrc = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+          const provClaim = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
             body: {
@@ -15322,22 +15322,106 @@ export async function runAutomatedTestSuite(): Promise<{
               reversalEvidenceBase64: samplePdfBase64,
               reversalEvidenceFileName: 'provider_rev.pdf',
               reversalEvidenceMimeType: 'application/pdf',
-              notes: 'Payment provider portal confirmed disbursement reversal',
+              notes: 'Attempt to self-classify admin upload as provider-confirmed',
+            },
+          });
+          const manSrc = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `MAN-CONF-${wsecTs}`,
+              evidenceReference: `MT103-MAN-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'manual_rev.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Admin uploaded written bank return notice for second-admin manual review',
             },
           });
           const dbRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const submitEvent = await testDb.queryOne<any>(
+            "SELECT * FROM wallet_withdrawal_events WHERE withdrawal_id = ? AND action = 'SUBMIT_PAYOUT_REVERSAL' ORDER BY created_at DESC LIMIT 1",
+            [settled.id]
+          );
+          const submitAudit = await testDb.queryOne<any>(
+            "SELECT * FROM audit_logs WHERE resource_id = ? AND action = 'ADMIN_WITHDRAWAL_SUBMIT_PAYOUT_REVERSAL' ORDER BY created_at DESC LIMIT 1",
+            [settled.id]
+          );
           if (dbRow?.reversal_evidence_file_path) {
             wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path)));
           }
+          const evMeta = submitEvent?.metadata_json ? JSON.parse(submitEvent.metadata_json) : {};
+          const audMeta = submitAudit?.details_json ? JSON.parse(submitAudit.details_json) : {};
           if (
             badSrc.status !== 400 ||
             badSrc.data?.code !== 'INVALID_EVIDENCE_SOURCE' ||
-            provSrc.status !== 202 ||
-            dbRow.reversal_evidence_source !== 'PROVIDER_CONFIRMED_EVIDENCE'
+            provClaim.status !== 400 ||
+            provClaim.data?.code !== 'PROVIDER_CONFIRMATION_UNAVAILABLE' ||
+            manSrc.status !== 202 ||
+            manSrc.data?.withdrawal?.reversal_verification_mode !== 'ADMIN_MANUAL_REVIEW' ||
+            manSrc.data?.withdrawal?.reversal_provider_api_confirmed !== false ||
+            dbRow.reversal_evidence_source !== 'MANUALLY_VERIFIED_EVIDENCE' ||
+            evMeta.verificationMode !== 'ADMIN_MANUAL_REVIEW' ||
+            evMeta.providerApiConfirmed !== false ||
+            audMeta.verificationMode !== 'ADMIN_MANUAL_REVIEW' ||
+            audMeta.providerApiConfirmed !== false
           ) {
-            throw new Error(`Evidence source check failed: bad=${badSrc.status}, prov=${provSrc.status}, db=${dbRow?.reversal_evidence_source}`);
+            throw new Error(
+              `Evidence source check failed: bad=${badSrc.status}/${badSrc.data?.code}, provClaim=${provClaim.status}/${provClaim.data?.code}, man=${manSrc.status}, db=${dbRow?.reversal_evidence_source}, evMeta=${JSON.stringify(evMeta)}`
+            );
           }
-          return `invalidSource=400(${badSrc.data.code}), providerConfirmedStored=true(202)`;
+
+          // Also ensure VERIFY_PAYOUT_REVERSAL refuses to finalize if a stored row somehow claims PROVIDER_CONFIRMED_EVIDENCE without integration
+          const settledUnver = await createSettledWsecWithdrawal(wsecMemA, 'evid_unver_prov', 1200);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settledUnver.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `MAN-UNVER-${wsecTs}`,
+              evidenceReference: `MT103-UNVER-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'unver_prov.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Stage reversal pending then inject PROVIDER_CONFIRMED_EVIDENCE to verify Step 2 guard',
+            },
+          });
+          const uRow = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settledUnver.id]);
+          if (uRow?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(uRow.reversal_evidence_file_path)));
+          }
+          await testDb.execute(
+            "UPDATE wallet_withdrawal_requests SET reversal_evidence_source = 'PROVIDER_CONFIRMED_EVIDENCE' WHERE id = ?",
+            [settledUnver.id]
+          );
+          const beforeBlockedVer = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const blockedVerify = await apiCall('POST', `/admin/wallets/withdrawals/${settledUnver.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Should refuse finalizing unverified provider claim' },
+          });
+          const afterBlockedVer = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          // Restore source and reject back to reconciliation / keep completed cleanly so treasury stays consistent
+          await apiCall('POST', `/admin/wallets/withdrawals/${settledUnver.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'REJECT_PAYOUT_REVERSAL', notes: 'Escalate unverified provider claim to reconciliation' },
+          });
+          await apiCall('POST', `/admin/wallets/withdrawals/${settledUnver.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'RESOLVE_REVERSAL_KEEP_COMPLETED', notes: 'Keep payout completed after rejecting unverified claim' },
+          });
+          if (
+            blockedVerify.status !== 409 ||
+            blockedVerify.data?.code !== 'UNVERIFIED_PROVIDER_CONFIRMATION' ||
+            Number(afterBlockedVer.available_balance) !== Number(beforeBlockedVer.available_balance)
+          ) {
+            throw new Error(`Step 2 guard failed on unverified provider claim: status=${blockedVerify.status}, code=${blockedVerify.data?.code}`);
+          }
+          return `invalidSource=400, providerClaimBlocked=400(${provClaim.data.code}), manualAccepted=202(providerApiConfirmed=false), step2ProviderClaimBlocked=409`;
         });
 
         // WSEC-17: Step 1 SUBMIT_PAYOUT_REVERSAL & REVERSE_PAYOUT alias leave wallet credit at ZERO
@@ -15542,6 +15626,13 @@ export async function runAutomatedTestSuite(): Promise<{
           });
           const afterW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
           const dbRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const revLedgerTx = await testDb.queryOne<any>('SELECT * FROM wallet_transactions WHERE id = ?', [dbRow?.reversed_payout_tx_id]);
+          const verAudit = await testDb.queryOne<any>(
+            "SELECT * FROM audit_logs WHERE resource_id = ? AND action = 'ADMIN_WITHDRAWAL_VERIFY_PAYOUT_REVERSAL' ORDER BY created_at DESC LIMIT 1",
+            [settled.id]
+          );
+          const revLedgerMeta = revLedgerTx?.metadata_json ? JSON.parse(revLedgerTx.metadata_json) : {};
+          const verAuditMeta = verAudit?.details_json ? JSON.parse(verAudit.details_json) : {};
           const inv = await verifyV23Invariants(wsecMemA.userId);
           if (
             sub.status !== 202 ||
@@ -15550,11 +15641,18 @@ export async function runAutomatedTestSuite(): Promise<{
             dbRow.reversal_submitted_by !== usdAdmin3.userId ||
             dbRow.reversal_verified_by !== adminUserId ||
             !dbRow.reversed_payout_tx_id ||
+            ver.data?.withdrawal?.reversal_verification_mode !== 'ADMIN_MANUAL_REVIEW' ||
+            ver.data?.withdrawal?.reversal_provider_api_confirmed !== false ||
+            revLedgerMeta.verificationMode !== 'ADMIN_MANUAL_DUAL_CONTROL_REVIEW' ||
+            revLedgerMeta.providerApiConfirmed !== false ||
+            revLedgerMeta.independentlyConfirmedByProvider !== false ||
+            verAuditMeta.verificationMode !== 'ADMIN_MANUAL_REVIEW' ||
+            verAuditMeta.providerApiConfirmed !== false ||
             Number(afterW.available_balance) !== Number(beforeW.available_balance) + 1200 ||
             Number(afterW.total_paid_earnings) !== Number(beforeW.total_paid_earnings) - 1200 ||
             !inv.isBalanced
           ) {
-            throw new Error(`Atomic reversal verification failed: sub=${sub.status}, ver=${ver.status}, db=${JSON.stringify(dbRow)}`);
+            throw new Error(`Atomic reversal verification failed: sub=${sub.status}, ver=${ver.status}, db=${JSON.stringify(dbRow)}, revMeta=${JSON.stringify(revLedgerMeta)}, audMeta=${JSON.stringify(verAuditMeta)}`);
           }
 
           // WSEC-21 inline check: Duplicate reversal blocked 409
@@ -15761,7 +15859,7 @@ export async function runAutomatedTestSuite(): Promise<{
               action: 'SUBMIT_PAYOUT_REVERSAL',
               reversalReference: `BNK-FROZEN-${wsecTs}`,
               evidenceReference: `MT103-FROZEN-${wsecTs}`,
-              evidenceVerificationSource: 'PROVIDER_CONFIRMED_EVIDENCE',
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
               reversalEvidenceBase64: samplePdfBase64,
               reversalEvidenceFileName: 'frozen_return.pdf',
               reversalEvidenceMimeType: 'application/pdf',
@@ -15851,6 +15949,322 @@ export async function runAutomatedTestSuite(): Promise<{
             throw new Error(`Treasury reconciliation drift during reversal pending/recon states: invA=${JSON.stringify(invMem)}, settled=${settledBefore}->${settledAfter}, discrepancies=${discrepanciesBefore}->${discrepanciesAfter}`);
           }
           return `walletBalanced=true, newDiscrepancies=0(${discrepanciesBefore}->${discrepanciesAfter}), settledOutflowsPreserved=${settledAfter}`;
+        });
+
+        // WSEC-26: Legacy missing-hash wallet_transactions exact replay does NOT backfill hash or mutate balances
+        await test('WSEC-26', 'IDEMPOTENCY_SECURITY', 'Legacy wallet_transactions With Missing Hash Replays Strictly Equivalent Requests Without Hash Backfill', async () => {
+          const legKey = `WSEC-LEG-TX-${wsecTs}`;
+          const baseTxInput = {
+            userId: wsecMemA.userId,
+            transactionType: 'VERIFIED_EXTERNAL_FUNDING',
+            transactionCategory: 'EXTERNAL_FUNDING',
+            direction: 'CREDIT' as const,
+            amount: 700,
+            currency: 'USD',
+            bucketTarget: 'AVAILABLE' as const,
+            status: 'COMPLETED' as const,
+            referenceType: 'ADMIN_MANUAL_TOPUP',
+            referenceId: `leg_ref_${wsecTs}`,
+            fundingSourceType: 'VERIFIED_EXTERNAL_MOMO_OR_BANK',
+            fundingClassification: 'VERIFIED_EXTERNAL_FUNDING',
+            isWithdrawable: true,
+            actorId: adminUserId,
+            description: 'Legacy external wire settlement',
+            reason: 'Legacy verified settlement deposit',
+            externalReference: `EXT-LEG-${wsecTs}`,
+            metadata: { channel: 'BANK_WIRE', batchTag: 'L1' },
+            idempotencyKey: legKey,
+          };
+
+          const seeded = await testDb.transaction((trx) => applyWalletTransactionInTrx(trx, baseTxInput));
+          // Simulate pre-V25 database state: strip idempotency_payload_hash & central key record
+          await testDb.execute('UPDATE wallet_transactions SET idempotency_payload_hash = NULL WHERE id = ?', [seeded.transaction.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [legKey]);
+
+          const wBefore = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          // Replay with reordered metadata keys — must be accepted as exact semantic match without backfill
+          const replay = await testDb.transaction((trx) =>
+            applyWalletTransactionInTrx(trx, {
+              ...baseTxInput,
+              metadata: { batchTag: 'L1', channel: 'BANK_WIRE' },
+            })
+          );
+          const wAfter = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const rowAfter = await testDb.queryOne<any>('SELECT * FROM wallet_transactions WHERE id = ?', [seeded.transaction.id]);
+          const centralAfter = await testDb.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [legKey]);
+          const inv = await verifyV23Invariants(wsecMemA.userId);
+
+          if (
+            replay.idempotentReplay !== true ||
+            replay.transaction.id !== seeded.transaction.id ||
+            rowAfter.idempotency_payload_hash !== null ||
+            centralAfter !== null ||
+            Number(wAfter.available_balance) !== Number(wBefore.available_balance) ||
+            !inv.isBalanced
+          ) {
+            throw new Error(
+              `Legacy equivalent replay check failed: replay=${replay.idempotentReplay}, hash=${rowAfter?.idempotency_payload_hash}, central=${Boolean(centralAfter)}, balanced=${inv.isBalanced}`
+            );
+          }
+          return `legacyEquivalentReplay=true, hashRemainsNull=true, noCentralKeyBackfill=true, balanced=true`;
+        });
+
+        // WSEC-27: Legacy missing-hash wallet_transactions rejects ALL semantic field/metadata mismatches 409 without hash backfill
+        await test('WSEC-27', 'IDEMPOTENCY_SECURITY', 'Legacy wallet_transactions With Missing Hash Rejects Differing Semantic Fields, Buckets & Metadata With 409', async () => {
+          const legKey = `WSEC-LEG-TX-${wsecTs}`;
+          const baseTxInput: Parameters<typeof applyWalletTransactionInTrx>[1] = {
+            userId: wsecMemA.userId,
+            transactionType: 'VERIFIED_EXTERNAL_FUNDING',
+            transactionCategory: 'EXTERNAL_FUNDING',
+            direction: 'CREDIT',
+            amount: 700,
+            currency: 'USD',
+            bucketTarget: 'AVAILABLE',
+            status: 'COMPLETED',
+            referenceType: 'ADMIN_MANUAL_TOPUP',
+            referenceId: `leg_ref_${wsecTs}`,
+            fundingSourceType: 'VERIFIED_EXTERNAL_MOMO_OR_BANK',
+            fundingClassification: 'VERIFIED_EXTERNAL_FUNDING',
+            isWithdrawable: true,
+            actorId: adminUserId,
+            description: 'Legacy external wire settlement',
+            reason: 'Legacy verified settlement deposit',
+            externalReference: `EXT-LEG-${wsecTs}`,
+            metadata: { channel: 'BANK_WIRE', batchTag: 'L1' },
+            idempotencyKey: legKey,
+          };
+
+          const wBefore = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const mutations: Array<{ label: string; patch: Partial<Parameters<typeof applyWalletTransactionInTrx>[1]> }> = [
+            { label: 'externalReference', patch: { externalReference: `EXT-LEG-DIFF-${wsecTs}` } },
+            { label: 'fundingSourceType', patch: { fundingSourceType: 'AURUM_REFUND_POOL' } },
+            { label: 'fundingClassification', patch: { fundingClassification: 'OTHER_AUTHORIZED_CREDIT' } },
+            { label: 'isWithdrawable', patch: { isWithdrawable: false } },
+            { label: 'transactionCategory', patch: { transactionCategory: 'REFUND' } },
+            { label: 'direction', patch: { direction: 'DEBIT' } },
+            { label: 'bucketTarget', patch: { bucketTarget: 'PROMOTIONAL' } },
+            { label: 'status', patch: { status: 'PENDING' } },
+            { label: 'description', patch: { description: 'Altered legacy wire settlement' } },
+            { label: 'reason', patch: { reason: 'Altered legacy reason' } },
+            { label: 'reversedTransactionId', patch: { reversedTransactionId: 'wtx_fake_reversed_id' } },
+            { label: 'metadataValue', patch: { metadata: { channel: 'MOBILE_MONEY', batchTag: 'L1' } } },
+            { label: 'metadataExtraKey', patch: { metadata: { channel: 'BANK_WIRE', batchTag: 'L1', extra: 1 } } },
+            { label: 'metadataEmpty', patch: { metadata: undefined } },
+          ];
+
+          for (const m of mutations) {
+            let status = 0;
+            let code = '';
+            await testDb.transaction(async (trx) => {
+              try {
+                await applyWalletTransactionInTrx(trx, { ...baseTxInput, ...m.patch });
+              } catch (err: any) {
+                status = Number(err?.statusCode || 0);
+                code = String(err?.code || '');
+              }
+            });
+            if (status !== 409 || code !== 'IDEMPOTENCY_KEY_CONFLICT') {
+              throw new Error(`Legacy mutation '${m.label}' was NOT rejected 409 (got ${status}/${code})`);
+            }
+          }
+
+          // Also test legacy row with corrupted/unreconstructible metadata_json -> must return 409
+          const corruptKey = `WSEC-LEG-CORRUPT-${wsecTs}`;
+          const seededCorrupt = await testDb.transaction((trx) =>
+            applyWalletTransactionInTrx(trx, {
+              ...baseTxInput,
+              idempotencyKey: corruptKey,
+              externalReference: `EXT-CORR-${wsecTs}`,
+              referenceId: `corr_${wsecTs}`,
+              metadata: undefined,
+            })
+          );
+          await testDb.execute(
+            "UPDATE wallet_transactions SET idempotency_payload_hash = NULL, metadata_json = '{broken_json' WHERE id = ?",
+            [seededCorrupt.transaction.id]
+          );
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [corruptKey]);
+
+          let corruptStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyWalletTransactionInTrx(trx, {
+                ...baseTxInput,
+                idempotencyKey: corruptKey,
+                externalReference: `EXT-CORR-${wsecTs}`,
+                referenceId: `corr_${wsecTs}`,
+                metadata: undefined,
+              });
+            } catch (err: any) {
+              corruptStatus = Number(err?.statusCode || 0);
+            }
+          });
+          // Restore valid metadata_json so ledger inspection remains clean
+          await testDb.execute(
+            'UPDATE wallet_transactions SET metadata_json = ? WHERE id = ?',
+            [JSON.stringify({ bucketTarget: 'AVAILABLE', promoBefore: 0, promoAfter: 0, promoDelta: 0, reservedBefore: 0, reservedAfter: 0 }), seededCorrupt.transaction.id]
+          );
+
+          const wAfter = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const rowCheck = await testDb.queryOne<any>('SELECT idempotency_payload_hash FROM wallet_transactions WHERE idempotency_key = ?', [legKey]);
+          const centralCheck = await testDb.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [legKey]);
+          const inv = await verifyV23Invariants(wsecMemA.userId);
+
+          if (
+            corruptStatus !== 409 ||
+            rowCheck?.idempotency_payload_hash !== null ||
+            centralCheck !== null ||
+            Number(wAfter.available_balance) !== Number(wBefore.available_balance) + 700 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Legacy conflict side-effect check failed: corruptStatus=${corruptStatus}, hash=${rowCheck?.idempotency_payload_hash}, central=${Boolean(centralCheck)}, avail=${wBefore.available_balance}->${wAfter.available_balance}`);
+          }
+          return `rejectedMutations=${mutations.length}(all 409), corruptMetadata=409, hashRemainsNull=true, balanced=true`;
+        });
+
+        // WSEC-28: Legacy missing-hash deposit, withdrawal & admin topup rows enforce strict equivalence without backfill
+        await test('WSEC-28', 'IDEMPOTENCY_SECURITY', 'Legacy Deposit, Withdrawal & Admin Topup Rows Without Hashes Enforce Strict Field Equivalence Without Backfill', async () => {
+          // 1. Legacy deposit row
+          const legDepKey = `WSEC-LEG-DEP-${wsecTs}`;
+          const legDepExt = `LEG-CASH-${wsecTs}`;
+          const dCreate = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: {
+              amount: 2100,
+              paymentMethod: 'CASH_OFFICE_USD',
+              externalReference: legDepExt,
+              notes: 'Legacy cash slip A',
+              idempotencyKey: legDepKey,
+            },
+          });
+          if (dCreate.status !== 201) throw new Error(`Legacy deposit seed failed: ${dCreate.status}`);
+          await testDb.execute('UPDATE wallet_deposit_requests SET idempotency_payload_hash = NULL WHERE id = ?', [dCreate.data.deposit.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [legDepKey]);
+
+          const dReplay = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: {
+              amount: 2100,
+              paymentMethod: 'CASH_OFFICE_USD',
+              externalReference: legDepExt,
+              notes: 'Legacy cash slip A',
+              idempotencyKey: legDepKey,
+            },
+          });
+          const dNotesDiff = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: {
+              amount: 2100,
+              paymentMethod: 'CASH_OFFICE_USD',
+              externalReference: legDepExt,
+              notes: 'Legacy cash slip B',
+              idempotencyKey: legDepKey,
+            },
+          });
+          const dRow = await testDb.queryOne<any>('SELECT idempotency_payload_hash FROM wallet_deposit_requests WHERE id = ?', [dCreate.data.deposit.id]);
+          const dCentral = await testDb.queryOne<any>('SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ?', [legDepKey]);
+
+          // 2. Legacy withdrawal row + legacy payout_method mismatch
+          const legWdrKey = `WSEC-LEG-WDR-${wsecTs}`;
+          const wCreate = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 1300, destinationPhone: '+243810000999', idempotencyKey: legWdrKey },
+          });
+          if (wCreate.status !== 201) throw new Error(`Legacy withdrawal seed failed: ${wCreate.status}`);
+          await testDb.execute('UPDATE wallet_withdrawal_requests SET idempotency_payload_hash = NULL WHERE id = ?', [wCreate.data.withdrawal.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [legWdrKey]);
+
+          const wReplay = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 1300, destinationPhone: '+243810000999', idempotencyKey: legWdrKey },
+          });
+          await testDb.execute("UPDATE wallet_withdrawal_requests SET payout_method = 'MANUAL_MOMO_VERIFIED' WHERE id = ?", [wCreate.data.withdrawal.id]);
+          const wMethodDiff = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 1300, destinationPhone: '+243810000999', idempotencyKey: legWdrKey },
+          });
+          await testDb.execute("UPDATE wallet_withdrawal_requests SET payout_method = 'MANUAL_TREASURY_USD' WHERE id = ?", [wCreate.data.withdrawal.id]);
+
+          // 3. Legacy direct admin topup row (no dual approval)
+          const legTopKey = `WSEC-LEG-TOP-${wsecTs}`;
+          const aCreate = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 400,
+              classification: 'REFUND',
+              externalReference: `EXT-TOP-${wsecTs}`,
+              reason: 'Legacy direct refund credit',
+              idempotencyKey: legTopKey,
+            },
+          });
+          if (aCreate.status !== 201) throw new Error(`Legacy topup seed failed: ${aCreate.status}`);
+          await testDb.execute('UPDATE wallet_transactions SET idempotency_payload_hash = NULL WHERE id = ?', [aCreate.data.transaction.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key IN (?, ?)', [legTopKey, `TOPUP-${legTopKey}`]);
+
+          const aReplay = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 400,
+              classification: 'REFUND',
+              externalReference: `EXT-TOP-${wsecTs}`,
+              reason: 'Legacy direct refund credit',
+              idempotencyKey: legTopKey,
+            },
+          });
+          const aReasonDiff = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 400,
+              classification: 'REFUND',
+              externalReference: `EXT-TOP-${wsecTs}`,
+              reason: 'Tampered refund reason',
+              idempotencyKey: legTopKey,
+            },
+          });
+          const aExtDiff = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 400,
+              classification: 'REFUND',
+              externalReference: `EXT-TOP-OTHER-${wsecTs}`,
+              reason: 'Legacy direct refund credit',
+              idempotencyKey: legTopKey,
+            },
+          });
+          const aRow = await testDb.queryOne<any>('SELECT idempotency_payload_hash FROM wallet_transactions WHERE id = ?', [aCreate.data.transaction.id]);
+          const aCentral = await testDb.queryOne<any>('SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ?', [legTopKey]);
+
+          if (
+            dReplay.status !== 200 ||
+            dReplay.data?.idempotentReplay !== true ||
+            dNotesDiff.status !== 409 ||
+            dRow?.idempotency_payload_hash !== null ||
+            dCentral !== null ||
+            wReplay.status !== 200 ||
+            wReplay.data?.idempotentReplay !== true ||
+            wMethodDiff.status !== 409 ||
+            aReplay.status !== 200 ||
+            aReplay.data?.idempotentReplay !== true ||
+            aReasonDiff.status !== 409 ||
+            aExtDiff.status !== 409 ||
+            aRow?.idempotency_payload_hash !== null ||
+            aCentral !== null
+          ) {
+            throw new Error(
+              `Legacy request idempotency mismatch: d=(${dReplay.status}/${dNotesDiff.status}), w=(${wReplay.status}/${wMethodDiff.status}), a=(${aReplay.status}/${aReasonDiff.status}/${aExtDiff.status})`
+            );
+          }
+          return `deposit=200/409, withdrawal=200/409(methodMismatch), directTopup=200/409/409, noBackfill=true`;
         });
       } finally {
         for (const evFile of wCompEvidencePaths) {

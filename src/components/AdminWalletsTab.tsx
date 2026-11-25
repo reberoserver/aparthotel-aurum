@@ -105,9 +105,6 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
   const [wdrEvidRefs, setWdrEvidRefs] = useState<Record<string, string>>({});
   const [wdrRevRefs, setWdrRevRefs] = useState<Record<string, string>>({});
   const [wdrRevEvidRefs, setWdrRevEvidRefs] = useState<Record<string, string>>({});
-  const [wdrRevSources, setWdrRevSources] = useState<
-    Record<string, 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE'>
-  >({});
   const [wdrRevFiles, setWdrRevFiles] = useState<
     Record<string, { fileName: string; mimeType: string; base64: string } | undefined>
   >({});
@@ -489,7 +486,7 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
         evidenceReference: isSubmitReversal ? wdrRevEvidRefs[id] || undefined : wdrEvidRefs[id] || undefined,
         reversalReference: isSubmitReversal ? wdrRevRefs[id] || undefined : undefined,
         evidenceVerificationSource: isSubmitReversal
-          ? wdrRevSources[id] || 'MANUALLY_VERIFIED_EVIDENCE'
+          ? 'MANUALLY_VERIFIED_EVIDENCE'
           : undefined,
         evidenceBase64: isSubmitReversal ? attached?.base64 : undefined,
         evidenceFileName: isSubmitReversal ? attached?.fileName : undefined,
@@ -1507,6 +1504,13 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                               {w.reversal_reason}
                             </div>
                           )}
+                          {w.reversal_evidence_source && (
+                            <div className="text-[10px] font-sans text-slate-300">
+                              {w.reversal_provider_api_confirmed
+                                ? t('adminWallets.reversalProviderApiModeBadge')
+                                : t('adminWallets.reversalManualModeBadge')}
+                            </div>
+                          )}
                           {w.failure_reason && (
                             <div className="text-red-300 font-sans">
                               {t('adminWallets.failureReasonLine', { reason: w.failure_reason })}
@@ -1662,7 +1666,7 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                           </div>
                         ) : (
                           <div className="space-y-2">
-                            <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                               <input
                                 type="text"
                                 placeholder={t('adminWallets.reversalRefPlaceholder')}
@@ -1677,19 +1681,6 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                                 onChange={(e) => setWdrRevEvidRefs((p) => ({ ...p, [w.id]: e.target.value }))}
                                 className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                               />
-                              <select
-                                value={wdrRevSources[w.id] || 'MANUALLY_VERIFIED_EVIDENCE'}
-                                onChange={(e) =>
-                                  setWdrRevSources((p) => ({
-                                    ...p,
-                                    [w.id]: e.target.value as 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE',
-                                  }))
-                                }
-                                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
-                              >
-                                <option value="MANUALLY_VERIFIED_EVIDENCE">{t('adminWallets.reversalSourceManual')}</option>
-                                <option value="PROVIDER_CONFIRMED_EVIDENCE">{t('adminWallets.reversalSourceProvider')}</option>
-                              </select>
                               <label className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 text-xs cursor-pointer flex items-center justify-between gap-2 truncate">
                                 <span className="truncate">
                                   {wdrRevFiles[w.id]?.fileName
@@ -1705,6 +1696,9 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                                   className="hidden"
                                 />
                               </label>
+                            </div>
+                            <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] text-slate-300">
+                              {t('adminWallets.reversalManualReviewNotice')}
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
                               <input
@@ -1759,6 +1753,15 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                           source: w.reversal_evidence_source ? tStatus(w.reversal_evidence_source) : '—',
                         })}
                       </div>
+                      <div className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-[11px] text-amber-200">
+                        {w.reversal_verification_mode === 'UNVERIFIED_PROVIDER_CLAIM' ||
+                        (w.reversal_evidence_source === 'PROVIDER_CONFIRMED_EVIDENCE' &&
+                          !w.reversal_provider_api_confirmed)
+                          ? t('adminWallets.reversalUnverifiedProviderWarning')
+                          : w.reversal_provider_api_confirmed
+                            ? t('adminWallets.reversalProviderApiModeBadge')
+                            : t('adminWallets.reversalManualModeBadge')}
+                      </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {w.has_reversal_evidence && (
                           <button
@@ -1786,8 +1789,12 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                           <>
                             <button
                               onClick={() => handleWithdrawalDecision(w.id, 'VERIFY_PAYOUT_REVERSAL')}
-                              disabled={busy}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
+                              disabled={
+                                busy ||
+                                (w.reversal_evidence_source === 'PROVIDER_CONFIRMED_EVIDENCE' &&
+                                  !w.reversal_provider_api_confirmed)
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 disabled:opacity-40"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               <span>{t('adminWallets.reversalVerifyBtn')}</span>

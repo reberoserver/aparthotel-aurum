@@ -25,6 +25,7 @@ import {
   logAudit,
   toSqlDateTime,
   verifyWalletLedgerInvariants,
+  classifyWalletLedgerTx,
 } from './db.ts';
 import { pesapalAdapter } from './pesapalAdapter.ts';
 import { isSyntheticOauthPhone } from './googleAuthService.ts';
@@ -47,6 +48,7 @@ import {
 } from './rbacService.ts';
 import {
   buildIdempotencyConflictError,
+  canonicalizeJson,
   claimOrVerifyIdempotencyKeyInTrx,
   computeCanonicalPayloadHash,
   normalizePhoneForIdempotency,
@@ -278,9 +280,12 @@ const DEPOSIT_EVIDENCE_MIME_MAP: Record<string, string> = {
   'application/pdf': '.pdf',
 };
 
-const ALLOWED_REVERSAL_EVIDENCE_SOURCES = new Set([
-  'MANUALLY_VERIFIED_EVIDENCE',
-  'PROVIDER_CONFIRMED_EVIDENCE',
+const HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION = false;
+const ADMIN_MANUAL_REVERSAL_EVIDENCE_SOURCE = 'MANUALLY_VERIFIED_EVIDENCE' as const;
+const SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE = 'PROVIDER_CONFIRMED_EVIDENCE' as const;
+const ALLOWED_REVERSAL_EVIDENCE_SOURCES = new Set<string>([
+  ADMIN_MANUAL_REVERSAL_EVIDENCE_SOURCE,
+  SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE,
 ]);
 
 export function normalizeDepositReference(raw: unknown): { raw: string; normalized: string } {
@@ -533,9 +538,24 @@ function sanitizeWithdrawalRow(row: any, scope: 'member' | 'admin' = 'admin') {
   if (!row) return row;
   const { reversal_evidence_file_path, ...rest } = row;
   const hasReversalEvidence = Boolean(reversal_evidence_file_path);
+  const evSource = row.reversal_evidence_source
+    ? String(row.reversal_evidence_source).trim().toUpperCase()
+    : null;
+  const verificationMode =
+    evSource === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE && HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION
+      ? 'PROVIDER_API_CONFIRMED'
+      : evSource === ADMIN_MANUAL_REVERSAL_EVIDENCE_SOURCE
+        ? 'ADMIN_MANUAL_REVIEW'
+        : evSource === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE
+          ? 'UNVERIFIED_PROVIDER_CLAIM'
+          : null;
   return {
     ...rest,
     has_reversal_evidence: hasReversalEvidence,
+    reversal_verification_mode: verificationMode,
+    reversal_provider_api_confirmed: Boolean(
+      evSource === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE && HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION
+    ),
     reversal_evidence_url:
       hasReversalEvidence && scope === 'admin'
         ? `/api/admin/wallets/withdrawals/${row.id}/reversal-evidence`
@@ -764,6 +784,171 @@ export async function applyWalletTransactionInTrx(
   });
 
   const nowSql = toSqlDateTime();
+
+  // Check central idempotency registry first without silently creating a record over a legacy row
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [idempotencyKey]
+  );
+
+  if (existingKeyRecord) {
+    const ownerMatch = String(existingKeyRecord.owner_id) === String(input.userId);
+    const opMatch = String(existingKeyRecord.operation_type || '').trim().toUpperCase() === normalizedOpType;
+    const amountMatch = Number(existingKeyRecord.amount) === absAmount;
+    const currencyMatch = String(existingKeyRecord.currency || 'USD').trim().toUpperCase() === txCurrency;
+    const hashMatch = timingSafeEqualHex(existingKeyRecord.payload_hash, payloadHash);
+    if (!ownerMatch || !opMatch || !amountMatch || !currencyMatch || !hashMatch) {
+      throw buildIdempotencyConflictError();
+    }
+    const existingTx = await trx.queryOne<any>(
+      'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1',
+      [idempotencyKey]
+    );
+    if (!existingTx || String(existingTx.user_id) !== String(input.userId)) {
+      throw buildIdempotencyConflictError();
+    }
+    return { idempotentReplay: true, transaction: existingTx, wallet };
+  }
+
+  // Fallback compatibility check if a pre-V25 wallet_transactions row exists without a central key record.
+  // Strict policy: verify every reconstructible field, never accept ambiguous equivalence, and never
+  // overwrite or backfill a missing historical hash from an unverified replay request.
+  const legacyTx = await trx.queryOne<any>(
+    'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [idempotencyKey]
+  );
+  if (legacyTx) {
+    const isLegacyEquivalent = (): boolean => {
+      if (String(legacyTx.user_id) !== String(input.userId)) return false;
+      if (String(legacyTx.transaction_type || '').trim().toUpperCase() !== normalizedOpType) return false;
+      if (String(legacyTx.transaction_category || '').trim().toUpperCase() !== normalizedCategory) return false;
+      if (String(legacyTx.direction || '').trim().toUpperCase() !== effectiveDirection) return false;
+
+      const legacyRawAmt = Number(legacyTx.amount);
+      if (!Number.isFinite(legacyRawAmt) || Math.abs(legacyRawAmt) !== absAmount) return false;
+      if (effectiveDirection === 'DEBIT' && legacyRawAmt >= 0) return false;
+      if (effectiveDirection !== 'DEBIT' && legacyRawAmt <= 0) return false;
+
+      if (String(legacyTx.currency || 'USD').trim().toUpperCase() !== txCurrency) return false;
+      if (String(legacyTx.status || 'COMPLETED').trim().toUpperCase() !== normalizedStatus) return false;
+      if (String(legacyTx.reference_type || '').trim().toUpperCase() !== normalizedRefType) return false;
+      if (String(legacyTx.reference_id || '').trim() !== normalizedRefId) return false;
+      if (String(legacyTx.funding_source_type || '').trim().toUpperCase() !== normalizedFundingSource) return false;
+
+      const legacyFundingClass = legacyTx.funding_classification
+        ? String(legacyTx.funding_classification).trim().toUpperCase()
+        : null;
+      if (legacyFundingClass !== normalizedFundingClass) return false;
+
+      if (legacyTx.is_withdrawable === null || legacyTx.is_withdrawable === undefined) return false;
+      const legacyWithdrawable = Number(legacyTx.is_withdrawable) === 0 ? 0 : 1;
+      const inputWithdrawable = input.isWithdrawable === false ? 0 : 1;
+      if (legacyWithdrawable !== inputWithdrawable) return false;
+
+      const legacyExtRef = legacyTx.external_reference ? String(legacyTx.external_reference).trim() : null;
+      if (legacyExtRef !== normalizedExtRef) return false;
+
+      const legacyRevTxId = legacyTx.reversed_transaction_id ? String(legacyTx.reversed_transaction_id).trim() : null;
+      if (legacyRevTxId !== normalizedRevTxId) return false;
+
+      if (normalizeRwfText(legacyTx.description || '', 500) !== normalizeRwfText(input.description, 500)) {
+        return false;
+      }
+      const legacyReason = legacyTx.reason ? normalizeRwfText(legacyTx.reason, 500) : null;
+      const inputReason = input.reason ? normalizeRwfText(input.reason, 500) : null;
+      if (legacyReason !== inputReason) return false;
+
+      let parsedMeta: Record<string, unknown> | null = null;
+      if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+        try {
+          const decoded =
+            typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+            return false;
+          }
+          parsedMeta = decoded as Record<string, unknown>;
+        } catch {
+          return false;
+        }
+      }
+
+      // Verify bucket target equivalence
+      const explicitLegacyBucket =
+        parsedMeta && typeof parsedMeta.bucketTarget === 'string' && parsedMeta.bucketTarget.trim()
+          ? parsedMeta.bucketTarget.trim().toUpperCase()
+          : null;
+      if (explicitLegacyBucket) {
+        if (explicitLegacyBucket !== bucketTarget) return false;
+      } else {
+        const eff = classifyWalletLedgerTx(legacyTx);
+        if (eff.ruleApplied.startsWith('FALLBACK_')) return false;
+        if (bucketTarget === 'RESERVE_HOLD') {
+          if (eff.ruleApplied !== 'WITHDRAWAL_RESERVE_HOLD' && eff.ruleApplied !== 'FRIDAY_BATCH_RESERVE_HOLD') {
+            return false;
+          }
+        } else if (bucketTarget === 'RESERVED_RELEASE') {
+          if (eff.ruleApplied !== 'RESERVED_WITHDRAWAL_RELEASE') return false;
+        } else if (bucketTarget === 'RESERVED_SETTLEMENT') {
+          if (eff.ruleApplied !== 'PAYOUT_DISBURSEMENT_SETTLEMENT') return false;
+        } else if (bucketTarget === 'PAID_REVERSAL') {
+          if (eff.ruleApplied !== 'COMPLETED_PAYOUT_REVERSAL') return false;
+        } else if (bucketTarget === 'PROMOTIONAL') {
+          if (eff.bucket !== 'PROMOTIONAL') return false;
+        } else {
+          // AVAILABLE
+          if (
+            eff.bucket !== 'AVAILABLE' ||
+            eff.ruleApplied === 'RESERVED_WITHDRAWAL_RELEASE' ||
+            eff.ruleApplied === 'LEGACY_DIRECT_PAYOUT_DEBIT'
+          ) {
+            return false;
+          }
+        }
+      }
+
+      // Compare semantic metadata (excluding internal runtime balance snapshot fields)
+      const INTERNAL_META_KEYS = new Set([
+        'bucketTarget',
+        'promoBefore',
+        'promoAfter',
+        'promoDelta',
+        'reservedBefore',
+        'reservedAfter',
+      ]);
+      const legacyUserMeta: Record<string, unknown> = {};
+      if (parsedMeta) {
+        for (const [k, v] of Object.entries(parsedMeta)) {
+          if (!INTERNAL_META_KEYS.has(k) && v !== undefined) {
+            legacyUserMeta[k] = v;
+          }
+        }
+      }
+      const inputUserMeta: Record<string, unknown> = {};
+      if (input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)) {
+        for (const [k, v] of Object.entries(input.metadata)) {
+          if (v !== undefined) {
+            inputUserMeta[k] = v;
+          }
+        }
+      }
+      if (JSON.stringify(canonicalizeJson(legacyUserMeta)) !== JSON.stringify(canonicalizeJson(inputUserMeta))) {
+        return false;
+      }
+
+      if (legacyTx.idempotency_payload_hash) {
+        if (!timingSafeEqualHex(legacyTx.idempotency_payload_hash, payloadHash)) return false;
+      }
+
+      return true;
+    };
+
+    if (!isLegacyEquivalent()) {
+      throw buildIdempotencyConflictError();
+    }
+
+    return { idempotentReplay: true, transaction: legacyTx, wallet };
+  }
+
   const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey,
     ownerId: String(input.userId),
@@ -785,36 +970,6 @@ export async function applyWalletTransactionInTrx(
       throw buildIdempotencyConflictError();
     }
     return { idempotentReplay: true, transaction: existingTx, wallet };
-  }
-
-  // Fallback compatibility check if a pre-V25 wallet_transactions row exists without a central key record
-  const legacyTx = await trx.queryOne<any>(
-    'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
-    [idempotencyKey]
-  );
-  if (legacyTx) {
-    const ownerMatches = String(legacyTx.user_id) === String(input.userId);
-    const opMatches = String(legacyTx.transaction_type || '').trim().toUpperCase() === normalizedOpType;
-    const amountMatches = Math.abs(Number(legacyTx.amount || 0)) === absAmount;
-    const currencyMatches = String(legacyTx.currency || 'USD').trim().toUpperCase() === txCurrency;
-    const refTypeMatches = String(legacyTx.reference_type || '').trim().toUpperCase() === normalizedRefType;
-    const refIdMatches = String(legacyTx.reference_id || '').trim() === normalizedRefId;
-    const hashMatches = legacyTx.idempotency_payload_hash
-      ? timingSafeEqualHex(legacyTx.idempotency_payload_hash, payloadHash)
-      : true;
-
-    if (!ownerMatches || !opMatches || !amountMatches || !currencyMatches || !refTypeMatches || !refIdMatches || !hashMatches) {
-      throw buildIdempotencyConflictError();
-    }
-
-    if (!legacyTx.idempotency_payload_hash) {
-      await trx.execute(
-        'UPDATE wallet_transactions SET idempotency_payload_hash = ? WHERE id = ?',
-        [payloadHash, legacyTx.id]
-      );
-      legacyTx.idempotency_payload_hash = payloadHash;
-    }
-    return { idempotentReplay: true, transaction: legacyTx, wallet };
   }
 
   const walletStatus = String(wallet.status || 'ACTIVE').toUpperCase();
@@ -2011,11 +2166,14 @@ export function createWalletRouter(deps: {
         if (preExistingByIdemp) {
           const sameOwner = String(preExistingByIdemp.user_id) === String(req.user.id);
           const samePayload =
+            String(preExistingByIdemp.wallet_id) === String(wallet.id) &&
             Number(preExistingByIdemp.amount) === amount &&
             String(preExistingByIdemp.currency || 'USD').toUpperCase() === walletCurrency &&
             String(preExistingByIdemp.payment_method || '').toUpperCase() === paymentMethod &&
             String(preExistingByIdemp.external_reference_normalized || '') === refCheck.normalized &&
-            String(preExistingByIdemp.notes || '') === (notes || '');
+            (preExistingByIdemp.notes ? String(preExistingByIdemp.notes) : null) === (notes || null) &&
+            (!preExistingByIdemp.idempotency_payload_hash ||
+              timingSafeEqualHex(preExistingByIdemp.idempotency_payload_hash, payloadHash));
 
           if (!sameOwner || !samePayload) {
             return res.status(409).json({
@@ -2057,6 +2215,35 @@ export function createWalletRouter(deps: {
 
         const result = await db.transaction(async (trx) => {
           const nowSql = toSqlDateTime();
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [idempRaw]
+          );
+          if (!existingKeyRecord) {
+            const legacyDep = await trx.queryOne<any>(
+              'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (legacyDep) {
+              const sameOwner = String(legacyDep.user_id) === String(req.user.id);
+              const samePayload =
+                String(legacyDep.wallet_id) === String(wallet.id) &&
+                Number(legacyDep.amount) === amount &&
+                String(legacyDep.currency || 'USD').toUpperCase() === walletCurrency &&
+                String(legacyDep.payment_method || '').toUpperCase() === paymentMethod &&
+                String(legacyDep.external_reference_normalized || '') === refCheck.normalized &&
+                (legacyDep.notes ? String(legacyDep.notes) : null) === (notes || null) &&
+                (!legacyDep.idempotency_payload_hash ||
+                  timingSafeEqualHex(legacyDep.idempotency_payload_hash, payloadHash));
+              if (!sameOwner || !samePayload) {
+                throw buildIdempotencyConflictError();
+              }
+              if (storedEvidence) deleteDepositEvidenceSafe(storedEvidence.relativeFileName);
+              const curWallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
+              return { idempotentReplay: true, deposit: legacyDep, wallet: curWallet };
+            }
+          }
+
           const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
             idempotencyKey: idempRaw,
             ownerId: String(req.user.id),
@@ -2077,10 +2264,14 @@ export function createWalletRouter(deps: {
             const sameOwner = existingByIdemp && String(existingByIdemp.user_id) === String(req.user.id);
             const samePayload =
               existingByIdemp &&
+              String(existingByIdemp.wallet_id) === String(wallet.id) &&
               Number(existingByIdemp.amount) === amount &&
               String(existingByIdemp.currency || 'USD').toUpperCase() === walletCurrency &&
               String(existingByIdemp.payment_method || '').toUpperCase() === paymentMethod &&
-              String(existingByIdemp.external_reference_normalized || '') === refCheck.normalized;
+              String(existingByIdemp.external_reference_normalized || '') === refCheck.normalized &&
+              (existingByIdemp.notes ? String(existingByIdemp.notes) : null) === (notes || null) &&
+              Boolean(existingByIdemp.idempotency_payload_hash) &&
+              timingSafeEqualHex(existingByIdemp.idempotency_payload_hash, payloadHash);
             if (!sameOwner || !samePayload) {
               throw buildIdempotencyConflictError();
             }
@@ -2575,6 +2766,35 @@ export function createWalletRouter(deps: {
 
         const result = await db.transaction(async (trx) => {
           const nowSql = toSqlDateTime();
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [idempRaw]
+          );
+          if (!existingKeyRecord) {
+            const legacyReq = await trx.queryOne<any>(
+              'SELECT * FROM wallet_withdrawal_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (legacyReq) {
+              const ownerMatch = String(legacyReq.user_id) === String(req.user.id);
+              const walletMatch = String(legacyReq.wallet_id) === String(memberWallet.id);
+              const amountMatch = Number(legacyReq.amount) === amount;
+              const currencyMatch =
+                String(legacyReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency;
+              const phoneMatch = normalizePhoneForIdempotency(legacyReq.destination_phone) === normalizedPhone;
+              const methodMatch =
+                String(legacyReq.payout_method || '').trim().toUpperCase() === 'MANUAL_TREASURY_USD';
+              const hashMatch = legacyReq.idempotency_payload_hash
+                ? timingSafeEqualHex(legacyReq.idempotency_payload_hash, payloadHash)
+                : true;
+              if (!ownerMatch || !walletMatch || !amountMatch || !currencyMatch || !phoneMatch || !methodMatch || !hashMatch) {
+                throw buildIdempotencyConflictError();
+              }
+              const wallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
+              return { idempotentReplay: true, withdrawal: legacyReq, wallet };
+            }
+          }
+
           const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
             idempotencyKey: idempRaw,
             ownerId: String(req.user.id),
@@ -2593,6 +2813,7 @@ export function createWalletRouter(deps: {
           );
           if (!claimed || existingReq) {
             const ownerMatch = existingReq && String(existingReq.user_id) === String(req.user.id);
+            const walletMatch = existingReq && String(existingReq.wallet_id) === String(memberWallet.id);
             const amountMatch = existingReq && Number(existingReq.amount) === amount;
             const currencyMatch =
               existingReq &&
@@ -2601,9 +2822,9 @@ export function createWalletRouter(deps: {
               existingReq && normalizePhoneForIdempotency(existingReq.destination_phone) === normalizedPhone;
             const hashMatch = existingReq?.idempotency_payload_hash
               ? timingSafeEqualHex(existingReq.idempotency_payload_hash, payloadHash)
-              : true;
+              : false;
 
-            if (!ownerMatch || !amountMatch || !currencyMatch || !phoneMatch || !hashMatch) {
+            if (!ownerMatch || !walletMatch || !amountMatch || !currencyMatch || !phoneMatch || !hashMatch) {
               throw buildIdempotencyConflictError();
             }
 
@@ -3537,10 +3758,18 @@ export function createWalletRouter(deps: {
             req.body?.evidenceVerificationSource || req.body?.reversalEvidenceSource,
             48
           ).toUpperCase();
-          if (!ALLOWED_REVERSAL_EVIDENCE_SOURCES.has(rawEvidenceSource)) {
+          if (rawEvidenceSource === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE && !HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION) {
             throw Object.assign(
               new Error(
-                "Valid evidenceVerificationSource ('MANUALLY_VERIFIED_EVIDENCE' or 'PROVIDER_CONFIRMED_EVIDENCE') is required. AURUM has no automated bank or provider reversal API."
+                "Cannot classify admin-submitted reversal evidence as 'PROVIDER_CONFIRMED_EVIDENCE': AURUM has no automated bank or payment-provider reversal confirmation integration. Submitted evidence must use 'MANUALLY_VERIFIED_EVIDENCE' and undergoes dual-admin manual review."
+              ),
+              { statusCode: 400, code: 'PROVIDER_CONFIRMATION_UNAVAILABLE' }
+            );
+          }
+          if (rawEvidenceSource !== ADMIN_MANUAL_REVERSAL_EVIDENCE_SOURCE) {
+            throw Object.assign(
+              new Error(
+                "Valid evidenceVerificationSource ('MANUALLY_VERIFIED_EVIDENCE') is required for admin-submitted reversal evidence. AURUM has no automated bank or provider reversal API."
               ),
               { statusCode: 400, code: 'INVALID_EVIDENCE_SOURCE' }
             );
@@ -4257,6 +4486,9 @@ export function createWalletRouter(deps: {
               metadata: {
                 requestedAction: rawAction,
                 evidenceVerificationSource: reversalSubmitPayload.evidenceSource,
+                verificationMode: 'ADMIN_MANUAL_REVIEW',
+                providerApiConfirmed: false,
+                automatedProviderIntegrationAvailable: HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION,
                 evidenceSha256: storedReversalEvidence.sha256,
                 originalDisburseTxId: wdr.disburse_tx_id,
                 originalExternalReference: wdr.external_reference || null,
@@ -4336,10 +4568,22 @@ export function createWalletRouter(deps: {
                 { statusCode: 409, code: 'LEGACY_CURRENCY_MIGRATION_REQUIRED' }
               );
             }
+            const storedEvidenceSource = String(wdr.reversal_evidence_source || '').trim().toUpperCase();
+            if (
+              storedEvidenceSource === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE &&
+              !HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION
+            ) {
+              throw Object.assign(
+                new Error(
+                  "Cannot finalize reversal under 'PROVIDER_CONFIRMED_EVIDENCE': no automated bank or payment-provider reversal confirmation integration exists in AURUM. Re-submit under 'MANUALLY_VERIFIED_EVIDENCE' or escalate to reconciliation."
+                ),
+                { statusCode: 409, code: 'UNVERIFIED_PROVIDER_CONFIRMATION' }
+              );
+            }
             if (
               !wdr.reversal_external_reference ||
               !wdr.reversal_evidence_reference ||
-              !ALLOWED_REVERSAL_EVIDENCE_SOURCES.has(String(wdr.reversal_evidence_source || '').toUpperCase())
+              !ALLOWED_REVERSAL_EVIDENCE_SOURCES.has(storedEvidenceSource)
             ) {
               throw Object.assign(
                 new Error('Reversal lacks required return reference, evidence reference, or evidence source classification.'),
@@ -4373,7 +4617,7 @@ export function createWalletRouter(deps: {
               fundingSourceType: wdr.payout_channel || 'MANUAL_TREASURY_USD',
               isWithdrawable: true,
               actorId: req.user.id,
-              description: `Dual-verified payout reversal for ${wdr.request_reference} (${wdr.reversal_reason || notes}). Credited back to available balance.`,
+              description: `Dual-admin manually verified payout reversal for ${wdr.request_reference} (${wdr.reversal_reason || notes}). Credited back to available balance.`,
               reason: notes,
               externalReference: wdr.reversal_external_reference,
               reversedTransactionId: wdr.disburse_tx_id,
@@ -4382,7 +4626,10 @@ export function createWalletRouter(deps: {
                 originalExternalReference: wdr.external_reference || null,
                 reversalExternalReference: wdr.reversal_external_reference,
                 reversalEvidenceReference: wdr.reversal_evidence_reference,
-                evidenceVerificationSource: wdr.reversal_evidence_source,
+                evidenceVerificationSource: storedEvidenceSource,
+                verificationMode: 'ADMIN_MANUAL_DUAL_CONTROL_REVIEW',
+                providerApiConfirmed: false,
+                independentlyConfirmedByProvider: false,
                 reversalEvidenceSha256: wdr.reversal_evidence_sha256,
                 reversalSubmittedBy: wdr.reversal_submitted_by,
                 reversalVerifiedBy: req.user.id,
@@ -4441,7 +4688,10 @@ export function createWalletRouter(deps: {
                 originalDisburseTxId: wdr.disburse_tx_id,
                 reversalSubmittedBy: wdr.reversal_submitted_by,
                 reversalVerifiedBy: req.user.id,
-                evidenceVerificationSource: wdr.reversal_evidence_source,
+                evidenceVerificationSource: storedEvidenceSource,
+                verificationMode: 'ADMIN_MANUAL_DUAL_CONTROL_REVIEW',
+                providerApiConfirmed: false,
+                independentlyConfirmedByProvider: false,
                 reversalEvidenceSha256: wdr.reversal_evidence_sha256,
                 frozenWalletCreditPolicy,
               },
@@ -4570,6 +4820,17 @@ export function createWalletRouter(deps: {
           externalReference: result.withdrawal.reversal_external_reference || result.withdrawal.external_reference || null,
           evidenceReference: result.withdrawal.reversal_evidence_reference || result.withdrawal.evidence_reference || null,
           evidenceVerificationSource: result.withdrawal.reversal_evidence_source || null,
+          verificationMode:
+            result.withdrawal.reversal_evidence_source === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE &&
+            HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION
+              ? 'PROVIDER_API_CONFIRMED'
+              : result.withdrawal.reversal_evidence_source === ADMIN_MANUAL_REVERSAL_EVIDENCE_SOURCE
+                ? 'ADMIN_MANUAL_REVIEW'
+                : null,
+          providerApiConfirmed: Boolean(
+            result.withdrawal.reversal_evidence_source === SYSTEM_PROVIDER_REVERSAL_EVIDENCE_SOURCE &&
+              HAS_AUTOMATED_PROVIDER_REVERSAL_INTEGRATION
+          ),
           reversalEvidenceSha256: result.withdrawal.reversal_evidence_sha256 || null,
           walletFrozenAtReversal: String(result.wallet?.status || '').toUpperCase() === 'FROZEN',
           notes,
@@ -5467,6 +5728,38 @@ export function createWalletRouter(deps: {
         if (requiresDualApproval) {
           const queued = await db.transaction(async (trx) => {
             const nowSql = toSqlDateTime();
+            const existingKeyRecord = await trx.queryOne<any>(
+              'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (!existingKeyRecord) {
+              const legacyReq = await trx.queryOne<any>(
+                'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+                [idempRaw]
+              );
+              if (legacyReq) {
+                const ownerMatch = String(legacyReq.user_id) === String(userId);
+                const payloadMatch =
+                  String(legacyReq.wallet_id) === String(wallet.id) &&
+                  String(legacyReq.action_type || '').toUpperCase() === 'MANUAL_CREDIT' &&
+                  String(legacyReq.transaction_type || '').toUpperCase() === config.transactionType &&
+                  String(legacyReq.funding_source_type || '').toUpperCase() === config.fundingSourceType &&
+                  Number(legacyReq.is_withdrawable) === (config.isWithdrawable ? 1 : 0) &&
+                  Number(legacyReq.amount) === amount &&
+                  String(legacyReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
+                  String(legacyReq.funding_classification || '').toUpperCase() === classification &&
+                  (legacyReq.external_reference ? String(legacyReq.external_reference).trim() : null) ===
+                    (externalReference || null) &&
+                  String(legacyReq.reason || '') === reason &&
+                  (!legacyReq.idempotency_payload_hash ||
+                    timingSafeEqualHex(legacyReq.idempotency_payload_hash, payloadHash));
+                if (!ownerMatch || !payloadMatch) {
+                  throw buildIdempotencyConflictError();
+                }
+                return { idempotentReplay: true, adjReq: legacyReq };
+              }
+            }
+
             const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
               idempotencyKey: idempRaw,
               ownerId: String(userId),
@@ -5487,10 +5780,16 @@ export function createWalletRouter(deps: {
               const ownerMatch = existingReq && String(existingReq.user_id) === String(userId);
               const payloadMatch =
                 existingReq &&
+                String(existingReq.wallet_id) === String(wallet.id) &&
                 String(existingReq.action_type || '').toUpperCase() === 'MANUAL_CREDIT' &&
                 Number(existingReq.amount) === amount &&
+                String(existingReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
                 String(existingReq.funding_classification || '').toUpperCase() === classification &&
-                String(existingReq.reason || '') === reason;
+                (existingReq.external_reference ? String(existingReq.external_reference).trim() : null) ===
+                  (externalReference || null) &&
+                String(existingReq.reason || '') === reason &&
+                Boolean(existingReq.idempotency_payload_hash) &&
+                timingSafeEqualHex(existingReq.idempotency_payload_hash, payloadHash);
               if (!ownerMatch || !payloadMatch) {
                 throw buildIdempotencyConflictError();
               }
@@ -5560,17 +5859,30 @@ export function createWalletRouter(deps: {
 
         const posted = await db.transaction(async (trx) => {
           const nowSql = toSqlDateTime();
-          await claimOrVerifyIdempotencyKeyInTrx(trx, {
-            idempotencyKey: idempRaw,
-            ownerId: String(userId),
-            operationType,
-            amount,
-            currency: walletCurrency,
-            referenceType: 'ADMIN_MANUAL_TOPUP',
-            referenceId: externalReference || wallet.id,
-            payloadHash,
-            createdAt: nowSql,
-          });
+          const txIdempKey = `TOPUP-${idempRaw}`;
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [idempRaw]
+          );
+          const legacyDirectTx = !existingKeyRecord
+            ? await trx.queryOne<any>(
+                'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+                [txIdempKey]
+              )
+            : null;
+          if (!legacyDirectTx) {
+            await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'ADMIN_MANUAL_TOPUP',
+              referenceId: externalReference || wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
+          }
 
           const txRes = await applyWalletTransactionInTrx(trx, {
             userId,
@@ -5590,7 +5902,7 @@ export function createWalletRouter(deps: {
             description: `Manual admin credit (${classification}): ${reason}`,
             reason,
             externalReference: externalReference || null,
-            idempotencyKey: `TOPUP-${idempRaw}`,
+            idempotencyKey: txIdempKey,
           });
 
           if (!txRes.idempotentReplay) {
@@ -5738,6 +6050,43 @@ export function createWalletRouter(deps: {
         if (requiresDualApproval) {
           const queued = await db.transaction(async (trx) => {
             const nowSql = toSqlDateTime();
+            const existingKeyRecord = await trx.queryOne<any>(
+              'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (!existingKeyRecord) {
+              const legacyReq = await trx.queryOne<any>(
+                'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+                [idempRaw]
+              );
+              if (legacyReq) {
+                const ownerMatch = String(legacyReq.user_id) === String(userId);
+                const expectedAdjTxType = isPromo
+                  ? 'PROMOTIONAL_DEBIT'
+                  : adjustmentType === 'CORRECTION_DEBIT'
+                    ? 'CORRECTION_ADJUSTMENT'
+                    : 'MANUAL_DEBIT';
+                const payloadMatch =
+                  String(legacyReq.wallet_id) === String(wallet.id) &&
+                  String(legacyReq.action_type || '').toUpperCase() === 'MANUAL_DEBIT' &&
+                  String(legacyReq.transaction_type || '').toUpperCase() === expectedAdjTxType &&
+                  String(legacyReq.funding_source_type || '').toUpperCase() === 'ADMIN_CONTROL' &&
+                  Number(legacyReq.is_withdrawable) === (isPromo ? 0 : 1) &&
+                  Number(legacyReq.amount) === amount &&
+                  String(legacyReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
+                  String(legacyReq.funding_classification || '').toUpperCase() === adjustmentType &&
+                  (legacyReq.external_reference ? String(legacyReq.external_reference).trim() : null) ===
+                    (externalReference || null) &&
+                  String(legacyReq.reason || '') === reason &&
+                  (!legacyReq.idempotency_payload_hash ||
+                    timingSafeEqualHex(legacyReq.idempotency_payload_hash, payloadHash));
+                if (!ownerMatch || !payloadMatch) {
+                  throw buildIdempotencyConflictError();
+                }
+                return { idempotentReplay: true, adjReq: legacyReq };
+              }
+            }
+
             const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
               idempotencyKey: idempRaw,
               ownerId: String(userId),
@@ -5758,10 +6107,16 @@ export function createWalletRouter(deps: {
               const ownerMatch = existingReq && String(existingReq.user_id) === String(userId);
               const payloadMatch =
                 existingReq &&
+                String(existingReq.wallet_id) === String(wallet.id) &&
                 String(existingReq.action_type || '').toUpperCase() === 'MANUAL_DEBIT' &&
                 Number(existingReq.amount) === amount &&
+                String(existingReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
                 String(existingReq.funding_classification || '').toUpperCase() === adjustmentType &&
-                String(existingReq.reason || '') === reason;
+                (existingReq.external_reference ? String(existingReq.external_reference).trim() : null) ===
+                  (externalReference || null) &&
+                String(existingReq.reason || '') === reason &&
+                Boolean(existingReq.idempotency_payload_hash) &&
+                timingSafeEqualHex(existingReq.idempotency_payload_hash, payloadHash);
               if (!ownerMatch || !payloadMatch) {
                 throw buildIdempotencyConflictError();
               }
@@ -5827,17 +6182,30 @@ export function createWalletRouter(deps: {
 
         const posted = await db.transaction(async (trx) => {
           const nowSql = toSqlDateTime();
-          await claimOrVerifyIdempotencyKeyInTrx(trx, {
-            idempotencyKey: idempRaw,
-            ownerId: String(userId),
-            operationType,
-            amount,
-            currency: walletCurrency,
-            referenceType: 'ADMIN_MANUAL_DEBIT',
-            referenceId: externalReference || wallet.id,
-            payloadHash,
-            createdAt: nowSql,
-          });
+          const txIdempKey = `DEBIT-${idempRaw}`;
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [idempRaw]
+          );
+          const legacyDirectTx = !existingKeyRecord
+            ? await trx.queryOne<any>(
+                'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+                [txIdempKey]
+              )
+            : null;
+          if (!legacyDirectTx) {
+            await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'ADMIN_MANUAL_DEBIT',
+              referenceId: externalReference || wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
+          }
 
           return applyWalletTransactionInTrx(trx, {
             userId,
@@ -5858,7 +6226,7 @@ export function createWalletRouter(deps: {
             description: `Administrative debit (${adjustmentType}): ${reason}`,
             reason,
             externalReference: externalReference || null,
-            idempotencyKey: `DEBIT-${idempRaw}`,
+            idempotencyKey: txIdempKey,
           });
         });
 
