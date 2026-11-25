@@ -314,10 +314,11 @@ export async function loadStagingFixturesReport(
       dirCols.has('record_type') && dirCols.has('verification_status')
     ? Number((await executor.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM business_directory
-         WHERE COALESCE(is_demo, 0) = 1
-           AND COALESCE(is_demo, 0) = 0
+         WHERE COALESCE(is_demo, 0) = 0
+           AND record_type != 'DEMO_BUSINESS'
            AND verification_status = 'VERIFIED'
-           AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')`
+           AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')
+           AND (COALESCE(is_demo, 0) = 1 OR record_type = 'DEMO_BUSINESS')`
       ))?.cnt || 0)
     : null;
 
