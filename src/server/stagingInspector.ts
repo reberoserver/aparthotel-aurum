@@ -188,8 +188,16 @@ export async function inspectStagingDatabaseReadOnly(
     refCampColSet.has('bonus_amount_rwf') && refCampColSet.has('currency_review_status');
   const referralsHasLegacyRwfColumns =
     refColSet.has('bonus_amount_rwf') && refColSet.has('currency_review_status');
-  const withdrawalsHasV25ProofColumns =
-    wdColSet.has('reversal_proof_source') && wdColSet.has('reversal_evidence_ref');
+  const requiredV25ProofColumns = [
+    'reversal_status',
+    'reversal_submitted_by',
+    'reversal_verified_by',
+    'reversal_evidence_source',
+    'reversal_evidence_reference',
+    'reversal_evidence_file_path',
+    'reversal_evidence_sha256',
+  ];
+  const withdrawalsHasV25ProofColumns = requiredV25ProofColumns.every((column) => wdColSet.has(column));
 
   // 4. Demo fixtures inventory
   const taskCols = new Set(await readCols('tasks'));
@@ -292,8 +300,15 @@ export async function inspectStagingDatabaseReadOnly(
     ? await safeQueryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM wallet_withdrawal_requests
          WHERE status = 'REVERSED'
-           AND completed_at IS NOT NULL
-           AND (reversal_proof_source != 'MANUALLY_VERIFIED_EVIDENCE' OR COALESCE(TRIM(reversal_evidence_ref), '') = '')`
+           AND (
+             reversal_verified_by IS NULL
+             OR COALESCE(reversal_evidence_source, '') != 'MANUALLY_VERIFIED_EVIDENCE'
+             OR COALESCE(TRIM(reversal_evidence_reference), '') = ''
+             OR COALESCE(TRIM(reversal_evidence_file_path), '') = ''
+             OR COALESCE(TRIM(reversal_evidence_sha256), '') = ''
+             OR reversed_at IS NULL
+             OR reversed_payout_tx_id IS NULL
+           )`
       )
     : null;
   const companyFundsRows = existingTables.has('company_funds')
