@@ -774,6 +774,9 @@ export class ModeBOwnershipTracker {
       return;
     }
 
+    const definerClause =
+      `(?:DEFINER\\s*=\\s*(?:CURRENT_USER(?:\\(\\))?|(?:` +
+      "`[^`]+`|'[^']+'|[^\\s@]+)(?:\\s*@\\s*(?:`[^`]+`|'[^']+'|[^\\s]+))?)\\s+)?";
     const patterns: Array<{ type: TrackedObjectKind; regex: RegExp }> = [
       {
         type: 'TABLE',
@@ -781,23 +784,43 @@ export class ModeBOwnershipTracker {
       },
       {
         type: 'VIEW',
-        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?(?:SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+        regex: new RegExp(
+          `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:ALGORITHM\\s*=\\s*\\w+\\s+)?${definerClause}(?:SQL\\s+SECURITY\\s+(?:DEFINER|INVOKER)\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:` +
+            "`?([a-zA-Z0-9_]+)`?\\.)?`?([a-zA-Z0-9_]+)`?(?=[\\s(]|$)",
+          'i'
+        ),
       },
       {
         type: 'TRIGGER',
-        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=\s|$)/i,
+        regex: new RegExp(
+          `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?${definerClause}TRIGGER\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:` +
+            "`?([a-zA-Z0-9_]+)`?\\.)?`?([a-zA-Z0-9_]+)`?(?=\\s|$)",
+          'i'
+        ),
       },
       {
         type: 'PROCEDURE',
-        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?PROCEDURE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+        regex: new RegExp(
+          `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?${definerClause}PROCEDURE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:` +
+            "`?([a-zA-Z0-9_]+)`?\\.)?`?([a-zA-Z0-9_]+)`?(?=[\\s(]|$)",
+          'i'
+        ),
       },
       {
         type: 'FUNCTION',
-        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?FUNCTION\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+        regex: new RegExp(
+          `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?${definerClause}(?:AGGREGATE\\s+)?FUNCTION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:` +
+            "`?([a-zA-Z0-9_]+)`?\\.)?`?([a-zA-Z0-9_]+)`?(?=[\\s(]|$)",
+          'i'
+        ),
       },
       {
         type: 'EVENT',
-        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?EVENT\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=\s|$)/i,
+        regex: new RegExp(
+          `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?${definerClause}EVENT\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:` +
+            "`?([a-zA-Z0-9_]+)`?\\.)?`?([a-zA-Z0-9_]+)`?(?=\\s|$)",
+          'i'
+        ),
       },
     ];
 
@@ -867,8 +890,8 @@ export function createModeBOwnershipTracker(
 
 function sanitizeGrantText(rawGrant: string): string {
   return String(rawGrant || '')
-    .replace(/\bIDENTIFIED\s+BY\s+PASSWORD\s+'[^']*'/gi, "IDENTIFIED BY PASSWORD '[REDACTED]'")
-    .replace(/\bIDENTIFIED\s+BY\s+'[^']*'/gi, "IDENTIFIED BY '[REDACTED]'")
+    .replace(/\bIDENTIFIED\s+BY\s+PASSWORD\s+'(?:[^'\\]|\\.)*'/gi, "IDENTIFIED BY PASSWORD '[REDACTED]'")
+    .replace(/\bIDENTIFIED\s+BY\s+'(?:[^'\\]|\\.)*'/gi, "IDENTIFIED BY '[REDACTED]'")
     .replace(/\bIDENTIFIED\s+VIA\s+[^\n]+/gi, 'IDENTIFIED VIA [REDACTED]');
 }
 
@@ -925,24 +948,98 @@ function parseRoleNamesFromRoleGrantLine(grantLine: string): string[] | null {
   return parts.length > 0 ? parts : null;
 }
 
-function unescapeMariaDbSchemaPattern(rawSchema: string): {
+export interface ParsedMariaDbSchemaPattern {
+  raw: string;
   hasWildcard: boolean;
+  hasPercentWildcard: boolean;
+  hasWildcardUnderscore: boolean;
+  hasOtherWildcard: boolean;
+  hasEscapedLiteralUnderscore: boolean;
+  hasTrailingOrDanglingEscape: boolean;
+  hasUnsafeLiteralChars: boolean;
   hasUnescapedUnderscore: boolean;
   normalized: string;
-} {
+}
+
+/**
+ * Character-by-character parser for MariaDB/MySQL schema grant patterns (`ON <pattern>.*`
+ * and `information_schema.SCHEMA_PRIVILEGES.TABLE_SCHEMA`).
+ *
+ * In MariaDB ACL LIKE matching (`wild_compare`):
+ *   - `\_` is a literal `_` (exact database character)
+ *   - `\\` is a literal `\`, so `\\_` is literal `\` followed by an UNESCAPED wildcard `_`
+ *   - `_` (unescaped) matches ANY single character (including unrelated schemas)
+ *   - `%` (unescaped) matches ZERO or more arbitrary characters (including future schemas)
+ */
+export function parseMariaDbSchemaPattern(rawSchema: string): ParsedMariaDbSchemaPattern {
   const s = String(rawSchema || '').trim();
-  const hasWildcard = /[%*?]/.test(s);
-  // Check for unescaped `_` only if MariaDB actually escaped others via `\_`;
-  // note MariaDB SHOW GRANTS formats literal `_` as `\_` when wildcard matching is active,
-  // while manual/simple mocks may omit `\_`. Wait: `%`, `*`, `?` are always wildcards.
-  let hasUnescapedUnderscore = false;
+  let hasPercentWildcard = false;
+  let hasWildcardUnderscore = false;
+  let hasOtherWildcard = false;
+  let hasEscapedLiteralUnderscore = false;
+  let hasTrailingOrDanglingEscape = false;
+  const literalChars: string[] = [];
+
   for (let i = 0; i < s.length; i++) {
-    if (s[i] === '_' && (i === 0 || s[i - 1] !== '\\')) {
-      hasUnescapedUnderscore = true;
+    const ch = s[i];
+    if (ch === '\\') {
+      if (i + 1 >= s.length) {
+        hasTrailingOrDanglingEscape = true;
+        break;
+      }
+      const next = s[i + 1];
+      if (next === '_') {
+        hasEscapedLiteralUnderscore = true;
+        literalChars.push('_');
+      } else if (next === '%') {
+        literalChars.push('%');
+      } else if (next === '\\') {
+        literalChars.push('\\');
+      } else {
+        literalChars.push(next);
+      }
+      i++;
+      continue;
     }
+
+    if (ch === '_') {
+      hasWildcardUnderscore = true;
+      literalChars.push('_');
+      continue;
+    }
+    if (ch === '%') {
+      hasPercentWildcard = true;
+      literalChars.push('%');
+      continue;
+    }
+    if (ch === '*' || ch === '?') {
+      hasOtherWildcard = true;
+      literalChars.push(ch);
+      continue;
+    }
+    literalChars.push(ch);
   }
-  const normalized = s.replace(/\\_/g, '_').replace(/\\%/g, '%').toLowerCase();
-  return { hasWildcard, hasUnescapedUnderscore, normalized };
+
+  const normalized = literalChars.join('').toLowerCase();
+  const hasUnsafeLiteralChars = normalized.length === 0 || !/^[a-z0-9_]+$/.test(normalized);
+  const hasWildcard = hasPercentWildcard || hasWildcardUnderscore || hasOtherWildcard;
+
+  return {
+    raw: s,
+    hasWildcard,
+    hasPercentWildcard,
+    hasWildcardUnderscore,
+    hasOtherWildcard,
+    hasEscapedLiteralUnderscore,
+    hasTrailingOrDanglingEscape,
+    hasUnsafeLiteralChars,
+    hasUnescapedUnderscore: hasWildcardUnderscore,
+    normalized,
+  };
+}
+
+export function unescapeMariaDbSchemaPattern(rawSchema: string): ParsedMariaDbSchemaPattern {
+  return parseMariaDbSchemaPattern(rawSchema);
 }
 
 export async function assertModeBDatabaseIsolation(
@@ -1078,16 +1175,21 @@ export async function assertModeBDatabaseIsolation(
       validate: (rows: any[]) => {
         for (const r of rows) {
           const rawSch = String(r.TABLE_SCHEMA || '');
-          const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(rawSch);
-          if (hasWildcard) {
+          const parsedSchema = parseMariaDbSchemaPattern(rawSch);
+          if (
+            parsedSchema.hasWildcard ||
+            parsedSchema.hasTrailingOrDanglingEscape ||
+            parsedSchema.hasUnsafeLiteralChars
+          ) {
             throw new MariaDbDisposableConfigError(
-              `[MARIADB-025-ABORT] Category WILDCARD_GRANTS: SCHEMA_PRIVILEGES contains wildcard schema grant '${rawSch}'.`,
+              `[MARIADB-025-ABORT] Category WILDCARD_GRANTS: SCHEMA_PRIVILEGES contains wildcard or ambiguous schema pattern '${rawSch}' (${parsedSchema.hasWildcardUnderscore ? 'unescaped _ wildcard' : parsedSchema.hasPercentWildcard ? '% wildcard' : 'wildcard/ambiguous pattern'}).`,
               3,
               'FAILED'
             );
           }
-          if (normalized && !approvedSet.has(normalized)) {
-            const isKnownProtected = protectedDbs.has(normalized) || FORBIDDEN_DB_PATTERN.test(normalized);
+          if (!approvedSet.has(parsedSchema.normalized)) {
+            const isKnownProtected =
+              protectedDbs.has(parsedSchema.normalized) || FORBIDDEN_DB_PATTERN.test(parsedSchema.normalized);
             throw new MariaDbDisposableConfigError(
               `[MARIADB-025-ABORT] Category ${isKnownProtected ? 'PROTECTED_DATABASE_GRANT' : 'DATABASE_OUTSIDE_ALLOWLIST'}: SCHEMA_PRIVILEGES grants '${r.PRIVILEGE_TYPE || 'UNKNOWN'}' on unapproved schema '${rawSch}' outside the 3-database allowlist.`,
               3,
@@ -1202,30 +1304,45 @@ export async function assertModeBDatabaseIsolation(
       // 4. Database-level grants (schema.*)
       const dbMatch = /^GRANT\s+(.+?)\s+ON\s+(?:`([^`]+)`|([^\s.`]+))\.\*\s+TO\s+/i.exec(cleanLine);
       if (dbMatch) {
-        const rawSchema = dbMatch[2] || dbMatch[3] || '';
-        const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(rawSchema);
-        if (hasWildcard) {
+        const privs = dbMatch[1].trim();
+        if (/\([^)]*\)/.test(privs) || /\bON\b/i.test(privs)) {
           throw new MariaDbDisposableConfigError(
-            `[MARIADB-025-ABORT] ${originPrefix}Category WILDCARD_GRANTS: wildcard database grant '${rawSchema}.*' breaks Mode B isolation.`,
+            `[MARIADB-025-BLOCKED] ${originPrefix}Category UNINSPECTABLE_GRANTS: ambiguous database-level grant syntax (${cleanLine}).`,
+            2,
+            'BLOCKED'
+          );
+        }
+        const rawSchema = dbMatch[2] || dbMatch[3] || '';
+        const parsedSchema = parseMariaDbSchemaPattern(rawSchema);
+        if (parsedSchema.hasTrailingOrDanglingEscape) {
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-BLOCKED] ${originPrefix}Category UNINSPECTABLE_GRANTS: malformed or dangling escape in schema pattern '${rawSchema}'.`,
+            2,
+            'BLOCKED'
+          );
+        }
+        if (parsedSchema.hasWildcard || parsedSchema.hasUnsafeLiteralChars) {
+          const reasonDetail = parsedSchema.hasWildcardUnderscore
+            ? 'unescaped single-character `_` wildcard (use literal `\\_`) can match schemas outside the exact 3-database allowlist'
+            : parsedSchema.hasPercentWildcard
+              ? '`%` multi-character wildcard can match future or unrelated schemas'
+              : 'wildcard or non-literal schema pattern breaks exact 3-database isolation';
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] ${originPrefix}Category WILDCARD_GRANTS: wildcard database grant '${rawSchema}.*' rejected (${reasonDetail}).`,
             3,
             'FAILED'
           );
         }
-        // Also reject unescaped single-char wildcard `_` if the grant contains wildcards mixed or isn't an exact allowlist match
-        if (!approvedSet.has(normalized)) {
-          const isKnownProtected = protectedDbs.has(normalized) || FORBIDDEN_DB_PATTERN.test(normalized);
+        if (!approvedSet.has(parsedSchema.normalized)) {
+          const isKnownProtected =
+            protectedDbs.has(parsedSchema.normalized) || FORBIDDEN_DB_PATTERN.test(parsedSchema.normalized);
           throw new MariaDbDisposableConfigError(
             `[MARIADB-025-ABORT] ${originPrefix}Category ${isKnownProtected ? 'PROTECTED_DATABASE_GRANT' : 'DATABASE_OUTSIDE_ALLOWLIST'}: user holds privileges on schema '${rawSchema}', which is outside the exact 3-database Mode B allowlist (${approvedList.join(', ')}).`,
             3,
             'FAILED'
           );
         }
-        // Guard against unescaped underscore wildcard matching a non-allowlist DB if rawSchema had unescaped `_`
-        // (except when no backslash escapes were used in a literal 3-DB grant? Wait: in MariaDB SHOW GRANTS,
-        // `\_` is ALWAYS emitted for literal `_`, whereas unescaped `_` is a wildcard! However, test mocks or
-        // simplified drivers may write `newsycpt_test_fresh` literally. Reject if `rawSchema` differs after
-        // unescaping only when it isn't equal to the exact allowlisted name AND contains wildcard chars.)
-        matchedAllowlistDatabases.add(normalized);
+        matchedAllowlistDatabases.add(parsedSchema.normalized);
         continue;
       }
 
@@ -1236,14 +1353,15 @@ export async function assertModeBDatabaseIsolation(
         const privs = tblMatch[1].trim();
         const schemaToken = tblMatch[2] || tblMatch[3] || '';
         const tableToken = tblMatch[4] || tblMatch[5] || '';
-        const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(schemaToken);
+        const parsedSchema = parseMariaDbSchemaPattern(schemaToken);
         const hasColumns = /\([^)]+\)/.test(privs);
-        const category = hasWildcard
-          ? 'WILDCARD_GRANTS'
-          : hasColumns
-            ? 'COLUMN_GRANTS'
-            : 'TABLE_GRANTS';
-        const scopeDesc = approvedSet.has(normalized)
+        const category =
+          parsedSchema.hasPercentWildcard || parsedSchema.hasOtherWildcard
+            ? 'WILDCARD_GRANTS'
+            : hasColumns
+              ? 'COLUMN_GRANTS'
+              : 'TABLE_GRANTS';
+        const scopeDesc = approvedSet.has(parsedSchema.normalized)
           ? 'inside an empty Mode B database'
           : 'outside the 3-database Mode B allowlist';
         throw new MariaDbDisposableConfigError(
@@ -1253,12 +1371,22 @@ export async function assertModeBDatabaseIsolation(
         );
       }
 
-      // 6. Role assignment grant (`GRANT role TO user`)
+      // 6. Role assignment / default role statements (`GRANT role TO user` or `SET DEFAULT ROLE ...`)
       const roleNames = parseRoleNamesFromRoleGrantLine(cleanLine);
       if (roleNames) {
         for (const rName of roleNames) {
           discoveredRoles.add(rName);
         }
+        continue;
+      }
+
+      const defaultRoleMatch = /^SET\s+DEFAULT\s+ROLE\s+(.+?)\s+FOR\s+/i.exec(cleanLine);
+      if (defaultRoleMatch) {
+        const defaultRoleVal = defaultRoleMatch[1].trim().replace(/^[`']|[`']$/g, '');
+        if (!defaultRoleVal || defaultRoleVal.toUpperCase() === 'NONE') {
+          continue;
+        }
+        discoveredRoles.add(defaultRoleVal);
         continue;
       }
 
@@ -1620,10 +1748,15 @@ export async function cleanupPreProvisionedDatabaseObjects(
         try {
           await conn.query(`SET FOREIGN_KEY_CHECKS = ${priorFkChecks === 0 ? 0 : 1}`);
           const fkAfterRows = extractRows(await conn.query('SELECT @@SESSION.FOREIGN_KEY_CHECKS AS fk_checks'));
-          if (fkAfterRows[0]?.fk_checks !== undefined && Number(fkAfterRows[0].fk_checks) !== priorFkChecks) {
+          if (
+            fkAfterRows.length === 0 ||
+            fkAfterRows[0]?.fk_checks === undefined ||
+            fkAfterRows[0]?.fk_checks === null ||
+            Number(fkAfterRows[0].fk_checks) !== priorFkChecks
+          ) {
             sessionStateRestored = false;
             errors.push(
-              `Session FOREIGN_KEY_CHECKS was not restored to ${priorFkChecks} (got ${fkAfterRows[0].fk_checks}).`
+              `Session FOREIGN_KEY_CHECKS was not restored to ${priorFkChecks} (got ${fkAfterRows[0]?.fk_checks ?? 'EMPTY'}).`
             );
           }
         } catch (restoreErr: any) {

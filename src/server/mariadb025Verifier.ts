@@ -512,7 +512,11 @@ export async function verifyMariadb025Hardening(
       };
 
       // TEST D: Repeated run & checksum mismatch halt
-      const repeatRun = await freshRunner.runSchemaMigration({ dryRun: false });
+      const repeatRun = await freshRunner.runSchemaMigration({
+        dryRun: false,
+        onDdlExecuted: (sql, ctx) =>
+          freshTracker?.recordExecutedDdl(sql, `TestD_Repeat_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+      });
       assert(
         repeatRun.alreadyApplied && repeatRun.appliedVersions.length === 0 && repeatRun.statementsExecuted === 0,
         'Repeat migration run should be a no-op'
@@ -525,7 +529,11 @@ export async function verifyMariadb025Hardening(
 
       let mismatchHalted = false;
       try {
-        await freshRunner.runSchemaMigration({ dryRun: false });
+        await freshRunner.runSchemaMigration({
+          dryRun: false,
+          onDdlExecuted: (sql, ctx) =>
+            freshTracker?.recordExecutedDdl(sql, `TestD_Mismatch_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+        });
       } catch (err: any) {
         if (String(err?.message || '').includes('AURUM-MIGRATION-HALT')) {
           mismatchHalted = true;
@@ -944,7 +952,12 @@ export async function verifyMariadb025Hardening(
 
       let blockedWithoutFlag = false;
       try {
-        await interruptRunner.runSchemaMigration({ dryRun: false, allowPartialResume: false });
+        await interruptRunner.runSchemaMigration({
+          dryRun: false,
+          allowPartialResume: false,
+          onDdlExecuted: (sql, ctx) =>
+            interruptTracker?.recordExecutedDdl(sql, `TestC_Blocked_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+        });
       } catch (err: any) {
         if (String(err?.message || '').includes('Partial/failed migration run detected')) {
           blockedWithoutFlag = true;

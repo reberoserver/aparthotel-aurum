@@ -21,6 +21,7 @@ import {
   cleanupPreProvisionedDatabaseObjects,
   createModeBOwnershipTracker,
   MariaDbDisposableConfigError,
+  parseMariaDbSchemaPattern,
   resolveMariaDbVerificationConfig,
   validateDisposableMariaDbConfig,
   validateMariaDbTestUsername,
@@ -29,6 +30,7 @@ import {
   type ModeBObjectOwnershipInventory,
   type SqlQueryable,
 } from '../../scripts/verifyMariadb025Hardening.ts';
+import { MysqlDatabase } from './dbMysql.ts';
 
 function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDIT_IDS): string {
   const lines = [
@@ -710,7 +712,7 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
         return [
           [
             { 'Grants for newsycpt_test@localhost': "GRANT USAGE ON *.* TO 'newsycpt_test'@'localhost'" },
-            { 'Grants for newsycpt_test@localhost': "GRANT ALL PRIVILEGES ON `newsycpt_test_fresh`.* TO 'newsycpt_test'@'localhost'" },
+            { 'Grants for newsycpt_test@localhost': "GRANT ALL PRIVILEGES ON `newsycpt\\_test\\_fresh`.* TO 'newsycpt_test'@'localhost'" },
           ],
           [],
         ];
@@ -1035,6 +1037,63 @@ test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and re
     'newsycpt_test_interrupt',
   ]);
 
+  // 1B. Exact database grant with NO underscores (e.g., aurumtestfresh) parses cleanly with zero wildcards,
+  // while Mode B's strict naming policy still requires an explicit test-only convention (e.g. _test_)
+  const pNoUnderscore = parseMariaDbSchemaPattern('aurumtestfresh');
+  assert.equal(pNoUnderscore.hasWildcard, false);
+  assert.equal(pNoUnderscore.hasWildcardUnderscore, false);
+  assert.equal(pNoUnderscore.hasEscapedLiteralUnderscore, false);
+  assert.equal(pNoUnderscore.normalized, 'aurumtestfresh');
+
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          activeDb: 'aurumtestfresh',
+          showGrantsCurrentUser: [
+            "GRANT USAGE ON *.* TO `newsycpt_test`@`localhost`",
+            "GRANT ALL PRIVILEGES ON `aurumtestfresh`.* TO `newsycpt_test`@`localhost`",
+            "GRANT ALL PRIVILEGES ON `aurumtestupgrade`.* TO `newsycpt_test`@`localhost`",
+            "GRANT ALL PRIVILEGES ON `aurumtestinterrupt`.* TO `newsycpt_test`@`localhost`",
+          ],
+        }),
+        'aurumtestfresh',
+        {
+          AURUM_MARIADB_TEST_DB_FRESH: 'aurumtestfresh',
+          AURUM_MARIADB_TEST_DB_UPGRADE: 'aurumtestupgrade',
+          AURUM_MARIADB_TEST_DB_INTERRUPT: 'aurumtestinterrupt',
+        }
+      ),
+    /strict test-only naming convention/i
+  );
+
+  // 1C. Direct parser tests: escaped literal underscores vs unescaped wildcards, %, \\_, trailing escape
+  const pLiteral = parseMariaDbSchemaPattern('newsycpt\\_test\\_fresh');
+  assert.equal(pLiteral.hasWildcard, false);
+  assert.equal(pLiteral.hasEscapedLiteralUnderscore, true);
+  assert.equal(pLiteral.hasWildcardUnderscore, false);
+  assert.equal(pLiteral.normalized, 'newsycpt_test_fresh');
+
+  const pUnescaped = parseMariaDbSchemaPattern('newsycpt_test_fresh');
+  assert.equal(pUnescaped.hasWildcard, true);
+  assert.equal(pUnescaped.hasWildcardUnderscore, true);
+
+  const pMixed = parseMariaDbSchemaPattern('newsycpt\\_test_fresh');
+  assert.equal(pMixed.hasWildcard, true);
+  assert.equal(pMixed.hasEscapedLiteralUnderscore, true);
+  assert.equal(pMixed.hasWildcardUnderscore, true);
+
+  const pEscapedBackslashThenUnderscore = parseMariaDbSchemaPattern('newsycpt\\\\_test\\\\_fresh');
+  assert.equal(pEscapedBackslashThenUnderscore.hasWildcard, true);
+  assert.equal(pEscapedBackslashThenUnderscore.hasWildcardUnderscore, true);
+
+  const pPercent = parseMariaDbSchemaPattern('newsycpt\\_test%');
+  assert.equal(pPercent.hasWildcard, true);
+  assert.equal(pPercent.hasPercentWildcard, true);
+
+  const pDangling = parseMariaDbSchemaPattern('newsycpt\\_test\\');
+  assert.equal(pDangling.hasTrailingOrDanglingEscape, true);
+
   // 2. Grant to an unrelated database is rejected (via SHOW GRANTS and via SCHEMA_PRIVILEGES)
   await assert.rejects(
     () =>
@@ -1042,7 +1101,7 @@ test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and re
         makeGrantConn({
           showGrantsCurrentUser: [
             ...validGrants,
-            "GRANT SELECT ON `analytics_warehouse`.* TO `newsycpt_test`@`localhost`",
+            "GRANT SELECT ON `analytics\\_warehouse`.* TO `newsycpt_test`@`localhost`",
           ],
         }),
         'newsycpt_test_fresh',
@@ -1059,6 +1118,21 @@ test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and re
         makeGrantConn({
           showGrantsCurrentUser: validGrants,
           schemaPrivileges: [{ TABLE_SCHEMA: 'unrelated_cpanel_db', PRIVILEGE_TYPE: 'SELECT' }],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      (/DATABASE_OUTSIDE_ALLOWLIST/i.test(err.message) || /WILDCARD_GRANTS/i.test(err.message))
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          schemaPrivileges: [{ TABLE_SCHEMA: 'analytics', PRIVILEGE_TYPE: 'SELECT' }],
         }),
         'newsycpt_test_fresh',
         modeBEnv
@@ -1104,16 +1178,21 @@ test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and re
     );
   }
 
-  // 5. Wildcard database grants are rejected
+  // 5. Wildcard database grants are rejected even when SCHEMA_PRIVILEGES is empty (future schemas matched by wildcard)
   for (const wildcardLine of [
     "GRANT ALL PRIVILEGES ON `newsycpt\\_%`.* TO `newsycpt_test`@`localhost`",
     "GRANT ALL PRIVILEGES ON `newsycpt_test_%`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt_test_fresh`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt\\_test_fresh`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt\\\\_test\\\\_fresh`.* TO `newsycpt_test`@`localhost`",
     "GRANT SELECT ON `%`.* TO `newsycpt_test`@`localhost`",
+    "GRANT SELECT ON `newsycpt\\_*`.* TO `newsycpt_test`@`localhost`",
+    "GRANT SELECT ON `newsycpt\\_test?`.* TO `newsycpt_test`@`localhost`",
   ]) {
     await assert.rejects(
       () =>
         assertModeBDatabaseIsolation(
-          makeGrantConn({ showGrantsCurrentUser: [validGrants[0], wildcardLine] }),
+          makeGrantConn({ showGrantsCurrentUser: [validGrants[0], wildcardLine], schemaPrivileges: [] }),
           'newsycpt_test_fresh',
           modeBEnv
         ),
@@ -1123,6 +1202,38 @@ test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and re
         /WILDCARD_GRANTS/i.test(err.message)
     );
   }
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          schemaPrivileges: [{ TABLE_SCHEMA: 'newsycpt_test_fresh', PRIVILEGE_TYPE: 'SELECT' }],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /WILDCARD_GRANTS/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: [
+            validGrants[0],
+            "GRANT ALL PRIVILEGES ON `newsycpt\\_test\\`.* TO `newsycpt_test`@`localhost`",
+          ],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'BLOCKED' &&
+      /UNINSPECTABLE_GRANTS/i.test(err.message)
+  );
 
   // 6. Unexpected table-level and column-level privileges are rejected
   for (const tblLine of [
@@ -1284,6 +1395,8 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
   function createStatefulDbConn(opts?: {
     dropThrowsOnTable?: string;
     hideDbAfterCleanup?: boolean;
+    failFkRestore?: boolean;
+    ignoreFkRestoreValue?: boolean;
   }) {
     const state = {
       tables: new Set<string>(),
@@ -1308,7 +1421,12 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
           return [[], []];
         }
         if (sql.startsWith('SET FOREIGN_KEY_CHECKS = 1')) {
-          state.fkChecks = 1;
+          if (opts?.failFkRestore) {
+            throw new Error('Simulated session FOREIGN_KEY_CHECKS restore failure');
+          }
+          if (!opts?.ignoreFkRestoreValue) {
+            state.fkChecks = 1;
+          }
           return [[], []];
         }
         if (sql.includes('information_schema.TABLES')) {
@@ -1357,6 +1475,34 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
     };
 
     return { conn, state, executedSql };
+  }
+
+  // Clean Mode B cleanup removes all 6 verifier-owned object types and passes when 0 unexpected objects exist
+  {
+    const { conn, state, executedSql } = createStatefulDbConn();
+    const tracker = createModeBOwnershipTracker(dbName, emptyInv);
+    tracker.recordExecutedDdl('CREATE TABLE IF NOT EXISTS `v_tbl` (id INT PRIMARY KEY)', 'TestPhase');
+    tracker.recordExecutedDdl("CREATE DEFINER = 'test'@'localhost' VIEW `v_view` AS SELECT 1", 'TestPhase');
+    tracker.recordExecutedDdl('CREATE TRIGGER `v_trig` BEFORE INSERT ON `v_tbl` FOR EACH ROW BEGIN END', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE PROCEDURE `v_proc`() BEGIN SELECT 1; END', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE AGGREGATE FUNCTION `v_fn`() RETURNS INT RETURN 1', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE EVENT `v_evt` ON SCHEDULE AT CURRENT_TIMESTAMP DO SELECT 1', 'TestPhase');
+
+    state.tables.add('v_tbl');
+    state.views.add('v_view');
+    state.triggers.add('v_trig');
+    state.procedures.add('v_proc');
+    state.functions.add('v_fn');
+    state.events.add('v_evt');
+
+    const okClean = await cleanupPreProvisionedDatabaseObjects(conn, dbName, allowedSet, tracker.toInventory());
+    assert.equal(okClean.cleanupPassed, true);
+    assert.equal(okClean.droppedObjectsCount, 6);
+    assert.equal(okClean.remainingObjectsCount, 0);
+    assert.equal(okClean.sessionStateRestored, true);
+    assert.equal(okClean.databaseStillExists, true);
+    assert.equal(state.fkChecks, 1);
+    assert.ok(!executedSql.some((s) => /DROP\s+(?:DATABASE|SCHEMA)/i.test(s)));
   }
 
   // Important required scenario + all unexpected object categories:
@@ -1423,10 +1569,10 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
     assert.equal(res.databaseStillExists, true);
     assert.equal(res.sessionStateRestored, true);
     assert.equal(state.fkChecks, 1);
-    assert.ok(!executedSql.some((s) => /DROP\s+DATABASE/i.test(s)));
+    assert.ok(!executedSql.some((s) => /DROP\s+(?:DATABASE|SCHEMA)/i.test(s)));
   }
 
-  // Missing or incomplete ownership metadata preserves all objects and fails cleanup
+  // Missing, mismatched-database, or incomplete ownership metadata preserves all objects and fails cleanup
   {
     const { conn, state, executedSql } = createStatefulDbConn();
     state.tables.add('verifier_known_tbl');
@@ -1443,6 +1589,17 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
     assert.deepEqual(state.tables, new Set(['verifier_known_tbl']));
     assert.ok(!executedSql.some((s) => /^DROP\s+/i.test(s)));
 
+    const wrongDbTracker = createModeBOwnershipTracker('newsycpt_test_upgrade', emptyInv);
+    wrongDbTracker.recordExecutedDdl('CREATE TABLE verifier_known_tbl (id INT)', 'TestA');
+    const wrongDbRes = await cleanupPreProvisionedDatabaseObjects(
+      conn,
+      dbName,
+      allowedSet,
+      wrongDbTracker.toInventory()
+    );
+    assert.equal(wrongDbRes.cleanupPassed, false);
+    assert.equal(wrongDbRes.droppedObjectsCount, 0);
+
     const trackerIncomplete = createModeBOwnershipTracker(dbName, emptyInv);
     trackerIncomplete.recordExecutedDdl('CREATE TABLE verifier_known_tbl (id INT)', 'TestA');
     trackerIncomplete.recordExecutedDdl('CREATE SEQUENCE mysterious_untracked_seq START WITH 1', 'TestA');
@@ -1458,7 +1615,7 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
     assert.deepEqual(state.tables, new Set(['verifier_known_tbl']));
   }
 
-  // Cleanup exceptions do not leave FOREIGN_KEY_CHECKS altered, and missing DB post-cleanup fails
+  // Cleanup exceptions restore FOREIGN_KEY_CHECKS; failed session-state restoration causes cleanup failure
   {
     const { conn, state } = createStatefulDbConn({ dropThrowsOnTable: 'failing_tbl' });
     const tracker = createModeBOwnershipTracker(dbName, emptyInv);
@@ -1476,6 +1633,29 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
   }
 
   {
+    const { conn: failRestoreConn, state: failRestoreState } = createStatefulDbConn({ failFkRestore: true });
+    const tracker1 = createModeBOwnershipTracker(dbName, emptyInv);
+    tracker1.recordExecutedDdl('CREATE TABLE temp_tbl (id INT)', 'TestA');
+    failRestoreState.tables.add('temp_tbl');
+    const failRestoreRes = await cleanupPreProvisionedDatabaseObjects(failRestoreConn, dbName, allowedSet, tracker1.toInventory());
+    assert.equal(failRestoreRes.sessionStateRestored, false);
+    assert.equal(failRestoreRes.cleanupPassed, false);
+
+    const { conn: mismatchRestoreConn, state: mismatchRestoreState } = createStatefulDbConn({ ignoreFkRestoreValue: true });
+    const tracker2 = createModeBOwnershipTracker(dbName, emptyInv);
+    tracker2.recordExecutedDdl('CREATE TABLE temp_tbl2 (id INT)', 'TestA');
+    mismatchRestoreState.tables.add('temp_tbl2');
+    const mismatchRestoreRes = await cleanupPreProvisionedDatabaseObjects(
+      mismatchRestoreConn,
+      dbName,
+      allowedSet,
+      tracker2.toInventory()
+    );
+    assert.equal(mismatchRestoreRes.sessionStateRestored, false);
+    assert.equal(mismatchRestoreRes.cleanupPassed, false);
+  }
+
+  {
     const tracker = createModeBOwnershipTracker(dbName, emptyInv);
     tracker.recordExecutedDdl('CREATE TABLE temp_tbl (id INT)', 'TestA');
     const { conn: vanishedConn, state } = createStatefulDbConn({ hideDbAfterCleanup: true });
@@ -1486,7 +1666,7 @@ test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, 
   }
 });
 
-test('RELGATE-15: Release gate blocks failed isolation, failed cleanup, incomplete ownership tracking, unexpected objects, synthetic, and NOT_EXECUTED reports', () => {
+test('RELGATE-15: Release gate blocks failed isolation, failed cleanup, missing/incomplete ownershipTracking, unexpected objects, synthetic, and NOT_EXECUTED reports', () => {
   const modeBCombined = makePassingCombinedReport();
   modeBCombined.results[0].details =
     'Executed V1–V25 cleanly on live MariaDB 11.4.13-MariaDB [verificationMode=PREPROVISIONED_CPANEL]; cleanupVerified=true.';
@@ -1507,21 +1687,69 @@ test('RELGATE-15: Release gate blocks failed isolation, failed cleanup, incomple
     /cleanup verification failed/i
   );
 
-  // 3. Incomplete ownership tracking blocks release
+  // 3. Missing ownershipTracking map (even with ownershipTrackingComplete=true) blocks release
+  for (const badMap of [undefined, null, [], 'invalid']) {
+    const missingMapReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+    missingMapReport.ownershipTrackingComplete = true;
+    (missingMapReport as any).ownershipTracking = badMap;
+    assert.throws(
+      () => evaluateReleaseGate(modeBCombined, missingMapReport),
+      /requires a valid ownershipTracking object/i
+    );
+  }
+
+  // 4. Missing database entry, extra 4th key, or wrong DB count blocks release
+  const missingEntryReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  delete (missingEntryReport.ownershipTracking as any).newsycpt_test_interrupt;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, missingEntryReport),
+    /exact entries for the 3 target databases/i
+  );
+
+  const extraEntryReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  (extraEntryReport.ownershipTracking as any).newsycpt_extra = { ...extraEntryReport.ownershipTracking!.newsycpt_test_fresh };
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, extraEntryReport),
+    /exact entries for the 3 target databases/i
+  );
+
+  // 5. Incorrect initial inventory count / captured flag blocks release
+  for (const badInit of [
+    { initialInventoryCaptured: false },
+    { initialObjectCount: 1 },
+    { initialObjectCount: -1 },
+    { initialObjectCount: '0' },
+  ]) {
+    const badInitReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+    Object.assign((badInitReport.ownershipTracking as any).newsycpt_test_fresh, badInit);
+    assert.throws(
+      () => evaluateReleaseGate(modeBCombined, badInitReport),
+      /incomplete or invalid Mode B ownership metadata/i
+    );
+  }
+
+  // 6. Incomplete ownership metadata blocks release (including ownershipComplete=false, incompleteReasons non-empty, or db mismatch)
   const incompleteOwnership = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
   incompleteOwnership.ownershipTrackingComplete = false;
   assert.throws(
     () => evaluateReleaseGate(modeBCombined, incompleteOwnership),
     /ownership tracking is missing or incomplete/i
   );
-  const incompletePerDbOwnership = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
-  (incompletePerDbOwnership.ownershipTracking as any).newsycpt_test_upgrade.ownershipComplete = false;
-  assert.throws(
-    () => evaluateReleaseGate(modeBCombined, incompletePerDbOwnership),
-    /incomplete Mode B ownership metadata/i
-  );
+  for (const badMeta of [
+    { ownershipComplete: false },
+    { incompleteReasons: ['Unrecognized CREATE DDL statement'] },
+    { database: 'newsycpt_test_fresh' },
+    { views: 'not-an-array' },
+  ]) {
+    const badMetaReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+    Object.assign((badMetaReport.ownershipTracking as any).newsycpt_test_upgrade, badMeta);
+    assert.throws(
+      () => evaluateReleaseGate(modeBCombined, badMetaReport),
+      /incomplete or invalid Mode B ownership metadata/i
+    );
+  }
 
-  // 4. Unexpected remaining objects block release
+  // 7. Unexpected remaining objects block release
   const unexpectedFlag = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
   unexpectedFlag.unexpectedObjectsDetected = true;
   assert.throws(
@@ -1529,15 +1757,220 @@ test('RELGATE-15: Release gate blocks failed isolation, failed cleanup, incomple
     /unexpected non-verifier-owned database objects/i
   );
 
-  // 5. Synthetic reports cannot pass
+  // 8. Synthetic reports cannot pass
   const synth = { ...makePassingMariadb025Report('PREPROVISIONED_CPANEL'), synthetic: true };
   assert.equal(assessReleaseGateStatus(modeBCombined, synth).gateStatus, 'FAILED');
 
-  // 6. NOT_EXECUTED live MariaDB verification cannot pass
+  // 9. NOT_EXECUTED live MariaDB verification cannot pass
   const notExec = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
   notExec.overallStatus = 'NOT_EXECUTED';
   notExec.status = 'NOT_EXECUTED';
   assert.equal(assessReleaseGateStatus(modeBCombined, notExec).gateStatus, 'NOT_EXECUTED');
   assert.throws(() => evaluateReleaseGate(modeBCombined, notExec), /not executed/i);
+});
+
+test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and all V1-V25 CREATE statements across fresh, upgrade, and interrupted recovery paths', async () => {
+  const emptyInv: DatabaseObjectInventory = {
+    tables: [],
+    views: [],
+    triggers: [],
+    procedures: [],
+    functions: [],
+    routines: [],
+    events: [],
+    totalObjects: 0,
+  };
+
+  function createStatefulMigrationPool(opts?: { interruptOnOrder25Alter?: boolean }) {
+    const appliedVersions = new Map<string, string>();
+    const migrationRuns = new Map<string, { status: string; lastIdx: number; total: number; err: string | null }>();
+    let hasMigrationsTbl = false;
+    let hasRunsTbl = false;
+    let interruptedOnce = false;
+
+    const handleSql = async (sql: string, params: any[] = []): Promise<[any, any]> => {
+      const trimmed = sql.trim();
+      if (/^SHOW TABLES LIKE 'schema_migrations'/i.test(trimmed)) {
+        return [hasMigrationsTbl ? [{ Table: 'schema_migrations' }] : [], []];
+      }
+      if (/^SHOW TABLES LIKE 'schema_migration_runs'/i.test(trimmed)) {
+        return [hasRunsTbl ? [{ Table: 'schema_migration_runs' }] : [], []];
+      }
+      if (/^CREATE TABLE IF NOT EXISTS schema_migrations\b/i.test(trimmed)) {
+        hasMigrationsTbl = true;
+        return [[], []];
+      }
+      if (/^CREATE TABLE IF NOT EXISTS schema_migration_runs\b/i.test(trimmed)) {
+        hasRunsTbl = true;
+        return [[], []];
+      }
+      if (/^SELECT version, name, applied_at, checksum FROM schema_migrations/i.test(trimmed)) {
+        return [
+          [...appliedVersions.entries()].map(([version, checksum]) => ({
+            version,
+            name: version,
+            applied_at: '2026-11-25 00:00:00',
+            checksum,
+          })),
+          [],
+        ];
+      }
+      if (/^SELECT version, checksum FROM schema_migrations WHERE version = \?/i.test(trimmed)) {
+        const ver = String(params[0] || '');
+        const cs = appliedVersions.get(ver);
+        return [cs !== undefined ? [{ version: ver, checksum: cs }] : [], []];
+      }
+      if (/^INSERT IGNORE INTO schema_migrations/i.test(trimmed)) {
+        const [ver, , cs] = params;
+        if (!appliedVersions.has(ver)) appliedVersions.set(ver, String(cs || ''));
+        return [[], []];
+      }
+      if (/^SELECT version, name, status, statements_executed/i.test(trimmed)) {
+        const rows = [...migrationRuns.entries()]
+          .filter(([, r]) => r.status === 'IN_PROGRESS' || r.status === 'FAILED')
+          .map(([version, r]) => ({
+            version,
+            name: version,
+            status: r.status,
+            statements_executed: r.lastIdx,
+            total_statements: r.total,
+            last_statement_index: r.lastIdx,
+            error_message: r.err,
+            started_at: '2026-11-25 00:00:00',
+            updated_at: '2026-11-25 00:00:00',
+          }));
+        return [rows, []];
+      }
+      if (/^INSERT INTO schema_migration_runs/i.test(trimmed)) {
+        const [ver, , , total] = params;
+        migrationRuns.set(String(ver), { status: 'IN_PROGRESS', lastIdx: 0, total: Number(total), err: null });
+        return [[], []];
+      }
+      if (/^UPDATE schema_migration_runs\s+SET statements_executed/is.test(trimmed)) {
+        const [, idx, ver] = params;
+        const cur = migrationRuns.get(String(ver));
+        if (cur) cur.lastIdx = Number(idx);
+        return [[], []];
+      }
+      if (/^UPDATE schema_migration_runs\s+SET status = 'FAILED'/is.test(trimmed)) {
+        const [, idx, errMsg, ver] = params;
+        const cur = migrationRuns.get(String(ver));
+        if (cur) {
+          cur.status = 'FAILED';
+          cur.lastIdx = Number(idx);
+          cur.err = String(errMsg || '');
+        }
+        return [[], []];
+      }
+      if (/^UPDATE schema_migration_runs\s+SET status = 'COMPLETED'/is.test(trimmed)) {
+        const [, idx, ver] = params;
+        const cur = migrationRuns.get(String(ver));
+        if (cur) {
+          cur.status = 'COMPLETED';
+          cur.lastIdx = Number(idx);
+          cur.err = null;
+        }
+        return [[], []];
+      }
+      if (
+        opts?.interruptOnOrder25Alter &&
+        !interruptedOnce &&
+        trimmed.includes('ALTER TABLE wallet_adjustment_requests') &&
+        trimmed.includes('idempotency_payload_hash')
+      ) {
+        interruptedOnce = true;
+        const err: any = new Error('Simulated mid-025 interruption');
+        err.code = 'PROTOCOL_CONNECTION_LOST';
+        throw err;
+      }
+      return [[], []];
+    };
+
+    const pool: any = {
+      query: handleSql,
+      execute: handleSql,
+      end: async () => {},
+      getConnection: async () => ({
+        query: handleSql,
+        execute: handleSql,
+        release: () => {},
+      }),
+    };
+    return { pool, appliedVersions };
+  }
+
+  // 1. Fresh install V1-V25 tracks schema_migrations, schema_migration_runs, and V1-V25 CREATE tables
+  {
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    const { pool } = createStatefulMigrationPool();
+    runner.attachPoolForTesting(pool);
+    const tracker = createModeBOwnershipTracker('newsycpt_test_fresh', emptyInv);
+
+    const res = await runner.runSchemaMigration({
+      dryRun: false,
+      onDdlExecuted: (sql, ctx) => tracker.recordExecutedDdl(sql, `Fresh_${ctx.phase}`),
+    });
+    assert.equal(res.success, true);
+    assert.equal(res.appliedVersions.length, 25);
+
+    const inv = tracker.toInventory();
+    assert.equal(inv.ownershipComplete, true);
+    assert.ok(inv.tables.includes('schema_migrations'));
+    assert.ok(inv.tables.includes('schema_migration_runs'));
+    assert.ok(inv.tables.includes('users'));
+    assert.ok(inv.tables.includes('financial_idempotency_keys'));
+  }
+
+  // 2. Upgrade V1-V24 -> V25 + Interrupted Recovery track all bootstrap and migration CREATE tables
+  {
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    const { pool } = createStatefulMigrationPool({ interruptOnOrder25Alter: true });
+    runner.attachPoolForTesting(pool);
+    const tracker = createModeBOwnershipTracker('newsycpt_test_interrupt', emptyInv);
+
+    // Pre-apply V1-V24 via a helper runner sharing the same mock state
+    const plan = runner.getMigrationPlan().filter((s) => s.order <= 24);
+    const conn = await pool.getConnection();
+    await conn.query('CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(100) PRIMARY KEY, name VARCHAR(150) NOT NULL, checksum VARCHAR(64))');
+    tracker.recordExecutedDdl('CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(100) PRIMARY KEY)', 'pre25_bootstrap');
+    for (const step of plan) {
+      const fullPath = path.resolve(process.cwd(), ...step.relativeParts);
+      const rawSql = fs.readFileSync(fullPath, 'utf8');
+      const cleaned = rawSql.split(/\r?\n/).filter((l) => !l.trimStart().startsWith('--')).join('\n');
+      for (const stmt of cleaned.split(/;\s*(?:\r?\n|$)/).map((s) => s.trim()).filter((s) => s.length > 5)) {
+        await conn.query(stmt);
+        tracker.recordExecutedDdl(stmt, `pre25_v${step.order}`);
+      }
+      const { createHash } = await import('node:crypto');
+      const sha = createHash('sha256').update(rawSql, 'utf8').digest('hex');
+      await conn.query('INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)', [step.version, step.name, sha]);
+    }
+    conn.release();
+
+    // First attempt of 025 interrupts mid-way after creating financial_idempotency_keys
+    await assert.rejects(
+      () =>
+        runner.runSchemaMigration({
+          dryRun: false,
+          onDdlExecuted: (sql, ctx) => tracker.recordExecutedDdl(sql, `InterruptFail_${ctx.phase}`),
+        }),
+      (err: any) => err?.name === 'MigrationExecutionError'
+    );
+
+    // Recovery attempt resumes and completes cleanly
+    const resumed = await runner.runSchemaMigration({
+      dryRun: false,
+      allowPartialResume: true,
+      onDdlExecuted: (sql, ctx) => tracker.recordExecutedDdl(sql, `InterruptResume_${ctx.phase}`),
+    });
+    assert.equal(resumed.success, true);
+    assert.deepEqual(resumed.appliedVersions, ['2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof']);
+
+    const inv = tracker.toInventory();
+    assert.equal(inv.ownershipComplete, true);
+    assert.ok(inv.tables.includes('schema_migrations'));
+    assert.ok(inv.tables.includes('schema_migration_runs'));
+    assert.ok(inv.tables.includes('financial_idempotency_keys'));
+  }
 });
 

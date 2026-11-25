@@ -496,16 +496,65 @@ export function assessReleaseGateStatus(testResult, mariadb025Result) {
       );
     }
 
+    if (
+      targetDbs.length !== 3 ||
+      new Set(targetDbs.map((d) => String(d).toLowerCase())).size !== 3
+    ) {
+      return failGate(
+        'FAILED',
+        `Release blocked: Mode B requires exactly 3 distinct targetDatabases (got ${JSON.stringify(targetDbs)}).`
+      );
+    }
+
     const ownershipMap = mariadb025Result.ownershipTracking;
-    if (ownershipMap && typeof ownershipMap === 'object') {
-      for (const dbName of targetDbs) {
-        const entry = ownershipMap[dbName];
-        if (!entry || entry.initialInventoryCaptured !== true || entry.ownershipComplete !== true) {
-          return failGate(
-            'FAILED',
-            `Release blocked: incomplete Mode B ownership metadata for '${dbName}': ${JSON.stringify(entry ?? null)}`
-          );
-        }
+    if (!ownershipMap || typeof ownershipMap !== 'object' || Array.isArray(ownershipMap)) {
+      return failGate(
+        'FAILED',
+        'Release blocked: Mode B requires a valid ownershipTracking object with per-database evidence for all three target databases.'
+      );
+    }
+
+    const ownershipKeys = Object.keys(ownershipMap);
+    const normalizedOwnershipKeys = new Set(ownershipKeys.map((k) => String(k).toLowerCase()));
+    const normalizedTargets = new Set(targetDbs.map((d) => String(d).toLowerCase()));
+    if (
+      ownershipKeys.length !== 3 ||
+      normalizedOwnershipKeys.size !== 3 ||
+      ![...normalizedTargets].every((t) => normalizedOwnershipKeys.has(t))
+    ) {
+      return failGate(
+        'FAILED',
+        `Release blocked: Mode B ownershipTracking must contain exact entries for the 3 target databases (${JSON.stringify(targetDbs)}), got keys=${JSON.stringify(ownershipKeys)}.`
+      );
+    }
+
+    for (const dbName of targetDbs) {
+      const entry = ownershipMap[dbName];
+      const hasValidArrays =
+        entry &&
+        Array.isArray(entry.tables) &&
+        Array.isArray(entry.views) &&
+        Array.isArray(entry.triggers) &&
+        Array.isArray(entry.procedures) &&
+        Array.isArray(entry.functions) &&
+        Array.isArray(entry.events) &&
+        Array.isArray(entry.incompleteReasons) &&
+        entry.incompleteReasons.length === 0;
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        Array.isArray(entry) ||
+        String(entry.database || '').toLowerCase() !== String(dbName).toLowerCase() ||
+        entry.initialInventoryCaptured !== true ||
+        typeof entry.initialObjectCount !== 'number' ||
+        entry.initialObjectCount !== 0 ||
+        entry.ownershipComplete !== true ||
+        !hasValidArrays
+      ) {
+        return failGate(
+          'FAILED',
+          `Release blocked: incomplete or invalid Mode B ownership metadata for '${dbName}': ${JSON.stringify(entry ?? null)}`
+        );
       }
     }
 

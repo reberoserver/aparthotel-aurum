@@ -35,6 +35,8 @@ import {
   assertPreProvisionedDatabaseEmpty,
   cleanupPreProvisionedDatabaseObjects,
   createModeBOwnershipTracker,
+  parseMariaDbSchemaPattern,
+  unescapeMariaDbSchemaPattern,
   ModeBOwnershipTracker,
   FORBIDDEN_DB_NAMES,
   type DatabaseObjectInventory,
@@ -43,6 +45,7 @@ import {
   type ModeBCleanupResult,
   type ModeBIsolationReport,
   type ModeBObjectOwnershipInventory,
+  type ParsedMariaDbSchemaPattern,
   type ResolvedMariaDbVerificationConfig,
   type SqlQueryable,
 } from '../src/server/mariadbTestPolicy.ts';
@@ -60,6 +63,8 @@ export {
   assertPreProvisionedDatabaseEmpty,
   cleanupPreProvisionedDatabaseObjects,
   createModeBOwnershipTracker,
+  parseMariaDbSchemaPattern,
+  unescapeMariaDbSchemaPattern,
   ModeBOwnershipTracker,
   FORBIDDEN_DB_NAMES,
   verifyMariadb025Hardening,
@@ -69,6 +74,7 @@ export {
   type ModeBCleanupResult,
   type ModeBIsolationReport,
   type ModeBObjectOwnershipInventory,
+  type ParsedMariaDbSchemaPattern,
   type ResolvedMariaDbVerificationConfig,
   type SqlQueryable,
 };
