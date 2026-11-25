@@ -732,7 +732,13 @@ export class MysqlDatabase {
 
     const archiveTable = async (table: 'referral_campaigns' | 'referrals') => {
       const available = columns.get(table);
-      if (!available?.has('id')) return;
+      const required = table === 'referral_campaigns'
+        ? ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf']
+        : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf'];
+      const missing = required.filter((column) => !available?.has(column));
+      if (missing.length > 0) {
+        throw new Error(`[AURUM-REFERRAL-ARCHIVE] Cannot certify V24 history archive for ${table}; missing source column(s): ${missing.join(', ')}. Restore/verify a pre-V24 backup before proceeding.`);
+      }
       const pick = (name: string, sqlType: string) => available.has(name) ? '`' + name + '`' : 'CAST(NULL AS ' + sqlType + ')';
       const sql = 'INSERT IGNORE INTO referral_legacy_history_archive (' +
         'source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf) ' +
