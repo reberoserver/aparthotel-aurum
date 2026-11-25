@@ -313,6 +313,7 @@ export async function loadStagingFixturesReport(
     ? Number((await executor.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM business_directory
          WHERE COALESCE(is_demo, 0) = 1
+           AND COALESCE(is_demo, 0) = 0
            AND verification_status = 'VERIFIED'
            AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')`
       ))?.cnt || 0)
