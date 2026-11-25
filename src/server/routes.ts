@@ -1734,6 +1734,59 @@ apiRouter.post('/memberships/subscribe', requireAuth, requirePermission('member.
     try {
       const checkoutResult = await serializeUserWalletCheckout(user.id, async () => {
         return db.transaction(async (trx) => {
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [resolvedIdemKey]
+          );
+
+          if (!existingKeyRecord) {
+            const legacyMp = await trx.queryOne<any>(
+              `SELECT mp.*, s.plan_id, s.status AS sub_status, s.starts_at, s.expires_at,
+                      p.name AS plan_name, p.code AS plan_code,
+                      wt.transaction_reference AS wallet_transaction_reference
+               FROM membership_payments mp
+               JOIN subscriptions s ON mp.subscription_id = s.id
+               JOIN membership_plans p ON s.plan_id = p.id
+               LEFT JOIN wallet_transactions wt ON mp.wallet_transaction_id = wt.id
+               WHERE mp.idempotency_key = ?
+               LIMIT 1 FOR UPDATE`,
+              [resolvedIdemKey]
+            );
+            if (legacyMp) {
+              const ownerMatch = String(legacyMp.user_id) === String(user.id);
+              const payloadMatch =
+                String(legacyMp.plan_id) === String(plan.id) &&
+                String(legacyMp.plan_code || '') === String(plan.code) &&
+                String(legacyMp.payment_method || '').toUpperCase() === 'WALLET' &&
+                Number(legacyMp.amount) === chargeAmountUsdCents &&
+                String(legacyMp.currency || '').toUpperCase() === 'USD' &&
+                (!legacyMp.idempotency_payload_hash || timingSafeEqualHex(legacyMp.idempotency_payload_hash, payloadHash));
+              if (!ownerMatch || !payloadMatch) {
+                throw buildIdempotencyConflictError();
+              }
+              const latestWallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ? LIMIT 1', [user.id]);
+              return {
+                idempotentReplay: true,
+                subscriptionId: legacyMp.subscription_id,
+                paymentId: legacyMp.id,
+                planName: legacyMp.plan_name || plan.name,
+                planCode: legacyMp.plan_code || plan.code,
+                amount: Number(legacyMp.amount),
+                currency: legacyMp.currency,
+                walletId: legacyMp.wallet_id || latestWallet?.id || null,
+                walletTransactionId: legacyMp.wallet_transaction_id || null,
+                walletTransactionReference: legacyMp.wallet_transaction_reference || legacyMp.external_transaction_id || null,
+                availableBalanceAfter: Number(latestWallet?.available_balance || 0),
+                startsAt: legacyMp.starts_at,
+                expiresAt: legacyMp.expires_at,
+                providerReference: legacyMp.provider_reference,
+                referralCommissionProcessed: false,
+                referralCommissionStatus: 'REPLAYED',
+                referralCommissionAmount: 0,
+              };
+            }
+          }
+
           const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
             idempotencyKey: resolvedIdemKey,
             ownerId: String(user.id),
@@ -1763,10 +1816,12 @@ apiRouter.post('/memberships/subscribe', requireAuth, requirePermission('member.
             const payloadMatch =
               existingMp &&
               String(existingMp.plan_id) === String(plan.id) &&
+              String(existingMp.plan_code || '') === String(plan.code) &&
               String(existingMp.payment_method || '').toUpperCase() === 'WALLET' &&
               Number(existingMp.amount) === chargeAmountUsdCents &&
               String(existingMp.currency || '').toUpperCase() === 'USD' &&
-              (!existingMp.idempotency_payload_hash || timingSafeEqualHex(existingMp.idempotency_payload_hash, payloadHash));
+              Boolean(existingMp.idempotency_payload_hash) &&
+              timingSafeEqualHex(existingMp.idempotency_payload_hash, payloadHash);
 
             if (!ownerMatch || !payloadMatch) {
               throw buildIdempotencyConflictError();

@@ -1,7 +1,7 @@
-AURUM Platform — Controlled Database Migration Guide (V1–V23)
+AURUM Platform — Controlled Database Migration Guide (V1–V25)
 Target Engine: MariaDB 11.4.13-cll-lve / InnoDB (utf8mb4_unicode_ci)
 
-1. Included Migration Chain (Ordered V1 -> V23)
+1. Included Migration Chain (Ordered V1 -> V25)
    - V1  (2026.03.01_v1):                                                      db/mysql_migration.sql
    - V2  (2026.03.15_v2_phase1_external_clients):                              db/migrations/002_phase1_external_clients_funding.sql
    - V3  (2026.03.22_v3_phase2_client_tasks):                                  db/migrations/003_phase2_client_tasks_approval.sql
@@ -25,6 +25,8 @@ Target Engine: MariaDB 11.4.13-cll-lve / InnoDB (utf8mb4_unicode_ci)
    - V21 (2026.11.23_v21_usd_only_and_remove_demo):                             db/migrations/021_usd_only_and_remove_demo.sql
    - V22 (2026.11.24_v22_usd_referral_accounting_and_hardening):               db/migrations/022_usd_referral_accounting_and_hardening.sql
    - V23 (2026.11.24_v23_member_deposits_and_wallet_reconciliation):           db/migrations/023_member_deposits_and_wallet_reconciliation.sql
+   - V24 (2026.11.24_v24_clean_usd_referral_schema):                            db/migrations/024_clean_usd_referral_schema.sql
+   - V25 (2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof):      db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql
 
 2. Integrity Verification
    Run inside the extracted application/DB directory:
@@ -71,7 +73,11 @@ Target Engine: MariaDB 11.4.13-cll-lve / InnoDB (utf8mb4_unicode_ci)
    - Migration 023 adds `wallet_deposit_requests`, immutable `wallet_deposit_events` (`ON DELETE RESTRICT` on all foreign keys),
      and post-settlement payout reversal tracking (`reversed_payout_tx_id`, `reversal_reason`, `reversed_by`, `reversed_at`,
      `reversal_external_reference`) on `wallet_withdrawal_requests`.
-   - Requires MariaDB 11.4+ (IF NOT EXISTS on ALTER TABLE is MariaDB dialect).
+   - Migration 024 removes obsolete RWF referral columns (`currency_review_status`, `currency_review_notes`,
+     `bonus_amount_rwf`, `min_qualifying_task_reward_rwf`) while preserving `bonus_amount_usd_cents` and `min_qualifying_task_reward_usd_cents`.
+   - Migration 025 adds the central `financial_idempotency_keys` binding registry, canonical `idempotency_payload_hash`
+     columns across all financial ledger/request tables, and completed-payout reversal evidence & dual-control proof columns.
+   - Requires MariaDB 11.4+ ONLY (`ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, and `CREATE INDEX IF NOT EXISTS` use MariaDB dialect).
 
 5. Migration 021 & 022 Safety & Rollback Strategy
    - Historical Data Guarantee: Migrations 021 and 022 MUST NOT delete, convert, overwrite, or re-interpret

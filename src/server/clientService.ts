@@ -39,6 +39,7 @@ import {
 import { validatePasswordComplexity } from './routes.ts';
 import {
   buildIdempotencyConflictError,
+  canonicalizeJson,
   claimOrVerifyIdempotencyKeyInTrx,
   computeCanonicalPayloadHash,
   resolveRequestIdempotencyKey,
@@ -163,17 +164,68 @@ export async function applyClientFundingTransactionInTrx(
   // 2. Claim & verify canonical idempotency key inside the locked transaction
   const txTaskId = (input.metadata as any)?.taskId ? String((input.metadata as any).taskId) : null;
   const txSubmissionId = (input.metadata as any)?.submissionId ? String((input.metadata as any).submissionId) : null;
+  const normalizedExtProviderRef = input.providerReference ? String(input.providerReference).trim() : null;
+  const normalizedReason = input.reason ? String(input.reason) : null;
   const payloadHash = computeCanonicalPayloadHash({
     ownerId: String(input.clientId),
     fundingAccountId: String(account.id),
     operationType: `CLIENT_FUNDING:${input.transactionType}`,
     amount,
     currency,
-    providerReference: input.providerReference || null,
+    providerReference: normalizedExtProviderRef,
     taskId: txTaskId,
     submissionId: txSubmissionId,
-    reason: input.transactionType === 'ADMIN_ADJUSTMENT' ? input.reason || null : null,
+    reason: normalizedReason,
+    metadata: input.metadata || null,
   });
+
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [input.idempotencyKey]
+  );
+
+  if (!existingKeyRecord) {
+    const legacyTx = await trx.queryOne<any>(
+      'SELECT * FROM client_funding_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+      [input.idempotencyKey]
+    );
+    if (legacyTx) {
+      let parsedMeta: Record<string, unknown> = {};
+      if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+        try {
+          const decoded = typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+            throw buildIdempotencyConflictError();
+          }
+          parsedMeta = decoded as Record<string, unknown>;
+        } catch (err: any) {
+          if (err?.statusCode === 409) throw err;
+          throw buildIdempotencyConflictError();
+        }
+      }
+      const legacyProviderRef = legacyTx.provider_reference ? String(legacyTx.provider_reference).trim() : null;
+      const legacyReason = legacyTx.reason ? String(legacyTx.reason) : null;
+      const ownerMatch = String(legacyTx.client_id) === String(input.clientId);
+      const acctMatch = String(legacyTx.funding_account_id) === String(account.id);
+      const typeMatch = String(legacyTx.transaction_type || '').toUpperCase() === String(input.transactionType).toUpperCase();
+      const amountMatch = Number(legacyTx.amount) === amount;
+      const currencyMatch = String(legacyTx.currency || '').toUpperCase() === currency;
+      const providerMatch = legacyProviderRef === normalizedExtProviderRef;
+      const reasonMatch = legacyReason === normalizedReason;
+      const metaMatch =
+        JSON.stringify(canonicalizeJson(parsedMeta)) === JSON.stringify(canonicalizeJson(input.metadata || {}));
+      const hashMatch =
+        !legacyTx.idempotency_payload_hash || timingSafeEqualHex(legacyTx.idempotency_payload_hash, payloadHash);
+      if (!ownerMatch || !acctMatch || !typeMatch || !amountMatch || !currencyMatch || !providerMatch || !reasonMatch || !metaMatch || !hashMatch) {
+        throw buildIdempotencyConflictError();
+      }
+      return {
+        idempotentReplay: true,
+        transaction: legacyTx,
+        fundingAccount: account,
+      };
+    }
+  }
 
   const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey: input.idempotencyKey,
@@ -200,7 +252,7 @@ export async function applyClientFundingTransactionInTrx(
     const amountMatch = Number(existingTx.amount) === amount;
     const currencyMatch = String(existingTx.currency || '').toUpperCase() === currency;
     const hashMatch =
-      !existingTx.idempotency_payload_hash || timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
+      Boolean(existingTx.idempotency_payload_hash) && timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
     if (!ownerMatch || !typeMatch || !amountMatch || !currencyMatch || !hashMatch) {
       throw buildIdempotencyConflictError();
     }
@@ -1480,16 +1532,10 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
             return { kind: 'ERROR' as const, statusCode: 404, body: { error: 'Client funding account not initialized.' } };
           }
 
-          await claimOrVerifyIdempotencyKeyInTrx(trx, {
-            idempotencyKey: idempRaw,
-            ownerId: String(client.id),
-            operationType: 'CLIENT_DEPOSIT_INITIATE',
-            amount: rawAmount,
-            currency,
-            referenceType: 'CLIENT_DEPOSIT',
-            referenceId: txReference,
-            payloadHash,
-          });
+          const existingKeyRecord = await trx.queryOne<any>(
+            'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [idempRaw]
+          );
 
           // Check existing deposit for this transaction_reference (idempotent retry protection)
           const existingDep = await trx.queryOne<any>(
@@ -1497,11 +1543,39 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
             [txReference]
           );
 
+          if (!existingKeyRecord && existingDep) {
+            if (
+              existingDep.client_id !== client.id ||
+              String(existingDep.funding_account_id) !== String(fundingAccount.id) ||
+              Number(existingDep.amount) !== rawAmount ||
+              String(existingDep.currency).toUpperCase() !== currency ||
+              String(existingDep.payment_method || '').toUpperCase() !== 'PESAPAL'
+            ) {
+              throw buildIdempotencyConflictError();
+            }
+          } else {
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(client.id),
+              operationType: 'CLIENT_DEPOSIT_INITIATE',
+              amount: rawAmount,
+              currency,
+              referenceType: 'CLIENT_DEPOSIT',
+              referenceId: txReference,
+              payloadHash,
+            });
+            if (!claimed && !existingDep) {
+              throw buildIdempotencyConflictError();
+            }
+          }
+
           if (existingDep) {
             if (
               existingDep.client_id !== client.id ||
+              String(existingDep.funding_account_id) !== String(fundingAccount.id) ||
               Number(existingDep.amount) !== rawAmount ||
-              String(existingDep.currency).toUpperCase() !== currency
+              String(existingDep.currency).toUpperCase() !== currency ||
+              String(existingDep.payment_method || '').toUpperCase() !== 'PESAPAL'
             ) {
               throw buildIdempotencyConflictError();
             }

@@ -23,6 +23,7 @@ import type { AuthRequest } from './clientService.ts';
 import { requireAnyPermission, requirePermission } from './rbacService.ts';
 import {
   buildIdempotencyConflictError,
+  canonicalizeJson,
   claimOrVerifyIdempotencyKeyInTrx,
   computeCanonicalPayloadHash,
   timingSafeEqualHex,
@@ -260,40 +261,89 @@ export async function reserveCompanyTaskBudgetInTrx(
   const amount = assertPositiveIntAmount(params.amount, 'Task budget');
   const requestedFundId = params.fundingSourceId ? String(params.fundingSourceId).trim() : '';
 
-  const existingTx = await trx.queryOne<any>(
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [params.idempotencyKey]
+  );
+  if (existingKeyRecord) {
+    const expectedFundId = requestedFundId || String(existingKeyRecord.owner_id || '');
+    const keyCurrency = String(existingKeyRecord.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    const expectedPayloadHash = computeCanonicalPayloadHash({
+      ownerId: String(expectedFundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_RESERVED',
+      taskId: String(params.taskId),
+      amount,
+      currency: keyCurrency,
+    });
+    await claimOrVerifyIdempotencyKeyInTrx(trx, {
+      idempotencyKey: params.idempotencyKey,
+      ownerId: String(expectedFundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_RESERVED',
+      amount,
+      currency: keyCurrency,
+      referenceType: 'TASK',
+      referenceId: String(params.taskId),
+      payloadHash: expectedPayloadHash,
+    });
+    const existingTx = await trx.queryOne<any>(
+      'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+      [params.idempotencyKey]
+    );
+    if (
+      !existingTx ||
+      String(existingTx.fund_id) !== String(expectedFundId) ||
+      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RESERVED' ||
+      Number(existingTx.amount) !== amount ||
+      String(existingTx.task_id || '') !== String(params.taskId) ||
+      !existingTx.idempotency_payload_hash ||
+      !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash)
+    ) {
+      throw buildIdempotencyConflictError();
+    }
+    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [existingTx.fund_id]);
+    return { idempotentReplay: true, fund: existingFund, transaction: existingTx };
+  }
+
+  const legacyTx = await trx.queryOne<any>(
     'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
     [params.idempotencyKey]
   );
-  if (existingTx) {
-    const existingCurrency = String(existingTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
-    const expectedPayloadHash = computeCanonicalPayloadHash({
-      ownerId: String(requestedFundId || existingTx.fund_id),
+  if (legacyTx) {
+    const existingCurrency = String(legacyTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    let parsedMeta: Record<string, unknown> | null = null;
+    if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+      try {
+        const decoded = typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+        if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+          throw buildIdempotencyConflictError();
+        }
+        parsedMeta = decoded as Record<string, unknown>;
+      } catch (err: any) {
+        if (err?.statusCode === 409) throw err;
+        throw buildIdempotencyConflictError();
+      }
+    }
+    const legacyHash = computeCanonicalPayloadHash({
+      ownerId: String(requestedFundId || legacyTx.fund_id),
       operationType: 'COMPANY_FUND:TASK_BUDGET_RESERVED',
       taskId: String(params.taskId),
       amount,
       currency: existingCurrency,
     });
+    const metaCurrencyMatch =
+      !parsedMeta || parsedMeta.currency === undefined || String(parsedMeta.currency).toUpperCase() === existingCurrency;
     if (
-      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RESERVED' ||
-      Number(existingTx.amount) !== amount ||
-      String(existingTx.task_id || '') !== String(params.taskId) ||
-      (requestedFundId && String(existingTx.fund_id) !== requestedFundId) ||
-      (existingTx.idempotency_payload_hash && !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash))
+      String(legacyTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RESERVED' ||
+      Number(legacyTx.amount) !== amount ||
+      String(legacyTx.task_id || '') !== String(params.taskId) ||
+      (requestedFundId && String(legacyTx.fund_id) !== requestedFundId) ||
+      !metaCurrencyMatch ||
+      (legacyTx.idempotency_payload_hash && !timingSafeEqualHex(legacyTx.idempotency_payload_hash, legacyHash))
     ) {
       throw buildIdempotencyConflictError();
     }
-    await claimOrVerifyIdempotencyKeyInTrx(trx, {
-      idempotencyKey: params.idempotencyKey,
-      ownerId: String(existingTx.fund_id),
-      operationType: 'COMPANY_FUND:TASK_BUDGET_RESERVED',
-      amount,
-      currency: existingCurrency,
-      referenceType: 'TASK',
-      referenceId: String(params.taskId),
-      payloadHash: existingTx.idempotency_payload_hash || expectedPayloadHash,
-    });
-    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [existingTx.fund_id]);
-    return { idempotentReplay: true, fund: existingFund, transaction: existingTx };
+    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [legacyTx.fund_id]);
+    return { idempotentReplay: true, fund: existingFund, transaction: legacyTx };
   }
 
   let fund: any = null;
@@ -402,7 +452,7 @@ export async function reserveCompanyTaskBudgetInTrx(
     amount,
     currency: fundCurrency,
   });
-  await claimOrVerifyIdempotencyKeyInTrx(trx, {
+  const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey: params.idempotencyKey,
     ownerId: String(fund.id),
     operationType: 'COMPANY_FUND:TASK_BUDGET_RESERVED',
@@ -413,6 +463,9 @@ export async function reserveCompanyTaskBudgetInTrx(
     payloadHash,
     createdAt: nowSql,
   });
+  if (!claimed) {
+    throw buildIdempotencyConflictError();
+  }
 
   const tx = await insertFundTransactionInTrx(trx, {
     fundId: fund.id,
@@ -469,13 +522,70 @@ export async function recordCompanyTaskSpendInTrx(
 ): Promise<{ idempotentReplay: boolean; transaction: any }> {
   const amount = assertPositiveIntAmount(params.amount, 'Reward spend amount');
 
-  const existingTx = await trx.queryOne<any>(
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [params.idempotencyKey]
+  );
+  if (existingKeyRecord) {
+    const keyCurrency = String(existingKeyRecord.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    const expectedPayloadHash = computeCanonicalPayloadHash({
+      ownerId: String(params.fundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_SPENT',
+      taskId: String(params.taskId),
+      submissionId: String(params.submissionId),
+      amount,
+      currency: keyCurrency,
+    });
+    await claimOrVerifyIdempotencyKeyInTrx(trx, {
+      idempotencyKey: params.idempotencyKey,
+      ownerId: String(params.fundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_SPENT',
+      amount,
+      currency: keyCurrency,
+      referenceType: 'TASK_SUBMISSION',
+      referenceId: String(params.submissionId),
+      payloadHash: expectedPayloadHash,
+    });
+    const existingTx = await trx.queryOne<any>(
+      'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+      [params.idempotencyKey]
+    );
+    if (
+      !existingTx ||
+      String(existingTx.fund_id) !== String(params.fundId) ||
+      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_SPENT' ||
+      Number(existingTx.amount) !== amount ||
+      String(existingTx.task_id || '') !== String(params.taskId) ||
+      String(existingTx.submission_id || '') !== String(params.submissionId) ||
+      !existingTx.idempotency_payload_hash ||
+      !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash)
+    ) {
+      throw buildIdempotencyConflictError();
+    }
+    return { idempotentReplay: true, transaction: existingTx };
+  }
+
+  const legacyTx = await trx.queryOne<any>(
     'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
     [params.idempotencyKey]
   );
-  if (existingTx) {
-    const existingCurrency = String(existingTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
-    const expectedPayloadHash = computeCanonicalPayloadHash({
+  if (legacyTx) {
+    const existingCurrency = String(legacyTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    const expectedNotes = `Approved member reward settlement for "${params.taskTitle}"`;
+    let parsedMeta: Record<string, unknown> | null = null;
+    if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+      try {
+        const decoded = typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+        if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+          throw buildIdempotencyConflictError();
+        }
+        parsedMeta = decoded as Record<string, unknown>;
+      } catch (err: any) {
+        if (err?.statusCode === 409) throw err;
+        throw buildIdempotencyConflictError();
+      }
+    }
+    const legacyHash = computeCanonicalPayloadHash({
       ownerId: String(params.fundId),
       operationType: 'COMPANY_FUND:TASK_BUDGET_SPENT',
       taskId: String(params.taskId),
@@ -483,27 +593,20 @@ export async function recordCompanyTaskSpendInTrx(
       amount,
       currency: existingCurrency,
     });
+    const expectedMeta = canonicalizeJson({ submissionId: params.submissionId, currency: existingCurrency });
+    const metaMatch = !parsedMeta || JSON.stringify(canonicalizeJson(parsedMeta)) === JSON.stringify(expectedMeta);
     if (
-      String(existingTx.fund_id) !== String(params.fundId) ||
-      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_SPENT' ||
-      Number(existingTx.amount) !== amount ||
-      String(existingTx.task_id || '') !== String(params.taskId) ||
-      String(existingTx.submission_id || '') !== String(params.submissionId) ||
-      (existingTx.idempotency_payload_hash && !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash))
+      String(legacyTx.fund_id) !== String(params.fundId) ||
+      String(legacyTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_SPENT' ||
+      Number(legacyTx.amount) !== amount ||
+      String(legacyTx.task_id || '') !== String(params.taskId) ||
+      String(legacyTx.submission_id || '') !== String(params.submissionId) ||
+      !metaMatch ||
+      (legacyTx.idempotency_payload_hash && !timingSafeEqualHex(legacyTx.idempotency_payload_hash, legacyHash))
     ) {
       throw buildIdempotencyConflictError();
     }
-    await claimOrVerifyIdempotencyKeyInTrx(trx, {
-      idempotencyKey: params.idempotencyKey,
-      ownerId: String(params.fundId),
-      operationType: 'COMPANY_FUND:TASK_BUDGET_SPENT',
-      amount,
-      currency: existingCurrency,
-      referenceType: 'TASK_SUBMISSION',
-      referenceId: String(params.submissionId),
-      payloadHash: existingTx.idempotency_payload_hash || expectedPayloadHash,
-    });
-    return { idempotentReplay: true, transaction: existingTx };
+    return { idempotentReplay: true, transaction: legacyTx };
   }
 
   const fund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ? FOR UPDATE', [params.fundId]);
@@ -549,7 +652,7 @@ export async function recordCompanyTaskSpendInTrx(
     amount,
     currency: fundCurrency,
   });
-  await claimOrVerifyIdempotencyKeyInTrx(trx, {
+  const { claimed: spendClaimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey: params.idempotencyKey,
     ownerId: String(fund.id),
     operationType: 'COMPANY_FUND:TASK_BUDGET_SPENT',
@@ -560,6 +663,9 @@ export async function recordCompanyTaskSpendInTrx(
     payloadHash: spendPayloadHash,
     createdAt: nowSql,
   });
+  if (!spendClaimed) {
+    throw buildIdempotencyConflictError();
+  }
 
   const tx = await insertFundTransactionInTrx(trx, {
     fundId: fund.id,
@@ -602,40 +708,89 @@ export async function releaseCompanyTaskBudgetInTrx(
 ): Promise<{ idempotentReplay: boolean; fund: any; transaction: any }> {
   const amount = assertPositiveIntAmount(params.amount, 'Release amount');
 
-  const existingTx = await trx.queryOne<any>(
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [params.idempotencyKey]
+  );
+  if (existingKeyRecord) {
+    const keyCurrency = String(existingKeyRecord.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    const expectedPayloadHash = computeCanonicalPayloadHash({
+      ownerId: String(params.fundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_RELEASED',
+      taskId: String(params.taskId),
+      amount,
+      currency: keyCurrency,
+    });
+    await claimOrVerifyIdempotencyKeyInTrx(trx, {
+      idempotencyKey: params.idempotencyKey,
+      ownerId: String(params.fundId),
+      operationType: 'COMPANY_FUND:TASK_BUDGET_RELEASED',
+      amount,
+      currency: keyCurrency,
+      referenceType: 'TASK',
+      referenceId: String(params.taskId),
+      payloadHash: expectedPayloadHash,
+    });
+    const existingTx = await trx.queryOne<any>(
+      'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+      [params.idempotencyKey]
+    );
+    if (
+      !existingTx ||
+      String(existingTx.fund_id) !== String(params.fundId) ||
+      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RELEASED' ||
+      Number(existingTx.amount) !== amount ||
+      String(existingTx.task_id || '') !== String(params.taskId) ||
+      !existingTx.idempotency_payload_hash ||
+      !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash)
+    ) {
+      throw buildIdempotencyConflictError();
+    }
+    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [existingTx.fund_id]);
+    return { idempotentReplay: true, fund: existingFund, transaction: existingTx };
+  }
+
+  const legacyTx = await trx.queryOne<any>(
     'SELECT * FROM company_fund_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
     [params.idempotencyKey]
   );
-  if (existingTx) {
-    const existingCurrency = String(existingTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
-    const expectedPayloadHash = computeCanonicalPayloadHash({
+  if (legacyTx) {
+    const existingCurrency = String(legacyTx.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase();
+    const expectedNotes = `Released unspent budget from cancelled/closed task "${params.taskTitle}": ${params.reason}`;
+    let parsedMeta: Record<string, unknown> | null = null;
+    if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+      try {
+        const decoded = typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+        if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+          throw buildIdempotencyConflictError();
+        }
+        parsedMeta = decoded as Record<string, unknown>;
+      } catch (err: any) {
+        if (err?.statusCode === 409) throw err;
+        throw buildIdempotencyConflictError();
+      }
+    }
+    const legacyHash = computeCanonicalPayloadHash({
       ownerId: String(params.fundId),
       operationType: 'COMPANY_FUND:TASK_BUDGET_RELEASED',
       taskId: String(params.taskId),
       amount,
       currency: existingCurrency,
     });
+    const metaCurrencyMatch =
+      !parsedMeta || parsedMeta.currency === undefined || String(parsedMeta.currency).toUpperCase() === existingCurrency;
     if (
-      String(existingTx.fund_id) !== String(params.fundId) ||
-      String(existingTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RELEASED' ||
-      Number(existingTx.amount) !== amount ||
-      String(existingTx.task_id || '') !== String(params.taskId) ||
-      (existingTx.idempotency_payload_hash && !timingSafeEqualHex(existingTx.idempotency_payload_hash, expectedPayloadHash))
+      String(legacyTx.fund_id) !== String(params.fundId) ||
+      String(legacyTx.transaction_type || '').toUpperCase() !== 'TASK_BUDGET_RELEASED' ||
+      Number(legacyTx.amount) !== amount ||
+      String(legacyTx.task_id || '') !== String(params.taskId) ||
+      !metaCurrencyMatch ||
+      (legacyTx.idempotency_payload_hash && !timingSafeEqualHex(legacyTx.idempotency_payload_hash, legacyHash))
     ) {
       throw buildIdempotencyConflictError();
     }
-    await claimOrVerifyIdempotencyKeyInTrx(trx, {
-      idempotencyKey: params.idempotencyKey,
-      ownerId: String(params.fundId),
-      operationType: 'COMPANY_FUND:TASK_BUDGET_RELEASED',
-      amount,
-      currency: existingCurrency,
-      referenceType: 'TASK',
-      referenceId: String(params.taskId),
-      payloadHash: existingTx.idempotency_payload_hash || expectedPayloadHash,
-    });
-    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [existingTx.fund_id]);
-    return { idempotentReplay: true, fund: existingFund, transaction: existingTx };
+    const existingFund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ?', [legacyTx.fund_id]);
+    return { idempotentReplay: true, fund: existingFund, transaction: legacyTx };
   }
 
   const fund = await trx.queryOne<any>('SELECT * FROM company_funds WHERE id = ? FOR UPDATE', [params.fundId]);
@@ -685,7 +840,7 @@ export async function releaseCompanyTaskBudgetInTrx(
     amount,
     currency: fundCurrency,
   });
-  await claimOrVerifyIdempotencyKeyInTrx(trx, {
+  const { claimed: releaseClaimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey: params.idempotencyKey,
     ownerId: String(fund.id),
     operationType: 'COMPANY_FUND:TASK_BUDGET_RELEASED',
@@ -696,6 +851,9 @@ export async function releaseCompanyTaskBudgetInTrx(
     payloadHash: releasePayloadHash,
     createdAt: nowSql,
   });
+  if (!releaseClaimed) {
+    throw buildIdempotencyConflictError();
+  }
 
   const tx = await insertFundTransactionInTrx(trx, {
     fundId: fund.id,

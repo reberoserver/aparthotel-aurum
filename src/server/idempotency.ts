@@ -159,13 +159,20 @@ export async function claimOrVerifyIdempotencyKeyInTrx(
     throw buildIdempotencyConflictError();
   }
 
+  const normalizedRefType = input.referenceType ? String(input.referenceType).trim().toUpperCase() : null;
+  const normalizedRefId = input.referenceId ? String(input.referenceId).trim() : null;
+  const existingRefType = existing.reference_type ? String(existing.reference_type).trim().toUpperCase() : null;
+  const existingRefId = existing.reference_id ? String(existing.reference_id).trim() : null;
+
   const ownerMatch = String(existing.owner_id) === String(input.ownerId);
   const opMatch = String(existing.operation_type || '').trim().toUpperCase() === normalizedOp;
   const amountMatch = Number(existing.amount) === Number(input.amount);
   const currencyMatch = String(existing.currency || '').trim().toUpperCase() === normalizedCurrency;
+  const refTypeMatch = existingRefType === normalizedRefType;
+  const refIdMatch = existingRefId === normalizedRefId;
   const hashMatch = timingSafeEqualHex(existing.payload_hash, input.payloadHash);
 
-  if (!ownerMatch || !opMatch || !amountMatch || !currencyMatch || !hashMatch) {
+  if (!ownerMatch || !opMatch || !amountMatch || !currencyMatch || !refTypeMatch || !refIdMatch || !hashMatch) {
     throw buildIdempotencyConflictError();
   }
 

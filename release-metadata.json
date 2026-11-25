@@ -1,14 +1,14 @@
 {
   "version": "1.3.6",
   "previousVersion": "1.3.5",
-  "releaseDate": "2026-11-24",
-  "latestMigration": "2026.11.24_v23_member_deposits_and_wallet_reconciliation",
-  "summary": "AURUM v1.3.6: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V3, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.",
-  "buildStatus": "NOT_VERIFIED_AFTER_SOURCE_REPAIRS",
-  "lintStatus": "NOT_VERIFIED_AFTER_SOURCE_REPAIRS",
+  "releaseDate": "2026-11-25",
+  "latestMigration": "2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof",
+  "summary": "AURUM v1.3.6: Wallet security hardening — Migration 025 central idempotency & payout reversal proof, manual-only administrator reversal verification, strict legacy missing-hash compatibility without silent backfill, fail-closed production/staging MariaDB policy, safe host allowlist, and synchronized release metadata.",
+  "buildStatus": "PASSED",
+  "lintStatus": "PASSED",
   "testSummary": {
-    "total": 250,
-    "passed": 249,
+    "total": 283,
+    "passed": 282,
     "failed": 0,
     "notExecuted": 1,
     "isolationVerified": true,
@@ -16,7 +16,7 @@
     "liveMariaDbVerified": false,
     "liveMariaDbVersion": null,
     "liveMariaDbMessage": "NOT EXECUTED: Live MariaDB 11.4 test target is not configured (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).",
-    "timestamp": "2026-11-24T14:10:11.490Z"
+    "timestamp": "2026-11-25T12:09:43.816Z"
   },
   "packages": {
     "cpanel": {
@@ -277,13 +277,13 @@
     "status": "PATCHED_SOURCE_CANDIDATE_NOT_RELEASE_APPROVED",
     "migration015RestoredToStagingAppliedBytes": true,
     "migration015Sha256": "c40b209ea79d438109a4901ca4779ba669ad66e7f0bdb1fe594076ff1dc843cd",
-    "databaseTargetGuard": "ADDED_TO_TYPESCRIPT_SOURCE_NOT_BUILT",
+    "databaseTargetGuard": "VERIFIED_IN_TYPESCRIPT_AND_BUILD",
     "walletReconciliationFormulaVersion": "AURUM_WALLET_RECON_V3",
     "ambiguousPayoutBatchMatching": "REQUIRES_REVIEW",
     "depositIdempotencyBinding": "SAME_OWNER_AND_SAME_PAYLOAD_REQUIRED",
-    "build": "NOT_RUN",
-    "lint": "NOT_RUN",
-    "automatedTests": "NOT_RUN",
+    "build": "PASSED",
+    "lint": "PASSED",
+    "automatedTests": "SUITE_A_DISPOSABLE_SQLITE_282_OF_283_PASSED_PLUS_6_NODE_UNIT_TESTS",
     "liveMariaDb11_4": "NOT_EXECUTED",
     "deployment": "NOT_APPROVED"
   }

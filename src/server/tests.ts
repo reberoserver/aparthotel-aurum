@@ -10985,7 +10985,6 @@ export async function runAutomatedTestSuite(): Promise<{
               'DROP COLUMN IF EXISTS currency_review_notes',
               'DROP COLUMN IF EXISTS bonus_amount_rwf',
               'DROP COLUMN IF EXISTS min_qualifying_task_reward_rwf',
-              '2026.11.24_v24_clean_usd_referral_schema',
             ],
           },
           {
@@ -16265,6 +16264,410 @@ export async function runAutomatedTestSuite(): Promise<{
             );
           }
           return `deposit=200/409, withdrawal=200/409(methodMismatch), directTopup=200/409/409, noBackfill=true`;
+        });
+
+        // WSEC-29: Missing ledger tx when central idempotency key exists returns 409 across direct topup, debit, membership checkout, and reference mismatch
+        await test('WSEC-29', 'IDEMPOTENCY_SECURITY', 'Central Idempotency Key Without Ledger Transaction Rejects 409 Across Direct Topup, Debit & Membership Checkout', async () => {
+          const { computeCanonicalPayloadHash, claimOrVerifyIdempotencyKeyInTrx } = await import('./idempotency.ts');
+          const wsecWalletRow = await testDb.queryOne<any>('SELECT id FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const wsecWalletId = String(wsecWalletRow?.id || '');
+
+          // 1. Direct topup orphan central key -> 409
+          const topOrphanKey = `WSEC-ORPH-TOP-${wsecTs}`;
+          const topExtRef = `EXT-ORPH-TOP-${wsecTs}`;
+          const topReason = 'Orphan central key topup test';
+          const topHash = computeCanonicalPayloadHash({
+            ownerId: String(wsecMemA.userId),
+            operationType: 'ADMIN_WALLET_TOPUP',
+            walletId: wsecWalletId,
+            amount: 350,
+            currency: 'USD',
+            classification: 'REFUND',
+            externalReference: topExtRef,
+            reason: topReason,
+          });
+          await testDb.execute(
+            `INSERT INTO financial_idempotency_keys (idempotency_key, owner_id, operation_type, amount, currency, reference_type, reference_id, payload_hash, created_at)
+             VALUES (?, ?, 'ADMIN_WALLET_TOPUP', 350, 'USD', 'ADMIN_MANUAL_TOPUP', ?, ?, ?)`,
+            [topOrphanKey, wsecMemA.userId, topExtRef, topHash, toSqlDateTime()]
+          );
+          const topRes = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 350,
+              classification: 'REFUND',
+              externalReference: topExtRef,
+              reason: topReason,
+              idempotencyKey: topOrphanKey,
+            },
+          });
+
+          // 2. Direct debit orphan central key -> 409
+          const debOrphanKey = `WSEC-ORPH-DEB-${wsecTs}`;
+          const debExtRef = `EXT-ORPH-DEB-${wsecTs}`;
+          const debReason = 'Orphan central key debit test';
+          const debHash = computeCanonicalPayloadHash({
+            ownerId: String(wsecMemA.userId),
+            operationType: 'ADMIN_WALLET_DEBIT',
+            walletId: wsecWalletId,
+            amount: 250,
+            currency: 'USD',
+            adjustmentType: 'MANUAL_DEBIT',
+            externalReference: debExtRef,
+            reason: debReason,
+          });
+          await testDb.execute(
+            `INSERT INTO financial_idempotency_keys (idempotency_key, owner_id, operation_type, amount, currency, reference_type, reference_id, payload_hash, created_at)
+             VALUES (?, ?, 'ADMIN_WALLET_DEBIT', 250, 'USD', 'ADMIN_MANUAL_DEBIT', ?, ?, ?)`,
+            [debOrphanKey, wsecMemA.userId, debExtRef, debHash, toSqlDateTime()]
+          );
+          const debRes = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/debit`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 250,
+              adjustmentType: 'MANUAL_DEBIT',
+              externalReference: debExtRef,
+              reason: debReason,
+              idempotencyKey: debOrphanKey,
+            },
+          });
+
+          // 3. Membership wallet checkout orphan central key -> 409
+          const activePlan = await testDb.queryOne<any>('SELECT * FROM membership_plans WHERE is_active = 1 AND price_usd > 0 ORDER BY price_usd ASC LIMIT 1');
+          if (!activePlan) throw new Error('Expected active USD membership plan');
+          const memOrphanKey = `WSEC-ORPH-MEM-${wsecTs}`;
+          const memAmount = Math.round(Number(activePlan.price_usd));
+          const memHash = computeCanonicalPayloadHash({
+            ownerId: String(wsecMemA.userId),
+            operationType: 'MEMBERSHIP_WALLET_CHECKOUT',
+            planId: String(activePlan.id),
+            planCode: String(activePlan.code),
+            paymentMethod: 'WALLET',
+            amount: memAmount,
+            currency: 'USD',
+          });
+          await testDb.execute(
+            `INSERT INTO financial_idempotency_keys (idempotency_key, owner_id, operation_type, amount, currency, reference_type, reference_id, payload_hash, created_at)
+             VALUES (?, ?, 'MEMBERSHIP_WALLET_CHECKOUT', ?, 'USD', 'MEMBERSHIP_PLAN', ?, ?, ?)`,
+            [memOrphanKey, wsecMemA.userId, memAmount, String(activePlan.id), memHash, toSqlDateTime()]
+          );
+          const memRes = await apiCall('POST', '/memberships/subscribe', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { planId: activePlan.id, paymentMethod: 'WALLET', idempotencyKey: memOrphanKey },
+          });
+
+          // 4. claimOrVerifyIdempotencyKeyInTrx rejects reference_type / reference_id mismatch 409
+          const refKey = `WSEC-REFCOL-${wsecTs}`;
+          const refHash = computeCanonicalPayloadHash({ op: 'refcheck', val: 1 });
+          await testDb.transaction((trx) =>
+            claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: refKey,
+              ownerId: wsecMemA.userId,
+              operationType: 'TEST_REF',
+              amount: 100,
+              currency: 'USD',
+              referenceType: 'TASK',
+              referenceId: 'task_alpha',
+              payloadHash: refHash,
+            })
+          );
+          let refErrStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await claimOrVerifyIdempotencyKeyInTrx(trx, {
+                idempotencyKey: refKey,
+                ownerId: wsecMemA.userId,
+                operationType: 'TEST_REF',
+                amount: 100,
+                currency: 'USD',
+                referenceType: 'TASK',
+                referenceId: 'task_beta',
+                payloadHash: refHash,
+              });
+            } catch (err: any) {
+              refErrStatus = Number(err?.statusCode || 0);
+            }
+          });
+
+          if (topRes.status !== 409 || debRes.status !== 409 || memRes.status !== 409 || refErrStatus !== 409) {
+            throw new Error(`Orphan/ref conflict failure: top=${topRes.status}, deb=${debRes.status}, mem=${memRes.status}, refMismatch=${refErrStatus}`);
+          }
+          return `orphanTopup=409, orphanDebit=409, orphanMembership=409, refMismatch=409`;
+        });
+
+        // WSEC-30: Legacy missing-hash rows in client funding, company funding & referral marketing enforce strict equivalence without backfill
+        await test('WSEC-30', 'IDEMPOTENCY_SECURITY', 'Legacy Client Funding, Company Funding & Marketing Budget Rows Enforce Strict Equivalence Without Backfill', async () => {
+          const { applyClientFundingTransactionInTrx } = await import('./clientService.ts');
+          const { reserveCompanyTaskBudgetInTrx } = await import('./companyFundingService.ts');
+          const { applyMarketingBudgetTransactionInTrx } = await import('./referralService.ts');
+
+          // 1. Isolated client funding account
+          const synClientId = generateId('cli_wsec');
+          const synClientAccId = generateId('cfa_wsec');
+          await testDb.execute(
+            `INSERT INTO external_clients (id, user_id, business_name, contact_person, email, phone_number, country, business_description, account_status, verification_status, created_at, updated_at)
+             VALUES (?, ?, 'WSEC Synthetic Client', 'Client Owner', ?, ?, 'CD', 'Synthetic client for WSEC-30 idempotency test', 'ACTIVE', 'VERIFIED', ?, ?)`,
+            [synClientId, adminUserId, `cli_wsec_${wsecTs}@aurum.test`, `+24389${String(wsecTs).slice(-7)}`, toSqlDateTime(), toSqlDateTime()]
+          );
+          await testDb.execute(
+            `INSERT INTO client_funding_accounts (id, client_id, currency, total_verified_deposits, available_balance, reserved_task_budget, spent_task_budget, refunded_funds, created_at, updated_at)
+             VALUES (?, ?, 'USD', 0, 0, 0, 0, 0, ?, ?)`,
+            [synClientAccId, synClientId, toSqlDateTime(), toSqlDateTime()]
+          );
+          const cfKey = `WSEC-CF-LEG-${wsecTs}`;
+          const cfBase = {
+            clientId: synClientId,
+            transactionType: 'CLIENT_DEPOSIT' as const,
+            amount: 5000,
+            currency: 'USD',
+            providerReference: `PESA-LEG-${wsecTs}`,
+            idempotencyKey: cfKey,
+            actorId: adminUserId,
+            reason: 'Initial wire batch A',
+            metadata: { gateway: 'PESAPAL', batch: 'B1' },
+          };
+          const cfSeed = await testDb.transaction((trx) => applyClientFundingTransactionInTrx(trx, cfBase));
+          await testDb.execute('UPDATE client_funding_transactions SET idempotency_payload_hash = NULL WHERE id = ?', [cfSeed.transaction.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [cfKey]);
+          const cfReplay = await testDb.transaction((trx) =>
+            applyClientFundingTransactionInTrx(trx, { ...cfBase, metadata: { batch: 'B1', gateway: 'PESAPAL' } })
+          );
+          let cfDiffStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyClientFundingTransactionInTrx(trx, { ...cfBase, reason: 'Tampered wire batch' });
+            } catch (err: any) {
+              cfDiffStatus = Number(err?.statusCode || 0);
+            }
+          });
+          const cfCentral = await testDb.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [cfKey]);
+
+          // 2. Isolated company fund
+          const synFundId = generateId('cfnd_wsec');
+          await testDb.execute(
+            `INSERT INTO company_funds (id, fund_reference, source_name, allocated_amount, remaining_amount, reserved_amount, spent_amount, released_amount, adjusted_amount, currency, status, verified_by, approved_by, created_by, created_at, updated_at)
+             VALUES (?, ?, 'WSEC Synthetic Treasury Reserve', 20000, 20000, 0, 0, 0, 0, 'USD', 'ACTIVE', ?, ?, ?, ?, ?)`,
+            [synFundId, `CF-${wsecTs}`, adminUserId, usdAdmin3.userId, adminUserId, toSqlDateTime(), toSqlDateTime()]
+          );
+          const coKey = `WSEC-CO-LEG-${wsecTs}`;
+          const coTaskId = generateId('tsk_wsec');
+          const coCat = await testDb.queryOne<any>('SELECT id FROM task_categories LIMIT 1');
+          await testDb.execute(
+            `INSERT INTO tasks (id, category_id, title, description, instructions, reward_amount, currency, max_assignments, total_budget, evidence_requirements, funding_status, approval_status, created_by)
+             VALUES (?, ?, 'Kinshasa Audit Verification', 'Synthetic WSEC-30 task', 'Complete check', 1500, 'USD', 1, 1500, 'Receipt', 'FUNDED', 'APPROVED', ?)`,
+            [coTaskId, coCat.id, adminUserId]
+          );
+          const coBase = {
+            fundingSourceId: synFundId,
+            taskId: coTaskId,
+            taskTitle: 'Kinshasa Audit Verification',
+            amount: 1500,
+            actorId: adminUserId,
+            idempotencyKey: coKey,
+          };
+          const coSeed = await testDb.transaction((trx) => reserveCompanyTaskBudgetInTrx(trx, coBase));
+          await testDb.execute('UPDATE company_fund_transactions SET idempotency_payload_hash = NULL WHERE id = ?', [coSeed.transaction.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [coKey]);
+          const coReplay = await testDb.transaction((trx) => reserveCompanyTaskBudgetInTrx(trx, coBase));
+          let coDiffStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await reserveCompanyTaskBudgetInTrx(trx, { ...coBase, taskId: generateId('tsk_wsec_diff') });
+            } catch (err: any) {
+              coDiffStatus = Number(err?.statusCode || 0);
+            }
+          });
+          const coCentral = await testDb.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [coKey]);
+
+          // 3. Isolated marketing budget account
+          const synMktId = generateId('mkt_wsec');
+          await testDb.execute(
+            `INSERT INTO referral_marketing_accounts (id, name, currency, total_allocated, available_balance, reserved_balance, disbursed_balance, created_at, updated_at)
+             VALUES (?, 'WSEC Marketing Budget', 'USD', 0, 0, 0, 0, ?, ?)`,
+            [synMktId, toSqlDateTime(), toSqlDateTime()]
+          );
+          const mktKey = `WSEC-MKT-LEG-${wsecTs}`;
+          const mktBase = {
+            accountId: synMktId,
+            transactionType: 'BUDGET_ALLOCATION' as const,
+            amount: 3000,
+            actorId: adminUserId,
+            reason: 'Q4 referral pool',
+            metadata: { tranche: 'T1' },
+            idempotencyKey: mktKey,
+          };
+          const mktSeed = await testDb.transaction((trx) => applyMarketingBudgetTransactionInTrx(trx, mktBase));
+          await testDb.execute('UPDATE referral_marketing_transactions SET idempotency_payload_hash = NULL WHERE id = ?', [mktSeed.transaction.id]);
+          await testDb.execute('DELETE FROM financial_idempotency_keys WHERE idempotency_key = ?', [mktKey]);
+          const mktReplay = await testDb.transaction((trx) => applyMarketingBudgetTransactionInTrx(trx, mktBase));
+          let mktDiffStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyMarketingBudgetTransactionInTrx(trx, { ...mktBase, metadata: { tranche: 'T2' } });
+            } catch (err: any) {
+              mktDiffStatus = Number(err?.statusCode || 0);
+            }
+          });
+          const mktCentral = await testDb.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [mktKey]);
+
+          if (
+            cfReplay.idempotentReplay !== true || cfDiffStatus !== 409 || cfCentral !== null ||
+            coReplay.idempotentReplay !== true || coDiffStatus !== 409 || coCentral !== null ||
+            mktReplay.idempotentReplay !== true || mktDiffStatus !== 409 || mktCentral !== null
+          ) {
+            throw new Error(
+              `Cross-ledger legacy mismatch: cf=(${cfReplay.idempotentReplay}/${cfDiffStatus}/${Boolean(cfCentral)}), co=(${coReplay.idempotentReplay}/${coDiffStatus}/${Boolean(coCentral)}), mkt=(${mktReplay.idempotentReplay}/${mktDiffStatus}/${Boolean(mktCentral)})`
+            );
+          }
+          return `clientFunding=replay/409, companyFund=replay/409, marketingBudget=replay/409, zeroBackfill=true`;
+        });
+
+        // WSEC-31: Missing reversal evidence file on disk rejects both evidence download & Step 2 verification
+        await test('WSEC-31', 'PAYOUT_REVERSAL_SECURITY', 'Completed-Payout Reversal Rejects Missing Evidence File On Disk During Download & Dual-Control Verification', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'evid_missing', 1200);
+          const subRes = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-MISS-${wsecTs}`,
+              evidenceReference: `MT103-MISS-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'missing_proof.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Upload PDF reversal slip then remove file from disk',
+            },
+          });
+          if (subRes.status !== 202) throw new Error(`Submit reversal failed: ${subRes.status}`);
+          const dbRow = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const storedPath = path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path));
+          if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+
+          const beforeW = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const missingDownload = await fetch(`${baseUrl}/admin/wallets/withdrawals/${encodeURIComponent(settled.id)}/reversal-evidence`, {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          });
+          const verifyMissing = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Should reject missing evidence file' },
+          });
+          const afterW = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+
+          // Escalate & resolve keep completed cleanly so treasury reconciliation remains consistent
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'REJECT_PAYOUT_REVERSAL', notes: 'Escalate missing evidence file case' },
+          });
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'RESOLVE_REVERSAL_KEEP_COMPLETED', notes: 'Keep settled after missing evidence rejection' },
+          });
+
+          if (
+            (missingDownload.status !== 404 && missingDownload.status !== 409) ||
+            (verifyMissing.status !== 404 && verifyMissing.status !== 409) ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance)
+          ) {
+            throw new Error(`Missing evidence check failed: dl=${missingDownload.status}, verify=${verifyMissing.status}`);
+          }
+          return `missingDownload=${missingDownload.status}, verifyMissing=${verifyMissing.status}, balanceUnchanged=true`;
+        });
+
+        // WSEC-32: Dual-approval reversal queue records canonical idempotency hash and rejects duplicate queuing
+        await test('WSEC-32', 'IDEMPOTENCY_SECURITY', 'Reversal Dual-Approval Queue Binds Canonical Payload Hash & Rejects Duplicate Submission', async () => {
+          const bigCredit = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 2500,
+              classification: 'REFUND',
+              externalReference: `EXT-REVQ-${wsecTs}`,
+              reason: 'Credit below dual threshold for reversal queue check',
+            },
+          });
+          if (bigCredit.status !== 201) throw new Error(`Topup seed failed: ${bigCredit.status}`);
+          const targetTxId = bigCredit.data.transaction.id;
+
+          const q1 = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/reverse`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: { transactionId: targetTxId, reason: 'Erroneous refund credit needing dual reversal' },
+          });
+          const q2 = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/reverse`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: { transactionId: targetTxId, reason: 'Duplicate reversal attempt' },
+          });
+          const reqRow = await testDb.queryOne<any>('SELECT id, idempotency_key, idempotency_payload_hash FROM wallet_adjustment_requests WHERE target_transaction_id = ? LIMIT 1', [targetTxId]);
+          const centralRow = await testDb.queryOne<any>('SELECT idempotency_key, payload_hash FROM financial_idempotency_keys WHERE idempotency_key = ?', [`REQ-REV-${targetTxId}`]);
+
+          if (q1.status !== 202 || q2.status !== 409 || !reqRow?.idempotency_payload_hash || !centralRow?.payload_hash) {
+            throw new Error(`Reversal queue idempotency failed: q1=${q1.status}, q2=${q2.status}, reqHash=${Boolean(reqRow?.idempotency_payload_hash)}`);
+          }
+          // Reject the pending adjustment request cleanly so member wallet stays unencumbered
+          await apiCall('POST', `/admin/wallets/adjustments/${reqRow.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { decision: 'REJECT', notes: 'Cleanup WSEC-32 test queue item' },
+          });
+          return `queued=202, duplicate=409, payloadHashRecorded=true`;
+        });
+
+        // WSEC-33: Mid-transaction failure rolls back wallet balance, ledger tx & central idempotency key atomically
+        await test('WSEC-33', 'CONCURRENCY_AND_ATOMICITY', 'Mid-Transaction Failure Atomically Rolls Back Wallet Balance, Ledger Row & Central Idempotency Key', async () => {
+          const rollbackKey = `WSEC-ROLLBACK-${wsecTs}`;
+          const beforeW = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const countBeforeRow = await testDb.queryOne<any>('SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE user_id = ?', [wsecMemA.userId]);
+          let caught = false;
+          try {
+            await testDb.transaction(async (trx) => {
+              await applyWalletTransactionInTrx(trx, {
+                userId: wsecMemA.userId,
+                transactionType: 'VERIFIED_EXTERNAL_FUNDING',
+                transactionCategory: 'EXTERNAL_FUNDING',
+                direction: 'CREDIT',
+                amount: 999,
+                currency: 'USD',
+                bucketTarget: 'AVAILABLE',
+                status: 'COMPLETED',
+                referenceType: 'ADMIN_MANUAL_TOPUP',
+                referenceId: `rb_${wsecTs}`,
+                fundingSourceType: 'VERIFIED_EXTERNAL_MOMO_OR_BANK',
+                fundingClassification: 'VERIFIED_EXTERNAL_FUNDING',
+                isWithdrawable: true,
+                actorId: adminUserId,
+                description: 'Rollback verification tx',
+                reason: 'Simulated rollback',
+                externalReference: `EXT-RB-${wsecTs}`,
+                idempotencyKey: rollbackKey,
+              });
+              throw new Error('SIMULATED_MID_TRX_FAILURE');
+            });
+          } catch (err: any) {
+            caught = String(err?.message || '').includes('SIMULATED_MID_TRX_FAILURE');
+          }
+          const afterW = await testDb.queryOne<any>('SELECT available_balance FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const countAfterRow = await testDb.queryOne<any>('SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE user_id = ?', [wsecMemA.userId]);
+          const orphanKey = await testDb.queryOne<any>('SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ?', [rollbackKey]);
+          const inv = await verifyV23Invariants(wsecMemA.userId);
+
+          if (
+            !caught ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance) ||
+            Number(countAfterRow.cnt) !== Number(countBeforeRow.cnt) ||
+            orphanKey !== null ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Atomic rollback failed: caught=${caught}, bal=${beforeW.available_balance}->${afterW.available_balance}, orphan=${Boolean(orphanKey)}, inv=${inv.isBalanced}`);
+          }
+          return `rolledBack=true, balanceDelta=0, ledgerDelta=0, noOrphanKey=true, balanced=true`;
         });
       } finally {
         for (const evFile of wCompEvidencePaths) {

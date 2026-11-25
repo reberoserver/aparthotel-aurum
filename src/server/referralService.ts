@@ -35,6 +35,7 @@ import { requireAnyPermission, requirePermission } from './rbacService.ts';
 import { localizeCampaignRow, resolveRequestLang } from './i18n.ts';
 import {
   buildIdempotencyConflictError,
+  canonicalizeJson,
   claimOrVerifyIdempotencyKeyInTrx,
   computeCanonicalPayloadHash,
   resolveRequestIdempotencyKey,
@@ -466,17 +467,63 @@ export async function applyMarketingBudgetTransactionInTrx(
   const acctCurrency = String(account.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
   assertOperationalCurrency(acctCurrency, 'referral marketing budget account operation');
 
+  const normalizedReferralId = input.referralId ? String(input.referralId).trim() : null;
+  const normalizedRewardId = input.rewardId ? String(input.rewardId).trim() : null;
+  const normalizedReason = input.reason ? String(input.reason) : null;
   const payloadHash = computeCanonicalPayloadHash({
     ownerId: String(accountId),
     operationType: `MARKETING_BUDGET:${input.transactionType}`,
     amount,
     currency: acctCurrency,
-    referralId: input.referralId || null,
-    rewardId: input.rewardId || null,
-    ...(['BUDGET_ALLOCATION', 'BUDGET_RECLAIM', 'ADMIN_ADJUSTMENT'].includes(input.transactionType) && input.reason
-      ? { reason: String(input.reason) }
-      : {}),
+    referralId: normalizedReferralId,
+    rewardId: normalizedRewardId,
+    reason: normalizedReason,
+    metadata: input.metadata || null,
   });
+
+  const existingKeyRecord = await trx.queryOne<any>(
+    'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [input.idempotencyKey]
+  );
+
+  if (!existingKeyRecord) {
+    const legacyTx = await trx.queryOne<any>(
+      'SELECT * FROM referral_marketing_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+      [input.idempotencyKey]
+    );
+    if (legacyTx) {
+      let parsedMeta: Record<string, unknown> = {};
+      if (legacyTx.metadata_json !== null && legacyTx.metadata_json !== undefined && String(legacyTx.metadata_json).trim() !== '') {
+        try {
+          const decoded = typeof legacyTx.metadata_json === 'string' ? JSON.parse(legacyTx.metadata_json) : legacyTx.metadata_json;
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+            throw buildIdempotencyConflictError();
+          }
+          parsedMeta = decoded as Record<string, unknown>;
+        } catch (err: any) {
+          if (err?.statusCode === 409) throw err;
+          throw buildIdempotencyConflictError();
+        }
+      }
+      const legacyRefId = legacyTx.referral_id ? String(legacyTx.referral_id).trim() : null;
+      const legacyRewardId = legacyTx.reward_id ? String(legacyTx.reward_id).trim() : null;
+      const legacyReason = legacyTx.reason ? String(legacyTx.reason) : null;
+      const ownerMatch = String(legacyTx.account_id) === String(accountId);
+      const typeMatch = String(legacyTx.transaction_type || '').toUpperCase() === String(input.transactionType).toUpperCase();
+      const amountMatch = Number(legacyTx.amount) === amount;
+      const currencyMatch = String(legacyTx.currency || '').toUpperCase() === acctCurrency;
+      const refMatch = legacyRefId === normalizedReferralId && legacyRewardId === normalizedRewardId;
+      const reasonMatch = legacyReason === normalizedReason;
+      const metaMatch =
+        JSON.stringify(canonicalizeJson(parsedMeta)) === JSON.stringify(canonicalizeJson(input.metadata || {}));
+      const hashMatch =
+        !legacyTx.idempotency_payload_hash || timingSafeEqualHex(legacyTx.idempotency_payload_hash, payloadHash);
+      if (!ownerMatch || !typeMatch || !amountMatch || !currencyMatch || !refMatch || !reasonMatch || !metaMatch || !hashMatch) {
+        throw buildIdempotencyConflictError();
+      }
+      return { idempotentReplay: true, transaction: legacyTx, account };
+    }
+  }
 
   const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
     idempotencyKey: input.idempotencyKey,
@@ -484,8 +531,8 @@ export async function applyMarketingBudgetTransactionInTrx(
     operationType: `MARKETING_BUDGET:${input.transactionType}`,
     amount,
     currency: acctCurrency,
-    referenceType: input.referralId ? 'REFERRAL' : 'MARKETING_ACCOUNT',
-    referenceId: input.referralId || accountId,
+    referenceType: normalizedReferralId ? 'REFERRAL' : 'MARKETING_ACCOUNT',
+    referenceId: normalizedReferralId || accountId,
     payloadHash,
   });
 
@@ -502,7 +549,7 @@ export async function applyMarketingBudgetTransactionInTrx(
     const amountMatch = Number(existingTx.amount) === amount;
     const currencyMatch = String(existingTx.currency || '').toUpperCase() === acctCurrency;
     const hashMatch =
-      !existingTx.idempotency_payload_hash || timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
+      Boolean(existingTx.idempotency_payload_hash) && timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
     if (!ownerMatch || !typeMatch || !amountMatch || !currencyMatch || !hashMatch) {
       throw buildIdempotencyConflictError();
     }
@@ -1722,6 +1769,17 @@ export async function processPackagePurchaseReferralCommissionInTrx(
     [params.paymentId]
   );
   if (existingCommission) {
+    const reqAmount = Math.round(Number(params.paidAmount || 0));
+    const reqCurrency = String(params.paidCurrency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
+    if (
+      String(existingCommission.referred_user_id) !== String(params.referredUserId) ||
+      String(existingCommission.subscription_id) !== String(params.subscriptionId) ||
+      String(existingCommission.package_id) !== String(params.packageId) ||
+      Number(existingCommission.payment_amount) !== reqAmount ||
+      String(existingCommission.payment_currency || '').toUpperCase() !== reqCurrency
+    ) {
+      throw buildIdempotencyConflictError('Purchase commission idempotency conflict for paymentId.');
+    }
     return {
       processed: false,
       idempotentReplay: true,

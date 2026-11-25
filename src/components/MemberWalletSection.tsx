@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Wallet,
   WalletTransaction,
@@ -109,7 +109,21 @@ export const MemberWalletSection: React.FC<MemberWalletSectionProps> = ({
     objectUrl: string;
     mimeType: string;
   } | null>(null);
+  const activeEvidenceObjectUrlRef = useRef<string | null>(null);
   const [evidenceLoading, setEvidenceLoading] = useState(false);
+
+  const revokeActiveEvidenceUrl = () => {
+    if (activeEvidenceObjectUrlRef.current) {
+      URL.revokeObjectURL(activeEvidenceObjectUrlRef.current);
+      activeEvidenceObjectUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      revokeActiveEvidenceUrl();
+    };
+  }, []);
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -336,6 +350,8 @@ export const MemberWalletSection: React.FC<MemberWalletSectionProps> = ({
     setFeedback(null);
     try {
       const loaded = await api.fetchDepositEvidenceObjectUrl(dep.id, false);
+      revokeActiveEvidenceUrl();
+      activeEvidenceObjectUrlRef.current = loaded.objectUrl;
       setEvidencePreview({
         title: t('wallet.deposit.evidenceModalTitle', { ref: dep.request_reference }),
         objectUrl: loaded.objectUrl,
@@ -349,9 +365,7 @@ export const MemberWalletSection: React.FC<MemberWalletSectionProps> = ({
   };
 
   const closeEvidenceModal = () => {
-    if (evidencePreview?.objectUrl) {
-      URL.revokeObjectURL(evidencePreview.objectUrl);
-    }
+    revokeActiveEvidenceUrl();
     setEvidencePreview(null);
   };
 

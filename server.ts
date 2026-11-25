@@ -7,6 +7,11 @@ import { mysqlDb, MigrationExecutionError } from './src/server/dbMysql.ts';
 import { seedInitialData } from './src/server/seed.ts';
 import { apiRouter } from './src/server/routes.ts';
 import { APP_VERSION, APP_RELEASE_DATE, LATEST_MIGRATION_VERSION } from './src/version.ts';
+import {
+  isStagingOrProductionEnv,
+  resolveAllowedHosts,
+  resolveDatabaseDriverOrThrow,
+} from './src/server/runtimeConfig.ts';
 
 function resolveAppPath(...segments: string[]): string {
   const candidates = [
@@ -158,31 +163,27 @@ async function startServer() {
   }
 
   const isProd = process.env.NODE_ENV === 'production';
-  const explicitDriver = (process.env.DATABASE_DRIVER || '').trim().toLowerCase();
-  const hasMysqlConfig = Boolean(process.env.MYSQL_DATABASE && process.env.MYSQL_USER);
-  const driver =
-    explicitDriver === 'mysql' || explicitDriver === 'sqlite'
-      ? explicitDriver
-      : isProd && hasMysqlConfig
-        ? 'mysql'
-        : 'sqlite';
+  const isProdOrStaging = isStagingOrProductionEnv(process.env);
+  const driver = resolveDatabaseDriverOrThrow(process.env);
 
-  console.log(`[AURUM] Starting Platform Server (Environment: ${isProd ? 'PRODUCTION' : 'DEVELOPMENT'})...`);
+  console.log(
+    `[AURUM] Starting Platform Server (Environment: ${isProd ? 'PRODUCTION' : isProdOrStaging ? 'STAGING' : 'DEVELOPMENT'})...`
+  );
   console.log(`[AURUM] Configured Database Driver: ${driver.toUpperCase()}`);
 
   if (driver === 'mysql') {
     console.log('[AURUM] Initializing MySQL/MariaDB Database Connection...');
     const connected = await mysqlDb.connect();
 
-    if (!connected && isProd) {
-      console.error('[AURUM-FATAL] PRODUCTION REFUSED TO START: MySQL/MariaDB database is required and cannot be reached.');
-      console.error('[AURUM-FATAL] In production with DATABASE_DRIVER=mysql, AURUM strictly prohibits fallback to SQLite.');
+    if (!connected && isProdOrStaging) {
+      console.error('[AURUM-FATAL] REFUSED TO START: MySQL/MariaDB database is required and cannot be reached.');
+      console.error('[AURUM-FATAL] In production or staging, AURUM strictly prohibits fallback to SQLite.');
       process.exit(1);
     }
 
     if (connected) {
       const autoMigrateOnStartup = process.env.AUTO_MIGRATE_ON_STARTUP === 'true';
-      if (isProd && !autoMigrateOnStartup) {
+      if (isProdOrStaging && !autoMigrateOnStartup) {
         console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production Guard)...');
         const verification = await mysqlDb.verifyMigrationState();
         if (verification.checksumMismatches.length > 0) {
@@ -221,7 +222,7 @@ async function startServer() {
           `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
         );
       } else {
-        if (isProd && autoMigrateOnStartup) {
+        if (isProdOrStaging && autoMigrateOnStartup) {
           console.warn('[AURUM-WARN] AUTO_MIGRATE_ON_STARTUP=true enabled; executing controlled schema migration during startup...');
         } else {
           console.log('[AURUM] Executing MySQL/MariaDB Schema Migration & Version Check...');
@@ -236,7 +237,10 @@ async function startServer() {
       await initSqliteDevDatabase();
     }
   } else {
-    console.log(`[AURUM] Initializing Embedded SQLite Database (${isProd ? 'Production Standalone' : 'Developer'})...`);
+    if (isProdOrStaging) {
+      throw new Error('[AURUM-FATAL] SQLite driver is strictly prohibited in staging or production.');
+    }
+    console.log('[AURUM] Initializing Embedded SQLite Database (Developer)...');
     await initSqliteDevDatabase(undefined, true);
   }
 
@@ -411,7 +415,7 @@ async function startServer() {
         middlewareMode: true,
         host: '0.0.0.0',
         port: PORT,
-        allowedHosts: true,
+        allowedHosts: resolveAllowedHosts(process.env),
         hmr: process.env.DISABLE_HMR !== 'true',
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },

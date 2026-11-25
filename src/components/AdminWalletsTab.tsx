@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   User,
   WalletTransaction,
@@ -92,6 +92,20 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
     objectUrl: string;
     mimeType: string;
   } | null>(null);
+  const activeEvidenceObjectUrlRef = useRef<string | null>(null);
+
+  const revokeActiveEvidenceUrl = () => {
+    if (activeEvidenceObjectUrlRef.current) {
+      URL.revokeObjectURL(activeEvidenceObjectUrlRef.current);
+      activeEvidenceObjectUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      revokeActiveEvidenceUrl();
+    };
+  }, []);
 
   // Dual Approval Queue
   const [adjustments, setAdjustments] = useState<WalletAdjustmentRequest[]>([]);
@@ -389,6 +403,8 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
     onBanner(null);
     try {
       const loaded = await api.fetchDepositEvidenceObjectUrl(dep.id, true);
+      revokeActiveEvidenceUrl();
+      activeEvidenceObjectUrlRef.current = loaded.objectUrl;
       setAdminEvidencePreview({
         title: `${dep.request_reference} — ${dep.evidence_original_name || dep.external_reference}`,
         objectUrl: loaded.objectUrl,
@@ -402,9 +418,7 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
   };
 
   const closeAdminEvidenceModal = () => {
-    if (adminEvidencePreview?.objectUrl) {
-      URL.revokeObjectURL(adminEvidencePreview.objectUrl);
-    }
+    revokeActiveEvidenceUrl();
     setAdminEvidencePreview(null);
   };
 
@@ -438,6 +452,8 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
     onBanner(null);
     try {
       const loaded = await api.fetchWithdrawalReversalEvidenceObjectUrl(w.id);
+      revokeActiveEvidenceUrl();
+      activeEvidenceObjectUrlRef.current = loaded.objectUrl;
       setAdminEvidencePreview({
         title: `${w.request_reference} — ${w.reversal_evidence_original_name || w.reversal_evidence_reference || 'Reversal Proof'}`,
         objectUrl: loaded.objectUrl,

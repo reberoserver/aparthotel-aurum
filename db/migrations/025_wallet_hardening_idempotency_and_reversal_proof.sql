@@ -1,9 +1,10 @@
 -- ============================================================================
 -- AURUM Migration 025: Wallet Security Hardening (Idempotency Ownership &
 -- Completed Payout Reversal Proof / Dual Control)
--- Target: MariaDB 11.4+ / MySQL 8.0+ (InnoDB, utf8mb4_unicode_ci)
+-- Target: MariaDB 11.4+ ONLY (InnoDB, utf8mb4_unicode_ci; uses ADD COLUMN IF NOT EXISTS & CREATE INDEX IF NOT EXISTS)
 -- Safety Rules:
---   1. Strictly additive & idempotent (safe for re-runs on production schemas).
+--   1. Strictly additive & idempotent on MariaDB 11.4+ (if interrupted mid-DDL, inspect with
+--      `node migrate.js --status` and recover via snapshot restore or `--apply --resume-partial`).
 --   2. Never drops, truncates, or mutates existing balances, transactions,
 --      withdrawals, or historical CDF/RWF records.
 --   3. Adds `financial_idempotency_keys` registry and canonical payload hashes

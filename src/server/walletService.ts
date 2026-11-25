@@ -966,7 +966,12 @@ export async function applyWalletTransactionInTrx(
       'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1',
       [idempotencyKey]
     );
-    if (!existingTx || String(existingTx.user_id) !== String(input.userId)) {
+    if (
+      !existingTx ||
+      String(existingTx.user_id) !== String(input.userId) ||
+      !existingTx.idempotency_payload_hash ||
+      !timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash)
+    ) {
       throw buildIdempotencyConflictError();
     }
     return { idempotentReplay: true, transaction: existingTx, wallet };
@@ -2145,16 +2150,20 @@ export function createWalletRouter(deps: {
             'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? AND user_id = ? LIMIT 1',
             [idempRaw, req.user.id]
           );
-          if (preExistingByIdemp) {
-            const replayWallet = await db.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
-            return res.status(200).json({
-              success: true,
-              idempotentReplay: true,
-              deposit: sanitizeDepositRow(preExistingByIdemp, 'member'),
-              wallet: replayWallet,
-              message: `Deposit request ${preExistingByIdemp.request_reference} submitted for finance review (PENDING_REVIEW).`,
+          if (!preExistingByIdemp) {
+            return res.status(409).json({
+              error: 'Idempotency key conflict: key is already bound without a matching deposit request.',
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
             });
           }
+          const replayWallet = await db.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
+          return res.status(200).json({
+            success: true,
+            idempotentReplay: true,
+            deposit: sanitizeDepositRow(preExistingByIdemp, 'member'),
+            wallet: replayWallet,
+            message: `Deposit request ${preExistingByIdemp.request_reference} submitted for finance review (PENDING_REVIEW).`,
+          });
         }
 
         // Legacy fallback pre-check for rows inserted before Migration 025
@@ -2170,6 +2179,7 @@ export function createWalletRouter(deps: {
             Number(preExistingByIdemp.amount) === amount &&
             String(preExistingByIdemp.currency || 'USD').toUpperCase() === walletCurrency &&
             String(preExistingByIdemp.payment_method || '').toUpperCase() === paymentMethod &&
+            Number(preExistingByIdemp.evidence_required) === (methodCfg.evidenceRequired ? 1 : 0) &&
             String(preExistingByIdemp.external_reference_normalized || '') === refCheck.normalized &&
             (preExistingByIdemp.notes ? String(preExistingByIdemp.notes) : null) === (notes || null) &&
             (!preExistingByIdemp.idempotency_payload_hash ||
@@ -2231,6 +2241,7 @@ export function createWalletRouter(deps: {
                 Number(legacyDep.amount) === amount &&
                 String(legacyDep.currency || 'USD').toUpperCase() === walletCurrency &&
                 String(legacyDep.payment_method || '').toUpperCase() === paymentMethod &&
+                Number(legacyDep.evidence_required) === (methodCfg.evidenceRequired ? 1 : 0) &&
                 String(legacyDep.external_reference_normalized || '') === refCheck.normalized &&
                 (legacyDep.notes ? String(legacyDep.notes) : null) === (notes || null) &&
                 (!legacyDep.idempotency_payload_hash ||
@@ -5782,6 +5793,9 @@ export function createWalletRouter(deps: {
                 existingReq &&
                 String(existingReq.wallet_id) === String(wallet.id) &&
                 String(existingReq.action_type || '').toUpperCase() === 'MANUAL_CREDIT' &&
+                String(existingReq.transaction_type || '').toUpperCase() === config.transactionType &&
+                String(existingReq.funding_source_type || '').toUpperCase() === config.fundingSourceType &&
+                Number(existingReq.is_withdrawable) === (config.isWithdrawable ? 1 : 0) &&
                 Number(existingReq.amount) === amount &&
                 String(existingReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
                 String(existingReq.funding_classification || '').toUpperCase() === classification &&
@@ -5864,14 +5878,12 @@ export function createWalletRouter(deps: {
             'SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
             [idempRaw]
           );
-          const legacyDirectTx = !existingKeyRecord
-            ? await trx.queryOne<any>(
-                'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
-                [txIdempKey]
-              )
-            : null;
-          if (!legacyDirectTx) {
-            await claimOrVerifyIdempotencyKeyInTrx(trx, {
+          const existingDirectTx = await trx.queryOne<any>(
+            'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [txIdempKey]
+          );
+          if (existingKeyRecord) {
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
               idempotencyKey: idempRaw,
               ownerId: String(userId),
               operationType,
@@ -5882,6 +5894,24 @@ export function createWalletRouter(deps: {
               payloadHash,
               createdAt: nowSql,
             });
+            if (claimed || !existingDirectTx) {
+              throw buildIdempotencyConflictError();
+            }
+          } else if (!existingDirectTx) {
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'ADMIN_MANUAL_TOPUP',
+              referenceId: externalReference || wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
+            if (!claimed) {
+              throw buildIdempotencyConflictError();
+            }
           }
 
           const txRes = await applyWalletTransactionInTrx(trx, {
@@ -6105,10 +6135,18 @@ export function createWalletRouter(deps: {
             );
             if (!claimed || existingReq) {
               const ownerMatch = existingReq && String(existingReq.user_id) === String(userId);
+              const expectedAdjTxType = isPromo
+                ? 'PROMOTIONAL_DEBIT'
+                : adjustmentType === 'CORRECTION_DEBIT'
+                  ? 'CORRECTION_ADJUSTMENT'
+                  : 'MANUAL_DEBIT';
               const payloadMatch =
                 existingReq &&
                 String(existingReq.wallet_id) === String(wallet.id) &&
                 String(existingReq.action_type || '').toUpperCase() === 'MANUAL_DEBIT' &&
+                String(existingReq.transaction_type || '').toUpperCase() === expectedAdjTxType &&
+                String(existingReq.funding_source_type || '').toUpperCase() === 'ADMIN_CONTROL' &&
+                Number(existingReq.is_withdrawable) === (isPromo ? 0 : 1) &&
                 Number(existingReq.amount) === amount &&
                 String(existingReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency &&
                 String(existingReq.funding_classification || '').toUpperCase() === adjustmentType &&
@@ -6187,14 +6225,12 @@ export function createWalletRouter(deps: {
             'SELECT idempotency_key FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
             [idempRaw]
           );
-          const legacyDirectTx = !existingKeyRecord
-            ? await trx.queryOne<any>(
-                'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
-                [txIdempKey]
-              )
-            : null;
-          if (!legacyDirectTx) {
-            await claimOrVerifyIdempotencyKeyInTrx(trx, {
+          const existingDirectTx = await trx.queryOne<any>(
+            'SELECT id FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+            [txIdempKey]
+          );
+          if (existingKeyRecord) {
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
               idempotencyKey: idempRaw,
               ownerId: String(userId),
               operationType,
@@ -6205,6 +6241,24 @@ export function createWalletRouter(deps: {
               payloadHash,
               createdAt: nowSql,
             });
+            if (claimed || !existingDirectTx) {
+              throw buildIdempotencyConflictError();
+            }
+          } else if (!existingDirectTx) {
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'ADMIN_MANUAL_DEBIT',
+              referenceId: externalReference || wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
+            if (!claimed) {
+              throw buildIdempotencyConflictError();
+            }
           }
 
           return applyWalletTransactionInTrx(trx, {
@@ -6357,35 +6411,82 @@ export function createWalletRouter(deps: {
           governance.reversalRequiresDualApproval || reversalAmount > governance.dualApprovalThresholdRwf;
 
         if (requiresDualApproval) {
-          const reqId = generateId('wadj');
-          const reqRef = generateTxReference('WREV');
-          await db.execute(
-            `INSERT INTO wallet_adjustment_requests (
-              id, request_reference, wallet_id, user_id, action_type, transaction_type,
-              funding_classification, funding_source_type, amount, currency, is_withdrawable,
-              reason, external_reference, target_transaction_id, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key
-            )
-            VALUES (?, ?, ?, ?, 'COMPENSATING_REVERSAL', 'COMPENSATING_REVERSAL', 'COMPENSATING_REVERSAL', ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?)`,
-            [
-              reqId,
-              reqRef,
-              wallet.id,
-              userId,
-              origTx.funding_source_type || 'ADMIN_CONTROL',
-              reversalAmount,
-              walletCurrency,
-              isPromo ? 0 : 1,
-              reason,
-              origTx.transaction_reference || origTx.id,
-              origTx.id,
-              governance.dualApprovalThresholdRwf,
-              req.user.id,
-              `REQ-REV-${origTx.id}`,
-            ]
-          );
+          const revIdempKey = `REQ-REV-${origTx.id}`;
+          const revPayloadHash = computeCanonicalPayloadHash({
+            ownerId: String(userId),
+            operationType: 'ADMIN_WALLET_REVERSAL_QUEUE',
+            walletId: String(wallet.id),
+            targetTransactionId: String(origTx.id),
+            amount: reversalAmount,
+            currency: walletCurrency,
+            isWithdrawable: isPromo ? 0 : 1,
+            reason,
+          });
+          const adjReq = await db.transaction(async (trx) => {
+            const nowSql = toSqlDateTime();
+            const existingKey = await trx.queryOne<any>(
+              'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [revIdempKey]
+            );
+            const existingRevReq = await trx.queryOne<any>(
+              'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [revIdempKey]
+            );
+            if (!existingKey && existingRevReq) {
+              throw Object.assign(
+                new Error(
+                  `A dual-approval reversal request (${existingRevReq.request_reference}) already exists for this transaction.`
+                ),
+                { statusCode: 409 }
+              );
+            }
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: revIdempKey,
+              ownerId: String(userId),
+              operationType: 'ADMIN_WALLET_REVERSAL_QUEUE',
+              amount: reversalAmount,
+              currency: walletCurrency,
+              referenceType: 'WALLET_TRANSACTION',
+              referenceId: String(origTx.id),
+              payloadHash: revPayloadHash,
+              createdAt: nowSql,
+            });
+            if (!claimed || existingRevReq) {
+              throw buildIdempotencyConflictError();
+            }
 
-          const adjReq = await db.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
-          await logAudit(req.user.id, 'ADMIN_WALLET_REVERSAL_QUEUED', 'WALLET_ADJUSTMENT_REQUEST', reqId, {
+            const reqId = generateId('wadj');
+            const reqRef = generateTxReference('WREV');
+            await trx.execute(
+              `INSERT INTO wallet_adjustment_requests (
+                id, request_reference, wallet_id, user_id, action_type, transaction_type,
+                funding_classification, funding_source_type, amount, currency, is_withdrawable,
+                reason, external_reference, target_transaction_id, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key, idempotency_payload_hash
+              )
+              VALUES (?, ?, ?, ?, 'COMPENSATING_REVERSAL', 'COMPENSATING_REVERSAL', 'COMPENSATING_REVERSAL', ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?, ?)`,
+              [
+                reqId,
+                reqRef,
+                wallet.id,
+                userId,
+                origTx.funding_source_type || 'ADMIN_CONTROL',
+                reversalAmount,
+                walletCurrency,
+                isPromo ? 0 : 1,
+                reason,
+                origTx.transaction_reference || origTx.id,
+                origTx.id,
+                governance.dualApprovalThresholdRwf,
+                req.user.id,
+                revIdempKey,
+                revPayloadHash,
+              ]
+            );
+
+            return trx.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
+          });
+
+          await logAudit(req.user.id, 'ADMIN_WALLET_REVERSAL_QUEUED', 'WALLET_ADJUSTMENT_REQUEST', adjReq.id, {
             userId,
             targetTransactionId: origTx.id,
             amount: reversalAmount,
@@ -6398,7 +6499,7 @@ export function createWalletRouter(deps: {
             requiresDualApproval: true,
             adjustmentRequest: adjReq,
             wallet,
-            message: `Compensating reversal queued (${reqRef}) for mandatory secondary administrator approval.`,
+            message: `Compensating reversal queued (${adjReq.request_reference}) for mandatory secondary administrator approval.`,
           });
         }
 

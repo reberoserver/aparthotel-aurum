@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { MysqlAdapter, setDatabaseClient } from './db.ts';
+import { isStagingOrProductionEnv } from './runtimeConfig.ts';
 
 export interface MysqlConfig {
   host: string;
@@ -196,12 +197,13 @@ export class MysqlDatabase {
 
   public async connect(): Promise<boolean> {
     const cfg = this.getConfig();
+    const isProdOrStaging = isStagingOrProductionEnv(process.env);
     this.validateDeploymentDatabaseTarget();
-    if (process.env.NODE_ENV === 'production') {
+    if (isProdOrStaging) {
       const check = this.validateProductionConfig();
       if (!check.valid) {
         throw new Error(
-          `[AURUM-FATAL-PROD] Production refused to start: Missing required MySQL environment variables: ${check.missing.join(', ')}`
+          `[AURUM-FATAL-PROD] Production/staging refused to start: Missing required MySQL environment variables: ${check.missing.join(', ')}`
         );
       }
     }
@@ -246,9 +248,9 @@ export class MysqlDatabase {
         this.pool = null;
       }
       const msg = `MySQL connection failed on ${cfg.host}:${cfg.port}/${cfg.database}: ${err.message}`;
-      if (process.env.NODE_ENV === 'production') {
+      if (isProdOrStaging) {
         console.error(`[AURUM-FATAL-PROD] ${msg}`);
-        throw new Error(`[AURUM-FATAL-PROD] Production refused to start: MySQL 8 database is required and unreachable. ${err.message}`);
+        throw new Error(`[AURUM-FATAL-PROD] Production/staging refused to start: MySQL/MariaDB database is required and unreachable. ${err.message}`);
       }
       console.log(`[AURUM-MYSQL-DEV] ${msg}`);
       return false;
