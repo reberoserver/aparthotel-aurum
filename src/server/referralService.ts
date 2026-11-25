@@ -350,23 +350,43 @@ async function attachArchivedReferralHistory(
 ): Promise<Record<string, any>> {
   if (!referral?.id) return referral;
   try {
-    const archived = await executor.queryOne<any>(
-      `SELECT currency, currency_review_status, currency_review_notes, bonus_amount_rwf
-       FROM referral_legacy_history_archive
-       WHERE source_table = 'referrals' AND source_id = ?
-       LIMIT 1`,
-      [String(referral.id)]
+    const archiveState = await executor.queryOne<any>(
+      `SELECT source_id FROM referral_legacy_history_archive
+       WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
     );
-    if (!archived) return referral;
+    if (!archiveState) {
+      throw Object.assign(
+        new Error('Referral historical archive is not certified complete. Verify a pre-V24 backup before making payout decisions.'),
+        { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_INCOMPLETE' }
+      );
+    }
+    const [archived, archivedCampaign] = await Promise.all([
+      executor.queryOne<any>(
+        `SELECT currency, currency_review_status, currency_review_notes, bonus_amount_rwf
+         FROM referral_legacy_history_archive
+         WHERE source_table = 'referrals' AND source_id = ? LIMIT 1`,
+        [String(referral.id)]
+      ),
+      referral.campaign_id
+        ? executor.queryOne<any>(
+            `SELECT currency, currency_review_status, currency_review_notes,
+                    bonus_amount_rwf, min_qualifying_task_reward_rwf
+             FROM referral_legacy_history_archive
+             WHERE source_table = 'referral_campaigns' AND source_id = ? LIMIT 1`,
+            [String(referral.campaign_id)]
+          )
+        : Promise.resolve(null),
+    ]);
     return {
       ...referral,
-      currency: referral.currency || archived.currency,
-      currency_review_status: referral.currency_review_status || archived.currency_review_status,
-      currency_review_notes: referral.currency_review_notes || archived.currency_review_notes,
-      bonus_amount_rwf: referral.bonus_amount_rwf ?? archived.bonus_amount_rwf,
-      legacy_history_archived: true,
+      currency: referral.currency || archived?.currency || archivedCampaign?.currency,
+      currency_review_status: referral.currency_review_status || archived?.currency_review_status || archivedCampaign?.currency_review_status,
+      currency_review_notes: referral.currency_review_notes || archived?.currency_review_notes || archivedCampaign?.currency_review_notes,
+      bonus_amount_rwf: referral.bonus_amount_rwf ?? archived?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf,
+      min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? null,
+      legacy_history_archived: Boolean(archived || archivedCampaign),
     };
-  } catch (err: any) {
+  } catch {
     // Older schemas still expose the original fields directly. If V24 removed them
     // and no archive exists, stop payout decisions rather than silently assume USD.
     if (
