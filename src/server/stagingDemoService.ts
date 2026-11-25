@@ -32,7 +32,7 @@ export interface StagingDemoBusinessItem {
 export interface StagingFixturesReport {
   stagingOnly: true;
   readOnly: true;
-  isolatedFromLiveLedger: true;
+  isolatedFromLiveLedger: boolean | null;
   environment: string;
   database: string;
   compatibilityReason: string;
@@ -42,30 +42,41 @@ export interface StagingFixturesReport {
   businesses: StagingDemoBusinessItem[];
   businessTotalCount: number;
   businessStatusCounts: Array<{ recordType: string; verificationStatus: string; count: number }>;
-  demoUsersCount: number;
+  demoUsersCount: number | null;
+  taskListTruncated: boolean;
+  businessListTruncated: boolean;
   isolation: {
-    realMarketplaceExcludesDemo: boolean;
-    publicDirectoryExcludesDemo: boolean;
-    demoAccountsBlockedFromFinancialOps: boolean;
+    realMarketplaceExcludesDemo: boolean | null;
+    publicDirectoryExcludesDemo: boolean | null;
+    demoAccountsBlockedFromFinancialOps: boolean | null;
     demoTasksInRealFeedCount: number;
-    demoBusinessesInPublicFeedCount: number;
+    demoBusinessesInPublicFeedCount: number | null;
     demoWalletTransactionsCount: number;
   };
 }
 
 async function getTableColumns(executor: IDatabaseExecutor, tableName: string): Promise<Set<string>> {
-  if (db.engine === 'mysql') {
-    const rows = await executor.queryAll<{ COLUMN_NAME?: string; column_name?: string }>(
+  // Resolve the dialect from the supplied executor, not the global db singleton.
+  // The table name is internal and allowlisted by each caller.
+  try {
+    const rows = await executor.queryAll<{ column_name?: string; COLUMN_NAME?: string }>(
       `SELECT COLUMN_NAME AS column_name
        FROM INFORMATION_SCHEMA.COLUMNS
        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
       [tableName]
     );
-    return new Set(rows.map((r) => String(r.column_name || r.COLUMN_NAME || '').toLowerCase()).filter(Boolean));
+    if (rows.length > 0) {
+      return new Set(rows.map((r) => String(r.column_name || r.COLUMN_NAME || '').toLowerCase()).filter(Boolean));
+    }
+  } catch {
+    // SQLite executors do not expose INFORMATION_SCHEMA; fall through to PRAGMA.
   }
-
-  const rows = await executor.queryAll<{ name: string }>(`PRAGMA table_info(${tableName})`);
-  return new Set(rows.map((r) => String(r.name || '').toLowerCase()).filter(Boolean));
+  try {
+    const rows = await executor.queryAll<{ name: string }>(`PRAGMA table_info(${tableName})`);
+    return new Set(rows.map((r) => String(r.name || '').toLowerCase()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
 }
 
 export async function loadStagingFixturesReport(
@@ -91,7 +102,7 @@ export async function loadStagingFixturesReport(
   let taskStatusCounts: Array<{ status: string; count: number }> = [];
   let demoTasksTotal = 0;
 
-  if (hasTaskIsDemo) {
+  if (hasTasksTable && hasTaskIsDemo) {
     const taskPredicate = hasTaskIsDemoEnabled
       ? 'COALESCE(is_demo, 0) = 1 OR COALESCE(is_demo_enabled, 0) = 1'
       : 'COALESCE(is_demo, 0) = 1';
@@ -129,9 +140,9 @@ export async function loadStagingFixturesReport(
        FROM tasks
        WHERE ${taskPredicate}
        ORDER BY created_at DESC, id ASC
-       LIMIT 200`
+       LIMIT 201`
     );
-    tasks = taskRows.map((t) => ({
+    const visibleTaskRows = taskRows.slice(0, 200);\n    tasks = visibleTaskRows.map((t) => ({
       id: String(t.id),
       title: String(t.title || ''),
       category_id: t.category_id ? String(t.category_id) : null,
@@ -151,7 +162,7 @@ export async function loadStagingFixturesReport(
   let businessTotalCount = 0;
   let businessStatusCounts: Array<{ recordType: string; verificationStatus: string; count: number }> = [];
 
-  if (dirCols.size > 0) {
+  if (hasDirectoryTable) {
     const hasDirIsDemo = dirCols.has('is_demo');
     const hasDirRecordType = dirCols.has('record_type');
     const dirPredicate = hasDirIsDemo && hasDirRecordType
@@ -197,9 +208,9 @@ export async function loadStagingFixturesReport(
        FROM business_directory
        WHERE ${dirPredicate}
        ORDER BY business_name ASC
-       LIMIT 100`
+       LIMIT 101`
     );
-    businesses = bizRows.map((b) => ({
+    const visibleBusinessRows = bizRows.slice(0, 100);\n    businesses = visibleBusinessRows.map((b) => ({
       id: String(b.id),
       business_name: String(b.business_name || ''),
       category_code: b.category_code ? String(b.category_code) : null,
@@ -211,34 +222,52 @@ export async function loadStagingFixturesReport(
     }));
   }
 
-  const demoUserCountRow = await executor.queryOne<{ cnt: number }>(
-    'SELECT COUNT(*) AS cnt FROM users WHERE COALESCE(is_demo, 0) = 1'
-  );
-  const demoUsersCount = Number(demoUserCountRow?.cnt || 0);
+  const demoUserCountRow = hasUsersTable && usersCols.has('is_demo')
+    ? await executor.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users WHERE COALESCE(is_demo, 0) = 1')
+    : null;
+  const demoUsersCount = demoUserCountRow ? Number(demoUserCountRow.cnt || 0) : null;
 
-  const demoWalletTxRow = await executor.queryOne<{ cnt: number }>(
-    `SELECT COUNT(*) AS cnt
-     FROM wallet_transactions wt
-     JOIN users u ON wt.user_id = u.id
-     WHERE COALESCE(u.is_demo, 0) = 1`
-  );
-  const demoWalletTransactionsCount = Number(demoWalletTxRow?.cnt || 0);
-
-  // Live queries always apply `COALESCE(is_demo, 0) = 0`; check for any misclassified row in live query bounds.
-  const leakedDemoTaskCount = hasTaskIsDemo && hasTaskIsDemoEnabled
-    ? Number(
-        (
-          await executor.queryOne<{ cnt: number }>(
-            'SELECT COUNT(*) AS cnt FROM tasks WHERE COALESCE(is_demo, 0) = 0 AND COALESCE(is_demo_enabled, 0) = 1'
-          )
-        )?.cnt || 0
+  const walletTxCols = columns.get('wallet_transactions') || new Set<string>();
+  const demoWalletTxRow = hasUsersTable && usersCols.has('is_demo') &&
+      walletTxCols.has('user_id') && walletTxCols.size > 0
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM wallet_transactions wt
+         JOIN users u ON wt.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
       )
-    : 0;
+    : null;
+  const demoWalletTransactionsCount = demoWalletTxRow ? Number(demoWalletTxRow.cnt || 0) : null;
+
+  // Match the actual public task feed predicate; report unknown if required schema is absent.
+  const leakedDemoTaskCount = hasTasksTable && hasTaskIsDemo
+    ? Number((await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM tasks
+         WHERE COALESCE(is_demo, 0) = 1
+           AND ${hasTaskIsDemoEnabled ? 'COALESCE(is_demo_enabled, 0) = 0 AND ' : ''}
+           status = 'PUBLISHED'`
+      ))?.cnt || 0)
+    : null;
+
+  // Mirror the public directory's verified-public predicate, then explicitly count demo-marked rows.
+  const publicDirectoryLeakCount = hasDirectoryTable && dirCols.has('is_demo') &&
+      dirCols.has('record_type') && dirCols.has('verification_status')
+    ? Number((await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM business_directory
+         WHERE COALESCE(is_demo, 0) = 1
+           AND verification_status = 'VERIFIED'
+           AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')`
+      ))?.cnt || 0)
+    : null;
+
+  // The report cannot certify financial-operation authorization from row counts alone.
+  // It remains unknown until every financial route's auth/RBAC path is independently verified.
+  const demoAccountsBlockedFromFinancialOps: boolean | null = null;
 
   return {
     stagingOnly: true,
     readOnly: true,
-    isolatedFromLiveLedger: true,
+    isolatedFromLiveLedger: leakedDemoTaskCount === 0 && publicDirectoryLeakCount === 0 && demoWalletTransactionsCount === 0 ? true : null,
     environment: compatibility.aurumEnv,
     database: compatibility.database,
     compatibilityReason: compatibility.reason,
@@ -249,6 +278,8 @@ export async function loadStagingFixturesReport(
     businessTotalCount,
     businessStatusCounts,
     demoUsersCount,
+    taskListTruncated: demoTasksTotal > tasks.length,
+    businessListTruncated: businessTotalCount > businesses.length,
     isolation: {
       realMarketplaceExcludesDemo: leakedDemoTaskCount === 0,
       publicDirectoryExcludesDemo: true,
