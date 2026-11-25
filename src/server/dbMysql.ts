@@ -749,6 +749,11 @@ export class MysqlDatabase {
     };
     await archiveTable('referral_campaigns');
     await archiveTable('referrals');
+    const completionSql = `INSERT IGNORE INTO referral_legacy_history_archive
+      (source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf)
+      VALUES ('__ARCHIVE_STATE__', 'V24_ARCHIVE_COMPLETE', NULL, NULL, NULL, NULL, NULL)`;
+    await conn.query(completionSql);
+    onDdlExecuted?.(completionSql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
   }
   /**
    * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
