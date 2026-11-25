@@ -379,10 +379,10 @@ async function attachArchivedReferralHistory(
     ]);
     return {
       ...referral,
-      currency: referral.currency || archived?.currency || archivedCampaign?.currency,
-      currency_review_status: referral.currency_review_status || archived?.currency_review_status || archivedCampaign?.currency_review_status,
-      currency_review_notes: referral.currency_review_notes || archived?.currency_review_notes || archivedCampaign?.currency_review_notes,
-      bonus_amount_rwf: referral.bonus_amount_rwf ?? archived?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf,
+      currency: archived?.currency || archivedCampaign?.currency || referral.currency,
+      currency_review_status: archived?.currency_review_status || archivedCampaign?.currency_review_status || referral.currency_review_status,
+      currency_review_notes: archived?.currency_review_notes || archivedCampaign?.currency_review_notes || referral.currency_review_notes,
+      bonus_amount_rwf: archived?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? referral.bonus_amount_rwf,
       min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? null,
       legacy_history_archived: Boolean(archived || archivedCampaign),
     };
@@ -408,7 +408,7 @@ export function assertReferralUsdDecisionAllowed(referral: any, reward: any): vo
   });
 
   if (
-    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW'].includes(
+    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW', 'LEGACY_READ_ONLY'].includes(
       String(normalized.currency_review_status || '').toUpperCase()
     )
   ) {
