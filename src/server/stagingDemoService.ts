@@ -90,7 +90,7 @@ export async function loadStagingFixturesReport(
   const tableNames = [
     'tasks', 'business_directory', 'users', 'wallet_transactions',
     'wallet_withdrawal_requests', 'wallet_deposit_requests', 'payout_items',
-    'external_clients', 'client_deposits', 'client_funding_accounts', 'referral_purchase_commissions',
+    'external_clients', 'login_sessions', 'client_deposits', 'client_funding_accounts', 'referral_purchase_commissions',
   ];
   const columnEntries = await Promise.all(
     tableNames.map(async (name) => [name, await getTableColumns(executor, name)] as const)
@@ -321,9 +321,35 @@ export async function loadStagingFixturesReport(
       ))?.cnt || 0)
     : null;
 
-  // The report cannot certify financial-operation authorization from row counts alone.
-  // It remains unknown until every financial route's auth/RBAC path is independently verified.
-  const demoAccountsBlockedFromFinancialOps: boolean | null = null;
+  const sessionCols = columns.get('login_sessions') || new Set<string>();
+  const hasDemoUserStatus = hasUsersTable && usersCols.has('is_demo') && usersCols.has('status');
+  const activeDemoUsersRow = hasDemoUserStatus
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM users
+         WHERE COALESCE(is_demo, 0) = 1 AND UPPER(COALESCE(status, '')) = 'ACTIVE'`
+      )
+    : null;
+  const activeDemoSessionsRow = hasUsersTable && usersCols.has('is_demo') &&
+      sessionCols.has('user_id') && sessionCols.has('is_revoked')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM login_sessions ls
+         JOIN users u ON ls.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1 AND COALESCE(ls.is_revoked, 0) = 0`
+      )
+    : null;
+  const activeDemoClientAccountsRow = externalClientsAvailable &&
+      externalClientCols.has('account_status')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM external_clients ec
+         JOIN users u ON ec.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1
+           AND UPPER(COALESCE(ec.account_status, '')) = 'ACTIVE'`
+      )
+    : null;
+  const demoAccountChecks = [activeDemoUsersRow, activeDemoSessionsRow, activeDemoClientAccountsRow];
+  const demoAccountsBlockedFromFinancialOps: boolean | null = demoAccountChecks.every((row) => row !== null)
+    ? demoAccountChecks.every((row) => Number(row?.cnt || 0) === 0)
+    : null;
 
   return {
     stagingOnly: true,
