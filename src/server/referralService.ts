@@ -3680,9 +3680,55 @@ export function createReferralRouter(deps: {
 
         const referralsRaw = await db.queryAll<any>(refSql, refParams);
 
+        // Load archived V22 currency-review evidence in one bounded read for the admin view.
+        let referralArchiveCertified = false;
+        const archivedReferralHistory = new Map<string, any>();
+        if (referralsRaw.length > 0) {
+          try {
+            const archiveMarker = await db.queryOne<any>(
+              `SELECT source_id FROM referral_legacy_history_archive
+               WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
+            );
+            referralArchiveCertified = Boolean(archiveMarker);
+            if (referralArchiveCertified) {
+              const archiveIds = Array.from(new Set(
+                referralsRaw.flatMap((row) => [String(row.id), row.campaign_id ? String(row.campaign_id) : null].filter(Boolean) as string[])
+              ));
+              const placeholders = archiveIds.map(() => '?').join(', ');
+              const archiveRows = await db.queryAll<any>(
+                `SELECT source_table, source_id, currency, currency_review_status,
+                        currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+                 FROM referral_legacy_history_archive
+                 WHERE source_table IN ('referrals', 'referral_campaigns')
+                   AND source_id IN (${placeholders})`,
+                archiveIds
+              );
+              for (const archived of archiveRows) {
+                archivedReferralHistory.set(`${archived.source_table}:${archived.source_id}`, archived);
+              }
+            }
+          } catch {
+            referralArchiveCertified = false;
+          }
+        }
+
         // Enrich every referral row with canonical workflow_stage & journey progress checkpoints
         const referrals = await Promise.all(
           referralsRaw.map(async (r) => {
+            const archivedReferral = archivedReferralHistory.get(`referrals:${r.id}`);
+            const archivedCampaign = archivedReferralHistory.get(`referral_campaigns:${r.campaign_id}`);
+            const hasDirectLegacyEvidence = schemaCompatibility.hasLegacyReferralColumns && schemaCompatibility.hasLegacyCampaignColumns;
+            r = {
+              ...r,
+              currency: archivedReferral?.currency || archivedCampaign?.currency || r.currency,
+              currency_review_status: archivedReferral?.currency_review_status || archivedCampaign?.currency_review_status ||
+                (referralArchiveCertified || hasDirectLegacyEvidence ? r.currency_review_status : 'REQUIRES_REVIEW'),
+              currency_review_notes: archivedReferral?.currency_review_notes || archivedCampaign?.currency_review_notes || r.currency_review_notes ||
+                (!referralArchiveCertified && !hasDirectLegacyEvidence ? 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.' : null),
+              bonus_amount_rwf: archivedReferral?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? r.bonus_amount_rwf,
+              min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? r.min_qualifying_task_reward_rwf,
+              legacy_history_archived: Boolean(archivedReferral || archivedCampaign),
+            };
             const workflowStage = mapReferralWorkflowStage(r.status, r.is_suspicious);
             if (r.referred_type === 'CLIENT' && r.referred_client_id) {
               const [depStats, verifiedDep, taskStats] = await Promise.all([
