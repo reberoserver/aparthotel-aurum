@@ -302,8 +302,15 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
         if (table === 'wallet_withdrawal_requests') {
           return [
             { col: 'id' },
+            { col: 'reversal_status' },
+            { col: 'reversal_submitted_by' },
+            { col: 'reversal_verified_by' },
             { col: 'reversal_evidence_source' },
             { col: 'reversal_evidence_reference' },
+            { col: 'reversal_evidence_file_path' },
+            { col: 'reversal_evidence_sha256' },
+            { col: 'reversed_at' },
+            { col: 'reversed_payout_tx_id' },
           ] as unknown as T[];
         }
         if (table === 'tasks') {
