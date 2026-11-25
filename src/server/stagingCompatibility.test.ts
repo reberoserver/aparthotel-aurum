@@ -457,6 +457,19 @@ test('5. Demo fixtures report preserves staging demo items while excluding them 
     assert.equal(report.isolation.realMarketplaceExcludesDemo, true);
     assert.equal(report.isolation.demoTasksInRealFeedCount, 0);
     assert.equal(report.isolation.demoWalletTransactionsCount, 0);
+    assert.equal(report.isolation.demoClientDepositsCount, 0);
+    assert.equal(report.isolation.demoClientFundingAccountsCount, 0);
+    assert.equal(report.isolation.demoReferralPurchaseCommissionsCount, 0);
+    assert.equal(report.demoFinancialRecordsCount, 0);
+    assert.equal(report.isolatedFromLiveLedger, true);
+    assert.equal(report.taskListTruncated, false);
+    assert.equal(report.businessListTruncated, false);
+
+    const archiveMarker = await sqliteDb.queryOne<any>(
+      `SELECT source_id FROM referral_legacy_history_archive
+       WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE'`
+    );
+    assert.equal(archiveMarker?.source_id, 'V24_ARCHIVE_COMPLETE');
 
     // Live tasks query strictly excludes all 50 demo tasks
     const liveTasks = await sqliteDb.queryAll<any>(
