@@ -266,7 +266,7 @@ export function createStagingFixturesRouter(deps: { requireAuth: RequestHandler 
   router.get(
     '/admin/staging/fixtures',
     deps.requireAuth,
-    requireAnyPermission(['dashboard.view', 'tasks.manage', 'directory.manage', 'tasks.view', 'directory.view']),
+    requireAnyPermission(['dashboard.view', 'tasks.manage', 'directory.manage']),
     async (req: any, res: Response) => {
       if (req.user?.isDemo) {
         return res.status(403).json({
