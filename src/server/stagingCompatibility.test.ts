@@ -273,6 +273,7 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
           { Tables_in_staging: 'wallet_deposit_requests' },
           { Tables_in_staging: 'wallet_transactions' },
           { Tables_in_staging: 'financial_idempotency_keys' },
+          { Tables_in_staging: 'referral_legacy_history_archive' },
           { Tables_in_staging: 'tasks' },
           { Tables_in_staging: 'business_directory' },
           { Tables_in_staging: 'users' },
@@ -397,6 +398,7 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
       if (/FROM tasks WHERE/i.test(sql)) return { cnt: 50 } as unknown as T;
       if (/FROM business_directory WHERE/i.test(sql)) return { cnt: 12 } as unknown as T;
       if (/FROM users WHERE COALESCE\(is_demo/i.test(sql)) return { cnt: 3 } as unknown as T;
+      if (/FROM referral_legacy_history_archive/i.test(sql)) return { source_id: 'V24_ARCHIVE_COMPLETE' } as unknown as T;
       if (/FROM wallet_transactions/i.test(sql)) return { cnt: 0 } as unknown as T;
       if (/FROM referrals/i.test(sql)) return { cnt: 6 } as unknown as T;
       if (/FROM wallet_deposit_requests/i.test(sql)) return { cnt: 1 } as unknown as T;
@@ -417,6 +419,8 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
   assert.equal(report.schemaCapabilities.referralsHasLegacyRwfColumns, true);
   assert.equal(report.schemaCapabilities.withdrawalsHasV25ProofColumns, true);
   assert.equal(report.schemaCapabilities.hasFinancialIdempotencyKeysTable, true);
+  assert.equal(report.schemaCapabilities.referralLegacyHistoryArchiveTableExists, true);
+  assert.equal(report.schemaCapabilities.referralLegacyHistoryArchiveCertified, true);
   assert.equal(report.demoFixtures.demoTasksTotal, 50);
   assert.equal(report.demoFixtures.demoBusinessesTotal, 12);
   assert.equal(report.demoFixtures.demoWalletTransactionsTotal, 0);
