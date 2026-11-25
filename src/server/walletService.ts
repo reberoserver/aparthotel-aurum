@@ -5209,8 +5209,9 @@ export function createWalletRouter(deps: {
         db.queryOne<any>(
           `SELECT COALESCE(SUM(CASE WHEN status = 'SUCCESSFUL' THEN amount ELSE 0 END), 0) AS successful_amount,
                   SUM(CASE WHEN status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
-           FROM client_deposits
-           WHERE COALESCE(currency, 'USD') = 'USD'`
+           FROM client_deposits cd
+           JOIN external_clients ec ON cd.client_id = ec.id
+           WHERE COALESCE(ec.is_demo, 0) = 0 AND COALESCE(cd.currency, 'USD') = 'USD'`
         ),
         db.queryOne<any>(
           `SELECT COALESCE(SUM(total_verified_deposits), 0) AS total_verified_deposits,
@@ -5218,8 +5219,9 @@ export function createWalletRouter(deps: {
                   COALESCE(SUM(reserved_task_budget), 0) AS reserved_task_budget,
                   COALESCE(SUM(spent_task_budget), 0) AS spent_task_budget,
                   COALESCE(SUM(refunded_funds), 0) AS refunded_funds
-           FROM client_funding_accounts
-           WHERE COALESCE(currency, 'USD') = 'USD'`
+           FROM client_funding_accounts cfa
+           JOIN external_clients ec ON cfa.client_id = ec.id
+           WHERE COALESCE(ec.is_demo, 0) = 0 AND COALESCE(cfa.currency, 'USD') = 'USD'`
         ),
         db.queryAll<any>(
           `SELECT id, fund_reference, source_name, allocated_amount, remaining_amount, reserved_amount,
@@ -5277,8 +5279,12 @@ export function createWalletRouter(deps: {
           `SELECT
              COALESCE(SUM(CASE WHEN status = 'CREDITED' THEN commission_amount ELSE 0 END), 0) AS credited_amount,
              COALESCE(SUM(CASE WHEN status = 'REVERSED' THEN commission_amount ELSE 0 END), 0) AS reversed_amount
-           FROM referral_purchase_commissions
-           WHERE COALESCE(commission_currency, 'USD') = 'USD'`
+           FROM referral_purchase_commissions rpc
+           JOIN users referrer ON rpc.referrer_user_id = referrer.id
+           JOIN users referred ON rpc.referred_user_id = referred.id
+           WHERE COALESCE(referrer.is_demo, 0) = 0
+             AND COALESCE(referred.is_demo, 0) = 0
+             AND COALESCE(rpc.commission_currency, 'USD') = 'USD'`
         ),
         db.queryAll<any>(
           `SELECT w.user_id FROM wallets w JOIN users u ON w.user_id = u.id
