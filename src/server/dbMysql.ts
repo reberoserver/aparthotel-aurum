@@ -530,6 +530,13 @@ export class MysqlDatabase {
         relativeParts: ['db', 'migrations', '024_clean_usd_referral_schema.sql'],
         required: true,
       },
+      {
+        order: 25,
+        version: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
+        name: 'v25_wallet_hardening_idempotency_and_reversal_proof',
+        relativeParts: ['db', 'migrations', '025_wallet_hardening_idempotency_and_reversal_proof.sql'],
+        required: true,
+      },
     ];
   }
 

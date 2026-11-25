@@ -1285,18 +1285,61 @@ export const api = {
         | 'FLAG_RECONCILIATION'
         | 'CONFIRM_SETTLEMENT'
         | 'MARK_FAILED'
-        | 'REVERSE_PAYOUT';
+        | 'REVERSE_PAYOUT'
+        | 'SUBMIT_PAYOUT_REVERSAL'
+        | 'VERIFY_PAYOUT_REVERSAL'
+        | 'APPROVE_PAYOUT_REVERSAL'
+        | 'FLAG_REVERSAL_RECONCILIATION'
+        | 'REJECT_PAYOUT_REVERSAL'
+        | 'RESOLVE_REVERSAL_KEEP_COMPLETED';
       notes?: string;
       payoutChannel?: string;
       externalReference?: string;
       evidenceReference?: string;
       reversalReference?: string;
+      reversalExternalReference?: string;
+      reversalEvidenceReference?: string;
+      evidenceVerificationSource?: 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE';
+      evidenceBase64?: string;
+      evidenceFileName?: string;
+      evidenceMimeType?: string;
+      reversalEvidenceBase64?: string;
+      reversalEvidenceFileName?: string;
+      reversalEvidenceMimeType?: string;
     }
   ): Promise<any> {
     return request(`/api/admin/wallets/withdrawals/${encodeURIComponent(id)}/decision`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
+  },
+
+  async fetchWithdrawalReversalEvidenceObjectUrl(
+    withdrawalId: string
+  ): Promise<{ objectUrl: string; mimeType: string }> {
+    const endpoint = `/api/admin/wallets/withdrawals/${encodeURIComponent(withdrawalId)}/reversal-evidence`;
+    const token = getStoredToken();
+    const headers = new Headers();
+    headers.set('X-Aurum-Lang', activeClientLanguage);
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const response = await fetch(endpoint, { headers, credentials: 'same-origin' });
+    if (!response.ok) {
+      let errorMsg = `Failed to load reversal evidence (${response.status})`;
+      try {
+        const errJson = await response.json();
+        if (errJson.error) errorMsg = errJson.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(errorMsg);
+    }
+    const blob = await response.blob();
+    return {
+      objectUrl: URL.createObjectURL(blob),
+      mimeType: response.headers.get('Content-Type') || blob.type || 'application/octet-stream',
+    };
   },
 
   async getAdminWalletDeposits(status?: string): Promise<{ deposits: WalletDepositRequest[] }> {

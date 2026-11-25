@@ -79,6 +79,13 @@ import {
   requireSeparationOfDuties,
   createRbacAdminRouter,
 } from './rbacService.ts';
+import {
+  buildIdempotencyConflictError,
+  claimOrVerifyIdempotencyKeyInTrx,
+  computeCanonicalPayloadHash,
+  resolveRequestIdempotencyKey,
+  timingSafeEqualHex,
+} from './idempotency.ts';
 
 export const apiRouter = express.Router();
 apiRouter.use(express.json({ limit: '5mb' }));
@@ -1697,70 +1704,94 @@ apiRouter.post('/memberships/subscribe', requireAuth, requirePermission('member.
   }
 
   if (paymentMethod === 'WALLET') {
-    const rawIdemHeader = req.headers['idempotency-key'];
-    const rawIdemBody = req.body?.idempotencyKey;
-    const rawIdem = typeof rawIdemBody === 'string'
-      ? rawIdemBody.trim()
-      : typeof rawIdemHeader === 'string'
-        ? rawIdemHeader.trim()
-        : '';
-
-    if (rawIdem.length > 128) {
-      return res.status(400).json({
-        error: 'idempotencyKey must be at most 128 characters.',
-        code: 'INVALID_IDEMPOTENCY_KEY',
+    let resolvedIdemKey: string;
+    try {
+      resolvedIdemKey = resolveRequestIdempotencyKey({
+        headerValue: req.headers['idempotency-key'],
+        bodyValue: req.body?.idempotencyKey,
+        fallbackPrefix: 'WCHK',
+        generateId,
+      });
+    } catch (err: any) {
+      return res.status(err.statusCode || 400).json({
+        error: err.message,
+        code: err.code || 'INVALID_IDEMPOTENCY_KEY',
       });
     }
 
-    const resolvedIdemKey = rawIdem || `WCHK-${generateId('idem')}`;
     const rawBillingDays = Number(plan.billing_period_days);
     const billingPeriodDays = Number.isFinite(rawBillingDays) && rawBillingDays > 0 ? Math.floor(rawBillingDays) : 30;
+    const payloadHash = computeCanonicalPayloadHash({
+      ownerId: String(user.id),
+      operationType: 'MEMBERSHIP_WALLET_CHECKOUT',
+      planId: String(plan.id),
+      planCode: String(plan.code),
+      paymentMethod: 'WALLET',
+      amount: chargeAmountUsdCents,
+      currency: 'USD',
+    });
 
     try {
       const checkoutResult = await serializeUserWalletCheckout(user.id, async () => {
         return db.transaction(async (trx) => {
+          const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: resolvedIdemKey,
+            ownerId: String(user.id),
+            operationType: 'MEMBERSHIP_WALLET_CHECKOUT',
+            amount: chargeAmountUsdCents,
+            currency: 'USD',
+            referenceType: 'MEMBERSHIP_PLAN',
+            referenceId: String(plan.id),
+            payloadHash,
+          });
+
           // 1. Strict idempotency check inside locked transaction
-          if (rawIdem) {
-            const existingMp = await trx.queryOne<any>(
-              `SELECT mp.*, s.plan_id, s.status AS sub_status, s.starts_at, s.expires_at,
-                      p.name AS plan_name, p.code AS plan_code,
-                      wt.transaction_reference AS wallet_transaction_reference
-               FROM membership_payments mp
-               JOIN subscriptions s ON mp.subscription_id = s.id
-               JOIN membership_plans p ON s.plan_id = p.id
-               LEFT JOIN wallet_transactions wt ON mp.wallet_transaction_id = wt.id
-               WHERE mp.idempotency_key = ?
-               LIMIT 1`,
-              [resolvedIdemKey]
-            );
-            if (existingMp) {
-              if (existingMp.user_id !== user.id || existingMp.plan_id !== plan.id) {
-                throw Object.assign(
-                  new Error('Idempotency key conflict: key is already associated with another user or membership plan.'),
-                  { statusCode: 409, code: 'IDEMPOTENCY_KEY_CONFLICT' }
-                );
-              }
-              const latestWallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ? LIMIT 1', [user.id]);
-              return {
-                idempotentReplay: true,
-                subscriptionId: existingMp.subscription_id,
-                paymentId: existingMp.id,
-                planName: existingMp.plan_name || plan.name,
-                planCode: existingMp.plan_code || plan.code,
-                amount: Number(existingMp.amount),
-                currency: existingMp.currency,
-                walletId: existingMp.wallet_id || latestWallet?.id || null,
-                walletTransactionId: existingMp.wallet_transaction_id || null,
-                walletTransactionReference: existingMp.wallet_transaction_reference || existingMp.external_transaction_id || null,
-                availableBalanceAfter: Number(latestWallet?.available_balance || 0),
-                startsAt: existingMp.starts_at,
-                expiresAt: existingMp.expires_at,
-                providerReference: existingMp.provider_reference,
-                referralCommissionProcessed: false,
-                referralCommissionStatus: 'REPLAYED',
-                referralCommissionAmount: 0,
-              };
+          const existingMp = await trx.queryOne<any>(
+            `SELECT mp.*, s.plan_id, s.status AS sub_status, s.starts_at, s.expires_at,
+                    p.name AS plan_name, p.code AS plan_code,
+                    wt.transaction_reference AS wallet_transaction_reference
+             FROM membership_payments mp
+             JOIN subscriptions s ON mp.subscription_id = s.id
+             JOIN membership_plans p ON s.plan_id = p.id
+             LEFT JOIN wallet_transactions wt ON mp.wallet_transaction_id = wt.id
+             WHERE mp.idempotency_key = ?
+             LIMIT 1 FOR UPDATE`,
+            [resolvedIdemKey]
+          );
+          if (!claimed || existingMp) {
+            const ownerMatch = existingMp && String(existingMp.user_id) === String(user.id);
+            const payloadMatch =
+              existingMp &&
+              String(existingMp.plan_id) === String(plan.id) &&
+              String(existingMp.payment_method || '').toUpperCase() === 'WALLET' &&
+              Number(existingMp.amount) === chargeAmountUsdCents &&
+              String(existingMp.currency || '').toUpperCase() === 'USD' &&
+              (!existingMp.idempotency_payload_hash || timingSafeEqualHex(existingMp.idempotency_payload_hash, payloadHash));
+
+            if (!ownerMatch || !payloadMatch) {
+              throw buildIdempotencyConflictError();
             }
+
+            const latestWallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ? LIMIT 1', [user.id]);
+            return {
+              idempotentReplay: true,
+              subscriptionId: existingMp.subscription_id,
+              paymentId: existingMp.id,
+              planName: existingMp.plan_name || plan.name,
+              planCode: existingMp.plan_code || plan.code,
+              amount: Number(existingMp.amount),
+              currency: existingMp.currency,
+              walletId: existingMp.wallet_id || latestWallet?.id || null,
+              walletTransactionId: existingMp.wallet_transaction_id || null,
+              walletTransactionReference: existingMp.wallet_transaction_reference || existingMp.external_transaction_id || null,
+              availableBalanceAfter: Number(latestWallet?.available_balance || 0),
+              startsAt: existingMp.starts_at,
+              expiresAt: existingMp.expires_at,
+              providerReference: existingMp.provider_reference,
+              referralCommissionProcessed: false,
+              referralCommissionStatus: 'REPLAYED',
+              referralCommissionAmount: 0,
+            };
           }
 
           // 2. Lock member wallet FOR UPDATE & verify active status
@@ -1823,11 +1854,11 @@ apiRouter.post('/memberships/subscribe', requireAuth, requirePermission('member.
           await trx.execute(
             `INSERT INTO membership_payments (
                id, subscription_id, user_id, wallet_id, wallet_transaction_id,
-               amount, currency, payment_method, provider_reference, idempotency_key,
+               amount, currency, payment_method, provider_reference, idempotency_key, idempotency_payload_hash,
                external_transaction_id, status, paid_at
              )
-             VALUES (?, ?, ?, ?, NULL, ?, ?, 'WALLET', ?, ?, NULL, 'PENDING', NULL)`,
-            [paymentId, subId, user.id, wallet.id, chargeAmount, walletCurrency, providerRef, resolvedIdemKey]
+             VALUES (?, ?, ?, ?, NULL, ?, ?, 'WALLET', ?, ?, ?, NULL, 'PENDING', NULL)`,
+            [paymentId, subId, user.id, wallet.id, chargeAmount, walletCurrency, providerRef, resolvedIdemKey, payloadHash]
           );
 
           const walletTxRes = await applyWalletTransactionInTrx(trx, {

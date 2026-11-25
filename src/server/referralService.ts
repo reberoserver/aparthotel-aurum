@@ -33,6 +33,13 @@ import {
 } from '../config/market.ts';
 import { requireAnyPermission, requirePermission } from './rbacService.ts';
 import { localizeCampaignRow, resolveRequestLang } from './i18n.ts';
+import {
+  buildIdempotencyConflictError,
+  claimOrVerifyIdempotencyKeyInTrx,
+  computeCanonicalPayloadHash,
+  resolveRequestIdempotencyKey,
+  timingSafeEqualHex,
+} from './idempotency.ts';
 
 export const PURCHASE_COMMISSION_RATE = 0.10;
 export const PURCHASE_COMMISSION_RATE_BPS = 1000;
@@ -448,18 +455,6 @@ export async function applyMarketingBudgetTransactionInTrx(
     });
   }
 
-  const existingTx = await trx.queryOne<any>(
-    'SELECT * FROM referral_marketing_transactions WHERE idempotency_key = ? LIMIT 1',
-    [input.idempotencyKey]
-  );
-  if (existingTx) {
-    const account = await trx.queryOne<any>(
-      'SELECT * FROM referral_marketing_accounts WHERE id = ?',
-      [accountId]
-    );
-    return { idempotentReplay: true, transaction: existingTx, account };
-  }
-
   const account = await trx.queryOne<any>(
     'SELECT * FROM referral_marketing_accounts WHERE id = ? FOR UPDATE',
     [accountId]
@@ -470,6 +465,49 @@ export async function applyMarketingBudgetTransactionInTrx(
 
   const acctCurrency = String(account.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
   assertOperationalCurrency(acctCurrency, 'referral marketing budget account operation');
+
+  const payloadHash = computeCanonicalPayloadHash({
+    ownerId: String(accountId),
+    operationType: `MARKETING_BUDGET:${input.transactionType}`,
+    amount,
+    currency: acctCurrency,
+    referralId: input.referralId || null,
+    rewardId: input.rewardId || null,
+    ...(['BUDGET_ALLOCATION', 'BUDGET_RECLAIM', 'ADMIN_ADJUSTMENT'].includes(input.transactionType) && input.reason
+      ? { reason: String(input.reason) }
+      : {}),
+  });
+
+  const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+    idempotencyKey: input.idempotencyKey,
+    ownerId: String(accountId),
+    operationType: `MARKETING_BUDGET:${input.transactionType}`,
+    amount,
+    currency: acctCurrency,
+    referenceType: input.referralId ? 'REFERRAL' : 'MARKETING_ACCOUNT',
+    referenceId: input.referralId || accountId,
+    payloadHash,
+  });
+
+  const existingTx = await trx.queryOne<any>(
+    'SELECT * FROM referral_marketing_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [input.idempotencyKey]
+  );
+  if (!claimed || existingTx) {
+    if (!existingTx) {
+      throw buildIdempotencyConflictError();
+    }
+    const ownerMatch = String(existingTx.account_id) === String(accountId);
+    const typeMatch = String(existingTx.transaction_type || '').toUpperCase() === String(input.transactionType).toUpperCase();
+    const amountMatch = Number(existingTx.amount) === amount;
+    const currencyMatch = String(existingTx.currency || '').toUpperCase() === acctCurrency;
+    const hashMatch =
+      !existingTx.idempotency_payload_hash || timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
+    if (!ownerMatch || !typeMatch || !amountMatch || !currencyMatch || !hashMatch) {
+      throw buildIdempotencyConflictError();
+    }
+    return { idempotentReplay: true, transaction: existingTx, account };
+  }
   const availBefore = Number(account.available_balance || 0);
   const resBefore = Number(account.reserved_balance || 0);
   let totalAllocated = Number(account.total_allocated || 0);
@@ -595,10 +633,10 @@ export async function applyMarketingBudgetTransactionInTrx(
   await trx.execute(
     `INSERT INTO referral_marketing_transactions (
       id, account_id, transaction_reference, transaction_type, amount, currency,
-      balance_before, balance_after, referral_id, reward_id, idempotency_key,
+      balance_before, balance_after, referral_id, reward_id, idempotency_key, idempotency_payload_hash,
       actor_id, reason, metadata_json, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       txId,
       accountId,
@@ -611,6 +649,7 @@ export async function applyMarketingBudgetTransactionInTrx(
       input.referralId || null,
       input.rewardId || null,
       input.idempotencyKey,
+      payloadHash,
       input.actorId || null,
       input.reason || null,
       JSON.stringify(input.metadata || {}),
@@ -3768,8 +3807,17 @@ export function createReferralRouter(deps: {
       const action = sanitizeText(req.body?.action || 'ALLOCATE', 20).toUpperCase();
       const amountUsdCents = Number(req.body?.amountUsdCents);
       const reason = sanitizeText(req.body?.reason, 500);
-      const idempotencyKey =
-        sanitizeText(req.body?.idempotencyKey, 140) || `MKT-${action}-${Date.now()}-${generateId('k').slice(-6)}`;
+      let idempotencyKey: string;
+      try {
+        idempotencyKey = resolveRequestIdempotencyKey({
+          headerValue: req.headers['idempotency-key'],
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: `MKT-${action}`,
+          generateId,
+        });
+      } catch (err: any) {
+        return res.status(err.statusCode || 400).json({ error: err.message, code: err.code });
+      }
 
       if (req.body?.currency !== undefined && req.body?.currency !== null && String(req.body.currency).trim() !== '') {
         try {

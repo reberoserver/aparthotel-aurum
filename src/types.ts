@@ -836,6 +836,8 @@ export interface WalletWithdrawalRequest {
     | 'PROCESSING'
     | 'RECONCILIATION_REQUIRED'
     | 'COMPLETED'
+    | 'REVERSAL_PENDING'
+    | 'REVERSAL_RECONCILIATION_REQUIRED'
     | 'REJECTED'
     | 'FAILED'
     | 'CANCELLED'
@@ -875,6 +877,23 @@ export interface WalletWithdrawalRequest {
   reversed_at?: string | null;
   reversed_by_email?: string | null;
   reversal_external_reference?: string | null;
+  reversal_status?: string | null;
+  reversal_submitted_by?: string | null;
+  reversal_submitted_at?: string | null;
+  reversal_verified_by?: string | null;
+  reversal_verified_at?: string | null;
+  reversal_verification_notes?: string | null;
+  reversal_evidence_reference?: string | null;
+  reversal_evidence_source?: 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE' | string | null;
+  reversal_evidence_original_name?: string | null;
+  reversal_evidence_mime_type?: string | null;
+  reversal_evidence_size_bytes?: number | null;
+  reversal_evidence_sha256?: string | null;
+  has_reversal_evidence?: boolean;
+  reversal_evidence_url?: string | null;
+  reversal_reconciled_by?: string | null;
+  reversal_reconciled_at?: string | null;
+  reversal_reconciliation_notes?: string | null;
   events?: WalletWithdrawalEvent[];
   created_at: string;
   updated_at?: string;

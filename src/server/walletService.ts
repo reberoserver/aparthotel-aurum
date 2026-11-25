@@ -45,6 +45,14 @@ import {
   requirePermission,
   resolveUserRbacContext,
 } from './rbacService.ts';
+import {
+  buildIdempotencyConflictError,
+  claimOrVerifyIdempotencyKeyInTrx,
+  computeCanonicalPayloadHash,
+  normalizePhoneForIdempotency,
+  resolveRequestIdempotencyKey,
+  timingSafeEqualHex,
+} from './idempotency.ts';
 
 export type WalletTransactionClassification =
   | 'PROMO_CREDIT'
@@ -126,7 +134,7 @@ const ALLOWED_PAYOUT_CHANNELS = new Set([
 ]);
 
 const SYNTHETIC_REF_PATTERN =
-  /^(PESA-WDR-|PESA-PAYOUT-|PESAPAL-WDR-|PESAPAL-PAYOUT-|AUTO-|SIM-|MOCK-|FAKE-|TEST-AUTO-|GENERATED-|PLACEHOLDER)/i;
+  /^(PESA-WDR-|PESA-PAYOUT-|PESAPAL-WDR-|PESAPAL-PAYOUT-|AUTO-|SIM-|MOCK-|FAKE-|TEST-|DUMMY-|GENERATED-|PLACEHOLDER)/i;
 const PLACEHOLDER_REF_LITERALS = new Set([
   'N/A',
   'NA',
@@ -252,6 +260,7 @@ async function recordWithdrawalEvent(
 }
 
 const DEPOSIT_EVIDENCE_ROOT = path.resolve(process.cwd(), 'uploads', 'deposit-evidence');
+const REVERSAL_EVIDENCE_ROOT = path.resolve(process.cwd(), 'uploads', 'reversal-evidence');
 const MAX_DEPOSIT_EVIDENCE_BYTES = 3 * 1024 * 1024; // 3 MB decoded limit
 
 const ALLOWED_DEPOSIT_METHODS: Record<string, { label: string; evidenceRequired: boolean }> = {
@@ -268,6 +277,11 @@ const DEPOSIT_EVIDENCE_MIME_MAP: Record<string, string> = {
   'image/webp': '.webp',
   'application/pdf': '.pdf',
 };
+
+const ALLOWED_REVERSAL_EVIDENCE_SOURCES = new Set([
+  'MANUALLY_VERIFIED_EVIDENCE',
+  'PROVIDER_CONFIRMED_EVIDENCE',
+]);
 
 export function normalizeDepositReference(raw: unknown): { raw: string; normalized: string } {
   const cleaned = normalizeRwfText(raw, 120);
@@ -322,18 +336,25 @@ function verifyEvidenceMagicBytes(buf: Buffer, mime: string): boolean {
   return false;
 }
 
-function validateAndStoreDepositEvidence(params: {
-  evidenceBase64?: unknown;
-  evidenceFileName?: unknown;
-  evidenceMimeType?: unknown;
-}): {
+interface StoredEvidenceFileResult {
   relativeFileName: string;
   absolutePath: string;
   originalName: string;
   mimeType: string;
   sizeBytes: number;
   sha256: string;
-} {
+}
+
+function validateAndStoreEvidenceFile(
+  rootDir: string,
+  filePrefix: string,
+  label: string,
+  params: {
+    evidenceBase64?: unknown;
+    evidenceFileName?: unknown;
+    evidenceMimeType?: unknown;
+  }
+): StoredEvidenceFileResult {
   let rawBase64 = typeof params.evidenceBase64 === 'string' ? params.evidenceBase64.trim() : '';
   let declaredMime = normalizeRwfText(params.evidenceMimeType, 80).toLowerCase();
   if (declaredMime === 'image/jpg') declaredMime = 'image/jpeg';
@@ -346,7 +367,7 @@ function validateAndStoreDepositEvidence(params: {
   }
 
   if (!rawBase64) {
-    throw Object.assign(new Error('Payment evidence file content is required.'), {
+    throw Object.assign(new Error(`${label} file content is required.`), {
       statusCode: 400,
       code: 'EVIDENCE_REQUIRED',
     });
@@ -355,14 +376,14 @@ function validateAndStoreDepositEvidence(params: {
   const ext = DEPOSIT_EVIDENCE_MIME_MAP[declaredMime];
   if (!ext) {
     throw Object.assign(
-      new Error('Unsupported payment evidence file type. Allowed formats: PNG, JPEG, WEBP, or PDF.'),
+      new Error(`Unsupported ${label.toLowerCase()} file type. Allowed formats: PNG, JPEG, WEBP, or PDF.`),
       { statusCode: 400, code: 'INVALID_EVIDENCE_TYPE' }
     );
   }
 
   const cleanB64 = rawBase64.replace(/\s+/g, '');
   if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
-    throw Object.assign(new Error('Invalid base64 encoding for payment evidence.'), {
+    throw Object.assign(new Error(`Invalid base64 encoding for ${label.toLowerCase()}.`), {
       statusCode: 400,
       code: 'INVALID_EVIDENCE_ENCODING',
     });
@@ -371,14 +392,16 @@ function validateAndStoreDepositEvidence(params: {
   const buf = Buffer.from(cleanB64, 'base64');
   if (buf.length < 16 || buf.length > MAX_DEPOSIT_EVIDENCE_BYTES) {
     throw Object.assign(
-      new Error(`Payment evidence size must be between 16 bytes and ${Math.round(MAX_DEPOSIT_EVIDENCE_BYTES / (1024 * 1024))} MB.`),
+      new Error(
+        `${label} size must be between 16 bytes and ${Math.round(MAX_DEPOSIT_EVIDENCE_BYTES / (1024 * 1024))} MB.`
+      ),
       { statusCode: 400, code: 'INVALID_EVIDENCE_SIZE' }
     );
   }
 
   if (!verifyEvidenceMagicBytes(buf, declaredMime)) {
     throw Object.assign(
-      new Error(`Payment evidence binary signature does not match declared MIME type (${declaredMime}).`),
+      new Error(`${label} binary signature does not match declared MIME type (${declaredMime}).`),
       { statusCode: 400, code: 'EVIDENCE_SIGNATURE_MISMATCH' }
     );
   }
@@ -386,12 +409,12 @@ function validateAndStoreDepositEvidence(params: {
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
   const originalName =
     normalizeRwfText(params.evidenceFileName, 160).replace(/[^A-Za-z0-9._-]/g, '_') ||
-    `payment_evidence${ext}`;
-  const storedName = `dep_evid_${crypto.randomUUID()}${ext}`;
+    `${filePrefix}evidence${ext}`;
+  const storedName = `${filePrefix}${crypto.randomUUID()}${ext}`;
 
-  fs.mkdirSync(DEPOSIT_EVIDENCE_ROOT, { recursive: true });
-  const resolved = path.resolve(DEPOSIT_EVIDENCE_ROOT, storedName);
-  if (!resolved.startsWith(DEPOSIT_EVIDENCE_ROOT + path.sep)) {
+  fs.mkdirSync(rootDir, { recursive: true });
+  const resolved = path.resolve(rootDir, storedName);
+  if (!resolved.startsWith(rootDir + path.sep)) {
     throw Object.assign(new Error('Invalid evidence storage path.'), { statusCode: 400 });
   }
   fs.writeFileSync(resolved, buf, { mode: 0o600 });
@@ -406,17 +429,89 @@ function validateAndStoreDepositEvidence(params: {
   };
 }
 
-function deleteDepositEvidenceSafe(relativeFileName: string | null | undefined) {
+function validateAndStoreDepositEvidence(params: {
+  evidenceBase64?: unknown;
+  evidenceFileName?: unknown;
+  evidenceMimeType?: unknown;
+}): StoredEvidenceFileResult {
+  return validateAndStoreEvidenceFile(
+    DEPOSIT_EVIDENCE_ROOT,
+    'dep_evid_',
+    'Payment evidence',
+    params
+  );
+}
+
+function validateAndStoreReversalEvidence(params: {
+  evidenceBase64?: unknown;
+  evidenceFileName?: unknown;
+  evidenceMimeType?: unknown;
+}): StoredEvidenceFileResult {
+  return validateAndStoreEvidenceFile(
+    REVERSAL_EVIDENCE_ROOT,
+    'rev_evid_',
+    'Return-of-funds evidence',
+    params
+  );
+}
+
+function deleteEvidenceFileSafe(rootDir: string, relativeFileName: string | null | undefined) {
   if (!relativeFileName) return;
   try {
     const safeName = path.basename(String(relativeFileName));
-    const resolved = path.resolve(DEPOSIT_EVIDENCE_ROOT, safeName);
-    if (resolved.startsWith(DEPOSIT_EVIDENCE_ROOT + path.sep) && fs.existsSync(resolved)) {
+    const resolved = path.resolve(rootDir, safeName);
+    if (resolved.startsWith(rootDir + path.sep) && fs.existsSync(resolved)) {
       fs.unlinkSync(resolved);
     }
   } catch {
     // non-fatal cleanup
   }
+}
+
+function deleteDepositEvidenceSafe(relativeFileName: string | null | undefined) {
+  deleteEvidenceFileSafe(DEPOSIT_EVIDENCE_ROOT, relativeFileName);
+}
+
+function deleteReversalEvidenceSafe(relativeFileName: string | null | undefined) {
+  deleteEvidenceFileSafe(REVERSAL_EVIDENCE_ROOT, relativeFileName);
+}
+
+function verifyStoredEvidenceIntegrity(params: {
+  rootDir: string;
+  relativeFilePath: string | null | undefined;
+  expectedSha256: string | null | undefined;
+}): { fileBuf: Buffer; safeFileName: string } {
+  if (!params.relativeFilePath) {
+    throw Object.assign(new Error('Supporting evidence document is missing.'), {
+      statusCode: 404,
+      code: 'EVIDENCE_REQUIRED',
+    });
+  }
+  const safeFileName = path.basename(String(params.relativeFilePath));
+  if (safeFileName !== String(params.relativeFilePath).trim()) {
+    throw Object.assign(new Error('Invalid evidence storage reference.'), {
+      statusCode: 409,
+      code: 'EVIDENCE_INTEGRITY_ERROR',
+    });
+  }
+  const resolvedPath = path.resolve(params.rootDir, safeFileName);
+  if (!resolvedPath.startsWith(params.rootDir + path.sep) || !fs.existsSync(resolvedPath)) {
+    throw Object.assign(new Error('Evidence file could not be located on secure storage.'), {
+      statusCode: 404,
+      code: 'EVIDENCE_MISSING',
+    });
+  }
+  const fileBuf = fs.readFileSync(resolvedPath);
+  if (params.expectedSha256) {
+    const actualSha = crypto.createHash('sha256').update(fileBuf).digest('hex');
+    if (!timingSafeEqualHex(actualSha, params.expectedSha256)) {
+      throw Object.assign(new Error('Evidence integrity check failed (SHA-256 mismatch).'), {
+        statusCode: 409,
+        code: 'EVIDENCE_SHA256_MISMATCH',
+      });
+    }
+  }
+  return { fileBuf, safeFileName };
 }
 
 function sanitizeDepositRow(row: any, scope: 'member' | 'admin' = 'member') {
@@ -431,6 +526,20 @@ function sanitizeDepositRow(row: any, scope: 'member' | 'admin' = 'member') {
         ? `/api/admin/wallets/deposits/${row.id}/evidence`
         : `/api/wallet/deposits/${row.id}/evidence`
       : null,
+  };
+}
+
+function sanitizeWithdrawalRow(row: any, scope: 'member' | 'admin' = 'admin') {
+  if (!row) return row;
+  const { reversal_evidence_file_path, ...rest } = row;
+  const hasReversalEvidence = Boolean(reversal_evidence_file_path);
+  return {
+    ...rest,
+    has_reversal_evidence: hasReversalEvidence,
+    reversal_evidence_url:
+      hasReversalEvidence && scope === 'admin'
+        ? `/api/admin/wallets/withdrawals/${row.id}/reversal-evidence`
+        : null,
   };
 }
 
@@ -585,13 +694,12 @@ export async function applyWalletTransactionInTrx(
   trx: IDatabaseExecutor,
   input: ApplyWalletTxInput
 ): Promise<{ idempotentReplay: boolean; transaction: any; wallet: any }> {
-  const existingTx = await trx.queryOne<any>(
-    'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1',
-    [input.idempotencyKey]
-  );
-  if (existingTx) {
-    const wallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [input.userId]);
-    return { idempotentReplay: true, transaction: existingTx, wallet };
+  const idempotencyKey = String(input.idempotencyKey || '').trim();
+  if (!idempotencyKey || idempotencyKey.length > 140) {
+    throw Object.assign(new Error('Valid idempotencyKey (1..140 characters) is required.'), {
+      statusCode: 400,
+      code: 'INVALID_IDEMPOTENCY_KEY',
+    });
   }
 
   const absAmount = assertPositiveIntRwf(input.amount, 'Transaction amount');
@@ -600,7 +708,8 @@ export async function applyWalletTransactionInTrx(
     throw Object.assign(new Error(`Member wallet not found for user '${input.userId}'.`), { statusCode: 404 });
   }
 
-  const walletCurrency = String(wallet.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
+  const walletCurrency =
+    String(wallet.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
   if (input.currency) {
     const requestedCurrency = String(input.currency).trim().toUpperCase();
     if (requestedCurrency && requestedCurrency !== walletCurrency) {
@@ -613,8 +722,102 @@ export async function applyWalletTransactionInTrx(
     }
   }
 
-  const walletStatus = String(wallet.status || 'ACTIVE').toUpperCase();
+  const txCurrency = walletCurrency;
   const bucketTarget = input.bucketTarget || 'AVAILABLE';
+  const normalizedOpType = String(input.transactionType || '').trim().toUpperCase();
+  const normalizedCategory = String(input.transactionCategory || '').trim().toUpperCase();
+  const normalizedStatus = String(input.status || 'COMPLETED').trim().toUpperCase();
+  const normalizedRefType = String(input.referenceType || '').trim().toUpperCase();
+  const normalizedRefId = String(input.referenceId || '').trim();
+  const normalizedFundingSource = String(input.fundingSourceType || '').trim().toUpperCase();
+  const normalizedFundingClass = input.fundingClassification
+    ? String(input.fundingClassification).trim().toUpperCase()
+    : null;
+  const normalizedExtRef = input.externalReference ? String(input.externalReference).trim() : null;
+  const normalizedRevTxId = input.reversedTransactionId ? String(input.reversedTransactionId).trim() : null;
+
+  let effectiveDirection = input.direction;
+  if (bucketTarget === 'RESERVE_HOLD') effectiveDirection = 'DEBIT';
+  else if (bucketTarget === 'RESERVED_RELEASE') effectiveDirection = 'CREDIT';
+  else if (bucketTarget === 'RESERVED_SETTLEMENT') effectiveDirection = 'NEUTRAL';
+  else if (bucketTarget === 'PAID_REVERSAL') effectiveDirection = 'CREDIT';
+
+  const payloadHash = computeCanonicalPayloadHash({
+    ownerId: String(input.userId),
+    operationType: normalizedOpType,
+    transactionCategory: normalizedCategory,
+    direction: effectiveDirection,
+    amount: absAmount,
+    currency: txCurrency,
+    bucketTarget,
+    status: normalizedStatus,
+    referenceType: normalizedRefType,
+    referenceId: normalizedRefId,
+    fundingSourceType: normalizedFundingSource,
+    fundingClassification: normalizedFundingClass,
+    isWithdrawable: input.isWithdrawable === false ? 0 : 1,
+    externalReference: normalizedExtRef,
+    reversedTransactionId: normalizedRevTxId,
+    description: normalizeRwfText(input.description, 500),
+    reason: input.reason ? normalizeRwfText(input.reason, 500) : null,
+    metadata: input.metadata || null,
+  });
+
+  const nowSql = toSqlDateTime();
+  const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+    idempotencyKey,
+    ownerId: String(input.userId),
+    operationType: normalizedOpType,
+    amount: absAmount,
+    currency: txCurrency,
+    referenceType: normalizedRefType,
+    referenceId: normalizedRefId,
+    payloadHash,
+    createdAt: nowSql,
+  });
+
+  if (!claimed) {
+    const existingTx = await trx.queryOne<any>(
+      'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1',
+      [idempotencyKey]
+    );
+    if (!existingTx || String(existingTx.user_id) !== String(input.userId)) {
+      throw buildIdempotencyConflictError();
+    }
+    return { idempotentReplay: true, transaction: existingTx, wallet };
+  }
+
+  // Fallback compatibility check if a pre-V25 wallet_transactions row exists without a central key record
+  const legacyTx = await trx.queryOne<any>(
+    'SELECT * FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+    [idempotencyKey]
+  );
+  if (legacyTx) {
+    const ownerMatches = String(legacyTx.user_id) === String(input.userId);
+    const opMatches = String(legacyTx.transaction_type || '').trim().toUpperCase() === normalizedOpType;
+    const amountMatches = Math.abs(Number(legacyTx.amount || 0)) === absAmount;
+    const currencyMatches = String(legacyTx.currency || 'USD').trim().toUpperCase() === txCurrency;
+    const refTypeMatches = String(legacyTx.reference_type || '').trim().toUpperCase() === normalizedRefType;
+    const refIdMatches = String(legacyTx.reference_id || '').trim() === normalizedRefId;
+    const hashMatches = legacyTx.idempotency_payload_hash
+      ? timingSafeEqualHex(legacyTx.idempotency_payload_hash, payloadHash)
+      : true;
+
+    if (!ownerMatches || !opMatches || !amountMatches || !currencyMatches || !refTypeMatches || !refIdMatches || !hashMatches) {
+      throw buildIdempotencyConflictError();
+    }
+
+    if (!legacyTx.idempotency_payload_hash) {
+      await trx.execute(
+        'UPDATE wallet_transactions SET idempotency_payload_hash = ? WHERE id = ?',
+        [payloadHash, legacyTx.id]
+      );
+      legacyTx.idempotency_payload_hash = payloadHash;
+    }
+    return { idempotentReplay: true, transaction: legacyTx, wallet };
+  }
+
+  const walletStatus = String(wallet.status || 'ACTIVE').toUpperCase();
 
   const blockedWhenFrozen =
     walletStatus === 'FROZEN' &&
@@ -645,7 +848,6 @@ export async function applyWalletTransactionInTrx(
   let reservedAfter = reservedBefore;
   let paidAfter = paidBefore;
   let signedLedgerAmount = absAmount;
-  let effectiveDirection = input.direction;
 
   if (bucketTarget === 'PROMOTIONAL') {
     if (input.direction === 'CREDIT') {
@@ -728,7 +930,6 @@ export async function applyWalletTransactionInTrx(
     });
   }
 
-  const nowSql = toSqlDateTime();
   await trx.execute(
     `UPDATE wallets
      SET available_balance = ?,
@@ -754,17 +955,15 @@ export async function applyWalletTransactionInTrx(
     reservedAfter,
   };
 
-  const txCurrency = String(input.currency || wallet.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() || MARKET_CONFIG.primaryCurrency;
-
   await trx.execute(
     `INSERT INTO wallet_transactions (
       id, transaction_reference, wallet_id, user_id, transaction_type, transaction_category,
       direction, amount, currency, status, balance_before, balance_after,
       reference_type, reference_id, funding_source_type, funding_classification,
       is_withdrawable, actor_id, description, reason, external_reference,
-      reversed_transaction_id, metadata_json, idempotency_key, created_at
+      reversed_transaction_id, metadata_json, idempotency_key, idempotency_payload_hash, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       txId,
       txRef,
@@ -789,7 +988,8 @@ export async function applyWalletTransactionInTrx(
       input.externalReference || null,
       input.reversedTransactionId || null,
       JSON.stringify(enrichedMetadata),
-      input.idempotencyKey,
+      idempotencyKey,
+      payloadHash,
       nowSql,
     ]
   );
@@ -1627,7 +1827,7 @@ export function createWalletRouter(deps: {
         summary: computed.metrics,
         transactions: recentTransactions,
         membershipPayments,
-        withdrawalRequests,
+        withdrawalRequests: withdrawalRequests.map((w: any) => sanitizeWithdrawalRow(w, 'member')),
         depositRequests: depositRequestsRaw.map((d: any) => sanitizeDepositRow(d, 'member')),
         withdrawalEligibility: {
           currency: walletCurrency,
@@ -1752,13 +1952,57 @@ export function createWalletRouter(deps: {
           });
         }
 
-        const idempRaw =
-          (req.headers['idempotency-key'] as string) ||
-          normalizeRwfText(req.body?.idempotencyKey, 120) ||
-          generateId('wdep_idem');
+        const idempRaw = resolveRequestIdempotencyKey({
+          headerValue: req.headers['idempotency-key'],
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: 'wdep_idem',
+          generateId,
+        });
 
-        // Check existing idempotency bindings before requiring evidence for a new request.
-        // The transaction-level check below remains necessary for concurrent submissions.
+        const payloadHash = computeCanonicalPayloadHash({
+          ownerId: String(req.user.id),
+          operationType: 'DEPOSIT_REQUEST',
+          walletId: String(wallet.id),
+          amount,
+          currency: walletCurrency,
+          paymentMethod,
+          externalReferenceNormalized: refCheck.normalized,
+          notes: notes || null,
+        });
+
+        const preExistingKey = await db.queryOne<any>(
+          'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1',
+          [idempRaw]
+        );
+        if (preExistingKey) {
+          const sameOwner = String(preExistingKey.owner_id) === String(req.user.id);
+          const sameOp = String(preExistingKey.operation_type || '').toUpperCase() === 'DEPOSIT_REQUEST';
+          const sameAmt = Number(preExistingKey.amount) === amount;
+          const sameCur = String(preExistingKey.currency || '').toUpperCase() === walletCurrency;
+          const sameHash = timingSafeEqualHex(preExistingKey.payload_hash, payloadHash);
+          if (!sameOwner || !sameOp || !sameAmt || !sameCur || !sameHash) {
+            return res.status(409).json({
+              error: 'Idempotency key conflict: key is already bound to a different owner, operation, or request payload.',
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
+            });
+          }
+          const preExistingByIdemp = await db.queryOne<any>(
+            'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? AND user_id = ? LIMIT 1',
+            [idempRaw, req.user.id]
+          );
+          if (preExistingByIdemp) {
+            const replayWallet = await db.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
+            return res.status(200).json({
+              success: true,
+              idempotentReplay: true,
+              deposit: sanitizeDepositRow(preExistingByIdemp, 'member'),
+              wallet: replayWallet,
+              message: `Deposit request ${preExistingByIdemp.request_reference} submitted for finance review (PENDING_REVIEW).`,
+            });
+          }
+        }
+
+        // Legacy fallback pre-check for rows inserted before Migration 025
         const preExistingByIdemp = await db.queryOne<any>(
           'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? LIMIT 1',
           [idempRaw]
@@ -1768,12 +2012,14 @@ export function createWalletRouter(deps: {
           const sameOwner = String(preExistingByIdemp.user_id) === String(req.user.id);
           const samePayload =
             Number(preExistingByIdemp.amount) === amount &&
+            String(preExistingByIdemp.currency || 'USD').toUpperCase() === walletCurrency &&
             String(preExistingByIdemp.payment_method || '').toUpperCase() === paymentMethod &&
-            String(preExistingByIdemp.external_reference_normalized || '') === refCheck.normalized;
+            String(preExistingByIdemp.external_reference_normalized || '') === refCheck.normalized &&
+            String(preExistingByIdemp.notes || '') === (notes || '');
 
           if (!sameOwner || !samePayload) {
             return res.status(409).json({
-              error: 'Idempotency key is already bound to a different member or deposit request. Use a new key for a new request.',
+              error: 'Idempotency key conflict: key is already bound to a different owner, operation, or request payload.',
               code: 'IDEMPOTENCY_KEY_CONFLICT',
             });
           }
@@ -1810,21 +2056,33 @@ export function createWalletRouter(deps: {
         }
 
         const result = await db.transaction(async (trx) => {
+          const nowSql = toSqlDateTime();
+          const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: idempRaw,
+            ownerId: String(req.user.id),
+            operationType: 'DEPOSIT_REQUEST',
+            amount,
+            currency: walletCurrency,
+            referenceType: 'WALLET_DEPOSIT_REQUEST',
+            referenceId: wallet.id,
+            payloadHash,
+            createdAt: nowSql,
+          });
+
           const existingByIdemp = await trx.queryOne<any>(
-            'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? LIMIT 1',
+            'SELECT * FROM wallet_deposit_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
             [idempRaw]
           );
-          if (existingByIdemp) {
-            const sameOwner = String(existingByIdemp.user_id) === String(req.user.id);
+          if (!claimed || existingByIdemp) {
+            const sameOwner = existingByIdemp && String(existingByIdemp.user_id) === String(req.user.id);
             const samePayload =
+              existingByIdemp &&
               Number(existingByIdemp.amount) === amount &&
+              String(existingByIdemp.currency || 'USD').toUpperCase() === walletCurrency &&
               String(existingByIdemp.payment_method || '').toUpperCase() === paymentMethod &&
               String(existingByIdemp.external_reference_normalized || '') === refCheck.normalized;
             if (!sameOwner || !samePayload) {
-              throw Object.assign(
-                new Error('Idempotency key is already bound to a different member or deposit request. Use a new key for a new request.'),
-                { statusCode: 409, code: 'IDEMPOTENCY_KEY_CONFLICT' }
-              );
+              throw buildIdempotencyConflictError();
             }
             if (storedEvidence) deleteDepositEvidenceSafe(storedEvidence.relativeFileName);
             const curWallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
@@ -1846,16 +2104,15 @@ export function createWalletRouter(deps: {
 
           const depId = generateId('wdep');
           const depRef = generateTxReference('WDEP');
-          const nowSql = toSqlDateTime();
 
           await trx.execute(
             `INSERT INTO wallet_deposit_requests (
               id, request_reference, wallet_id, user_id, amount, currency, payment_method,
               external_reference, external_reference_normalized, evidence_required,
               evidence_file_path, evidence_original_name, evidence_mime_type, evidence_size_bytes, evidence_sha256,
-              notes, status, idempotency_key, created_at, updated_at
+              notes, status, idempotency_key, idempotency_payload_hash, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?)`,
+            VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?, ?)`,
             [
               depId,
               depRef,
@@ -1873,6 +2130,7 @@ export function createWalletRouter(deps: {
               storedEvidence?.sha256 || null,
               notes || null,
               idempRaw,
+              payloadHash,
               nowSql,
               nowSql,
             ]
@@ -2234,7 +2492,7 @@ export function createWalletRouter(deps: {
          ORDER BY created_at DESC`,
         [req.user.id]
       );
-      res.json({ withdrawals: requests });
+      res.json({ withdrawals: requests.map((r: any) => sanitizeWithdrawalRow(r, 'member')) });
     } catch (err: any) {
       res.status(err.statusCode || 500).json({ error: err.message });
     }
@@ -2299,17 +2557,56 @@ export function createWalletRouter(deps: {
           });
         }
 
-        const idempRaw =
-          (req.headers['idempotency-key'] as string) ||
-          normalizeRwfText(req.body?.idempotencyKey, 120) ||
-          generateId('wdr_idem');
+        const idempRaw = resolveRequestIdempotencyKey({
+          headerValue: req.headers['idempotency-key'],
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: 'wdr_idem',
+          generateId,
+        });
+        const normalizedPhone = normalizePhoneForIdempotency(destinationPhone);
+        const payloadHash = computeCanonicalPayloadHash({
+          ownerId: String(req.user.id),
+          operationType: 'WITHDRAWAL_REQUEST',
+          walletId: String(memberWallet.id),
+          amount,
+          currency: walletCurrency,
+          destinationPhone: normalizedPhone,
+        });
 
         const result = await db.transaction(async (trx) => {
+          const nowSql = toSqlDateTime();
+          const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: idempRaw,
+            ownerId: String(req.user.id),
+            operationType: 'WITHDRAWAL_REQUEST',
+            amount,
+            currency: walletCurrency,
+            referenceType: 'WALLET_WITHDRAWAL_REQUEST',
+            referenceId: memberWallet.id,
+            payloadHash,
+            createdAt: nowSql,
+          });
+
           const existingReq = await trx.queryOne<any>(
-            'SELECT * FROM wallet_withdrawal_requests WHERE idempotency_key = ? LIMIT 1',
+            'SELECT * FROM wallet_withdrawal_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
             [idempRaw]
           );
-          if (existingReq) {
+          if (!claimed || existingReq) {
+            const ownerMatch = existingReq && String(existingReq.user_id) === String(req.user.id);
+            const amountMatch = existingReq && Number(existingReq.amount) === amount;
+            const currencyMatch =
+              existingReq &&
+              String(existingReq.currency || MARKET_CONFIG.primaryCurrency).trim().toUpperCase() === walletCurrency;
+            const phoneMatch =
+              existingReq && normalizePhoneForIdempotency(existingReq.destination_phone) === normalizedPhone;
+            const hashMatch = existingReq?.idempotency_payload_hash
+              ? timingSafeEqualHex(existingReq.idempotency_payload_hash, payloadHash)
+              : true;
+
+            if (!ownerMatch || !amountMatch || !currencyMatch || !phoneMatch || !hashMatch) {
+              throw buildIdempotencyConflictError();
+            }
+
             const wallet = await trx.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [req.user.id]);
             return { idempotentReplay: true, withdrawal: existingReq, wallet };
           }
@@ -2343,13 +2640,13 @@ export function createWalletRouter(deps: {
           });
 
           const payoutMethod = 'MANUAL_TREASURY_USD';
-          const nowSql = toSqlDateTime();
           await trx.execute(
             `INSERT INTO wallet_withdrawal_requests (
               id, request_reference, wallet_id, user_id, amount, currency,
-              destination_phone, destination_name, payout_method, status, reserve_tx_id, idempotency_key, created_at, updated_at
+              destination_phone, destination_name, payout_method, status, reserve_tx_id,
+              idempotency_key, idempotency_payload_hash, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
             [
               requestId,
               requestRef,
@@ -2362,6 +2659,7 @@ export function createWalletRouter(deps: {
               payoutMethod,
               txRes.transaction.id,
               idempRaw,
+              payloadHash,
               nowSql,
               nowSql,
             ]
@@ -2401,12 +2699,12 @@ export function createWalletRouter(deps: {
         res.status(result.idempotentReplay ? 200 : 201).json({
           success: true,
           idempotentReplay: result.idempotentReplay,
-          withdrawal: result.withdrawal,
+          withdrawal: sanitizeWithdrawalRow(result.withdrawal, 'member'),
           wallet: result.wallet,
           message: `Withdrawal request ${result.withdrawal.request_reference} reserved cleanly.`,
         });
       } catch (err: any) {
-        res.status(err.statusCode || 500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
       }
     }
   );
@@ -2534,7 +2832,7 @@ export function createWalletRouter(deps: {
             "SELECT COUNT(*) AS count FROM wallet_withdrawal_requests r JOIN users u ON r.user_id = u.id WHERE COALESCE(u.is_demo, 0) = 0 AND COALESCE(r.currency, 'USD') = 'USD' AND r.status IN ('PENDING', 'APPROVED', 'PROCESSING', 'RECONCILIATION_REQUIRED')"
           ),
           db.queryOne<any>(
-            "SELECT COUNT(*) AS count FROM wallet_withdrawal_requests r JOIN users u ON r.user_id = u.id WHERE COALESCE(u.is_demo, 0) = 0 AND COALESCE(r.currency, 'USD') = 'USD' AND r.status = 'RECONCILIATION_REQUIRED'"
+            "SELECT COUNT(*) AS count FROM wallet_withdrawal_requests r JOIN users u ON r.user_id = u.id WHERE COALESCE(u.is_demo, 0) = 0 AND COALESCE(r.currency, 'USD') = 'USD' AND r.status IN ('RECONCILIATION_REQUIRED', 'REVERSAL_RECONCILIATION_REQUIRED')"
           ),
           getWalletGovernanceConfig(),
           db.queryAll<any>(
@@ -2989,7 +3287,10 @@ export function createWalletRouter(deps: {
                 ver_u.email AS verified_by_email,
                 rec_u.email AS reconciled_by_email,
                 rej_u.email AS rejected_by_email,
-                fail_u.email AS failed_by_email
+                fail_u.email AS failed_by_email,
+                rev_sub_u.email AS reversal_submitted_by_email,
+                rev_ver_u.email AS reversal_verified_by_email,
+                rev_rec_u.email AS reversal_reconciled_by_email
          FROM wallet_withdrawal_requests r
          JOIN users u ON r.user_id = u.id
          JOIN wallets w ON r.wallet_id = w.id
@@ -3000,13 +3301,17 @@ export function createWalletRouter(deps: {
          LEFT JOIN users rec_u ON r.reconciled_by = rec_u.id
          LEFT JOIN users rej_u ON r.rejected_by = rej_u.id
          LEFT JOIN users fail_u ON r.failed_by = fail_u.id
+         LEFT JOIN users rev_sub_u ON r.reversal_submitted_by = rev_sub_u.id
+         LEFT JOIN users rev_ver_u ON r.reversal_verified_by = rev_ver_u.id
+         LEFT JOIN users rev_rec_u ON r.reversal_reconciled_by = rev_rec_u.id
          ${whereSql}
          ORDER BY r.created_at DESC`,
         params
       );
 
-      if (withdrawals.length > 0) {
-        const ids = withdrawals.map((w: any) => w.id);
+      let sanitizedWithdrawals = withdrawals.map((w: any) => sanitizeWithdrawalRow(w, 'admin'));
+      if (sanitizedWithdrawals.length > 0) {
+        const ids = sanitizedWithdrawals.map((w: any) => w.id);
         const placeholders = ids.map(() => '?').join(',');
         const events = await db.queryAll<any>(
           `SELECT e.*, act.email AS actor_email
@@ -3022,12 +3327,10 @@ export function createWalletRouter(deps: {
           arr.push(ev);
           byWdr.set(ev.withdrawal_id, arr);
         }
-        for (const w of withdrawals) {
-          w.events = byWdr.get(w.id) || [];
-        }
+        sanitizedWithdrawals = sanitizedWithdrawals.map((w: any) => ({ ...w, events: byWdr.get(w.id) || [] }));
       }
 
-      res.json({ withdrawals, payoutCapability: pesapalAdapter.getStatusInfo() });
+      res.json({ withdrawals: sanitizedWithdrawals, payoutCapability: pesapalAdapter.getStatusInfo() });
     } catch (err: any) {
       res.status(err.statusCode || 500).json({ error: err.message });
     }
@@ -3047,15 +3350,48 @@ export function createWalletRouter(deps: {
          ORDER BY e.created_at ASC, e.id ASC`,
         [req.params.id]
       );
-      res.json({ withdrawal, events });
+      res.json({ withdrawal: sanitizeWithdrawalRow(withdrawal, 'admin'), events });
     } catch (err: any) {
       res.status(err.statusCode || 500).json({ error: err.message });
     }
   });
 
+  router.get(
+    '/admin/wallets/withdrawals/:id/reversal-evidence',
+    requireAnyPermission(['wallets.view', 'payouts.view', 'finance.view', 'finance.reconcile']),
+    async (req: any, res: Response) => {
+      try {
+        const wdr = await db.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [req.params.id]);
+        if (!wdr || !wdr.reversal_evidence_file_path) {
+          return res.status(404).json({ error: 'Return-of-funds evidence document not found for this withdrawal.' });
+        }
+
+        const { fileBuf, safeFileName } = verifyStoredEvidenceIntegrity({
+          rootDir: REVERSAL_EVIDENCE_ROOT,
+          relativeFilePath: wdr.reversal_evidence_file_path,
+          expectedSha256: wdr.reversal_evidence_sha256,
+        });
+
+        await logAudit(req.user.id, 'ADMIN_REVERSAL_EVIDENCE_ACCESSED', 'WITHDRAWAL_REQUEST', wdr.id, {
+          withdrawalReference: wdr.request_reference,
+          evidenceSha256: wdr.reversal_evidence_sha256 || null,
+        }).catch(() => {});
+
+        const safeOrigName = String(wdr.reversal_evidence_original_name || safeFileName).replace(/[^A-Za-z0-9._-]/g, '_');
+        res.setHeader('Content-Type', wdr.reversal_evidence_mime_type || 'application/octet-stream');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Content-Disposition', `inline; filename="${safeOrigName}"`);
+        return res.status(200).send(fileBuf);
+      } catch (err: any) {
+        res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+      }
+    }
+  );
+
   router.post(
     '/admin/wallets/withdrawals/:id/decision',
-    requireAnyPermission(['payouts.approve', 'payouts.reject', 'payouts.execute', 'finance.reconcile']),
+    requireAnyPermission(['payouts.approve', 'payouts.reject', 'payouts.execute', 'finance.reconcile', 'wallets.approve']),
     sensitiveRateLimiter,
     async (req: any, res: Response) => {
       if (req.user?.isDemo) {
@@ -3063,6 +3399,7 @@ export function createWalletRouter(deps: {
       }
       const rawAction = String(req.body?.action || '').trim().toUpperCase();
       const notes = normalizeRwfText(req.body?.notes || req.body?.reason, 500);
+      let storedReversalEvidence: StoredEvidenceFileResult | null = null;
 
       try {
         if (rawAction === 'EXECUTE') {
@@ -3074,6 +3411,12 @@ export function createWalletRouter(deps: {
           );
         }
 
+        const isReversalSubmitAction = rawAction === 'SUBMIT_PAYOUT_REVERSAL' || rawAction === 'REVERSE_PAYOUT';
+        const isReversalVerifyAction = rawAction === 'VERIFY_PAYOUT_REVERSAL' || rawAction === 'APPROVE_PAYOUT_REVERSAL';
+        const isReversalFlagReconAction =
+          rawAction === 'FLAG_REVERSAL_RECONCILIATION' || rawAction === 'REJECT_PAYOUT_REVERSAL';
+        const isReversalKeepCompletedAction = rawAction === 'RESOLVE_REVERSAL_KEEP_COMPLETED';
+
         if (
           ![
             'APPROVE',
@@ -3083,37 +3426,56 @@ export function createWalletRouter(deps: {
             'CONFIRM_SETTLEMENT',
             'MARK_FAILED',
             'REVERSE_PAYOUT',
+            'SUBMIT_PAYOUT_REVERSAL',
+            'VERIFY_PAYOUT_REVERSAL',
+            'APPROVE_PAYOUT_REVERSAL',
+            'FLAG_REVERSAL_RECONCILIATION',
+            'REJECT_PAYOUT_REVERSAL',
+            'RESOLVE_REVERSAL_KEEP_COMPLETED',
           ].includes(rawAction)
         ) {
           throw Object.assign(
             new Error(
-              "Action must be 'APPROVE', 'REJECT', 'START_PROCESSING', 'FLAG_RECONCILIATION', 'CONFIRM_SETTLEMENT', 'MARK_FAILED', or 'REVERSE_PAYOUT'."
+              "Action must be 'APPROVE', 'REJECT', 'START_PROCESSING', 'FLAG_RECONCILIATION', 'CONFIRM_SETTLEMENT', 'MARK_FAILED', 'SUBMIT_PAYOUT_REVERSAL', 'VERIFY_PAYOUT_REVERSAL', 'FLAG_REVERSAL_RECONCILIATION', 'REJECT_PAYOUT_REVERSAL', or 'RESOLVE_REVERSAL_KEEP_COMPLETED'."
             ),
             { statusCode: 400 }
           );
         }
 
-        const actionPermissionMap: Record<string, string> = {
-          APPROVE: 'payouts.approve',
-          CONFIRM_SETTLEMENT: 'payouts.approve',
-          REJECT: 'payouts.reject',
-          MARK_FAILED: 'payouts.reject',
-          START_PROCESSING: 'payouts.execute',
-          FLAG_RECONCILIATION: 'finance.reconcile',
-          REVERSE_PAYOUT: 'finance.reconcile',
+        const rbacCtx = await resolveUserRbacContext(req.user.id);
+        const checkPermDenied = async (requiredPerm: string) => {
+          await logAudit(req.user.id, 'RBAC_ACCESS_DENIED', 'WITHDRAWAL_DECISION', req.params.id, {
+            action: rawAction,
+            requiredPermission: requiredPerm,
+          }).catch(() => {});
+          return res.status(403).json({
+            error: `Forbidden. Action '${rawAction}' requires permission '${requiredPerm}'.`,
+            code: 'RBAC_PERMISSION_DENIED',
+          });
         };
-        const requiredActionPerm = actionPermissionMap[rawAction];
-        if (requiredActionPerm) {
-          const rbacCtx = await resolveUserRbacContext(req.user.id);
-          if (!rbacCtx.permissionSet.has(requiredActionPerm)) {
-            await logAudit(req.user.id, 'RBAC_ACCESS_DENIED', 'WITHDRAWAL_DECISION', req.params.id, {
-              action: rawAction,
-              requiredPermission: requiredActionPerm,
-            }).catch(() => {});
-            return res.status(403).json({
-              error: `Forbidden. Action '${rawAction}' requires permission '${requiredActionPerm}'.`,
-              code: 'RBAC_PERMISSION_DENIED',
-            });
+
+        if (isReversalVerifyAction || rawAction === 'REJECT_PAYOUT_REVERSAL' || isReversalKeepCompletedAction) {
+          if (!rbacCtx.permissionSet.has('finance.reconcile')) {
+            return checkPermDenied('finance.reconcile');
+          }
+          if (!rbacCtx.permissionSet.has('wallets.approve') && !rbacCtx.permissionSet.has('payouts.approve')) {
+            return checkPermDenied('wallets.approve or payouts.approve');
+          }
+        } else {
+          const actionPermissionMap: Record<string, string> = {
+            APPROVE: 'payouts.approve',
+            CONFIRM_SETTLEMENT: 'payouts.approve',
+            REJECT: 'payouts.reject',
+            MARK_FAILED: 'payouts.reject',
+            START_PROCESSING: 'payouts.execute',
+            FLAG_RECONCILIATION: 'finance.reconcile',
+            REVERSE_PAYOUT: 'finance.reconcile',
+            SUBMIT_PAYOUT_REVERSAL: 'finance.reconcile',
+            FLAG_REVERSAL_RECONCILIATION: 'finance.reconcile',
+          };
+          const requiredActionPerm = actionPermissionMap[rawAction];
+          if (requiredActionPerm && !rbacCtx.permissionSet.has(requiredActionPerm)) {
+            return checkPermDenied(requiredActionPerm);
           }
         }
 
@@ -3129,14 +3491,73 @@ export function createWalletRouter(deps: {
             { statusCode: 400 }
           );
         }
-        if (rawAction === 'REVERSE_PAYOUT' && notes.length < 8) {
+        if (
+          (isReversalSubmitAction ||
+            isReversalVerifyAction ||
+            isReversalFlagReconAction ||
+            isReversalKeepCompletedAction) &&
+          notes.length < 8
+        ) {
           throw Object.assign(
-            new Error('Reversing a completed payout requires a detailed reconciliation reason (minimum 8 characters).'),
+            new Error('Completed payout reversal workflow actions require detailed audit/reconciliation notes (minimum 8 characters).'),
             { statusCode: 400 }
           );
         }
 
         const governance = await getWalletGovernanceConfig();
+
+        let reversalSubmitPayload: {
+          reversalExtRef: string;
+          evidenceRef: string;
+          evidenceSource: string;
+        } | null = null;
+
+        if (isReversalSubmitAction) {
+          const reversalExtRef = normalizeDepositReference(
+            req.body?.reversalReference || req.body?.reversalExternalReference
+          ).raw;
+          const evidenceRef = normalizeRwfText(
+            req.body?.evidenceReference || req.body?.reversalEvidenceReference,
+            120
+          );
+          if (!evidenceRef || evidenceRef.length < 5) {
+            throw Object.assign(
+              new Error('Return-of-funds supporting evidence reference (minimum 5 characters) is required.'),
+              { statusCode: 400, code: 'EVIDENCE_REFERENCE_REQUIRED' }
+            );
+          }
+          if (SYNTHETIC_REF_PATTERN.test(evidenceRef) || PLACEHOLDER_REF_LITERALS.has(evidenceRef.toUpperCase())) {
+            throw Object.assign(
+              new Error(`Rejected invalid or placeholder evidence reference '${evidenceRef}'.`),
+              { statusCode: 400, code: 'INVALID_EVIDENCE_REFERENCE' }
+            );
+          }
+
+          const rawEvidenceSource = normalizeRwfText(
+            req.body?.evidenceVerificationSource || req.body?.reversalEvidenceSource,
+            48
+          ).toUpperCase();
+          if (!ALLOWED_REVERSAL_EVIDENCE_SOURCES.has(rawEvidenceSource)) {
+            throw Object.assign(
+              new Error(
+                "Valid evidenceVerificationSource ('MANUALLY_VERIFIED_EVIDENCE' or 'PROVIDER_CONFIRMED_EVIDENCE') is required. AURUM has no automated bank or provider reversal API."
+              ),
+              { statusCode: 400, code: 'INVALID_EVIDENCE_SOURCE' }
+            );
+          }
+
+          storedReversalEvidence = validateAndStoreReversalEvidence({
+            evidenceBase64: req.body?.reversalEvidenceBase64 || req.body?.evidenceBase64,
+            evidenceFileName: req.body?.reversalEvidenceFileName || req.body?.evidenceFileName,
+            evidenceMimeType: req.body?.reversalEvidenceMimeType || req.body?.evidenceMimeType,
+          });
+
+          reversalSubmitPayload = {
+            reversalExtRef,
+            evidenceRef,
+            evidenceSource: rawEvidenceSource,
+          };
+        }
 
         const result = await db.transaction(async (trx) => {
           const wdr = await trx.queryOne<any>(
@@ -3685,17 +4106,22 @@ export function createWalletRouter(deps: {
                 `Withdrawal ${wdr.request_reference} could not be settled (${notes}). Your reserved funds have been fully restored to your available balance.`,
               ]
             );
-          } else {
-            // REVERSE_PAYOUT -> allowed ONLY on COMPLETED withdrawals when funds returned / bounced post-settlement
-            if (fromStatus !== 'COMPLETED') {
+          } else if (isReversalSubmitAction) {
+            if (!['COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED'].includes(fromStatus)) {
               throw Object.assign(
-                new Error(`Cannot reverse payout from '${fromStatus}' status. Only COMPLETED payouts can be reversed.`),
-                { statusCode: 409 }
+                new Error(
+                  fromStatus === 'REVERSED'
+                    ? 'Completed payout has already been reversed. Duplicate reversal blocked.'
+                    : fromStatus === 'REVERSAL_PENDING'
+                      ? 'A payout reversal submission is already pending independent secondary verification.'
+                      : `Cannot submit payout reversal from '${fromStatus}' status. Only COMPLETED or REVERSAL_RECONCILIATION_REQUIRED payouts may enter reversal verification.`
+                ),
+                { statusCode: 409, code: fromStatus === 'REVERSED' ? 'ALREADY_REVERSED' : 'INVALID_WITHDRAWAL_STATUS' }
               );
             }
             if (!wdr.disburse_tx_id) {
               throw Object.assign(
-                new Error('Cannot reverse payout without a recorded disbursement transaction.'),
+                new Error('Cannot reverse payout without a recorded original disbursement transaction.'),
                 { statusCode: 409 }
               );
             }
@@ -3703,6 +4129,32 @@ export function createWalletRouter(deps: {
               throw Object.assign(
                 new Error('Completed payout has already been reversed. Duplicate reversal blocked.'),
                 { statusCode: 409 }
+              );
+            }
+            const origDisbTx = await trx.queryOne<any>(
+              'SELECT id, user_id, transaction_type, status, amount, currency FROM wallet_transactions WHERE id = ? LIMIT 1',
+              [wdr.disburse_tx_id]
+            );
+            if (
+              !origDisbTx ||
+              String(origDisbTx.user_id) !== String(wdr.user_id) ||
+              String(origDisbTx.transaction_type || '').toUpperCase() !== 'PAYOUT_DISBURSED' ||
+              String(origDisbTx.status || '').toUpperCase() !== 'COMPLETED' ||
+              Math.abs(Number(origDisbTx.amount || 0)) !== Number(wdr.amount)
+            ) {
+              throw Object.assign(
+                new Error('Original completed disbursement transaction could not be verified for this payout.'),
+                { statusCode: 409, code: 'MISSING_ORIGINAL_DISBURSEMENT' }
+              );
+            }
+            const existingRevLedgerTx = await trx.queryOne<any>(
+              'SELECT id FROM wallet_transactions WHERE reversed_transaction_id = ? LIMIT 1',
+              [wdr.disburse_tx_id]
+            );
+            if (existingRevLedgerTx) {
+              throw Object.assign(
+                new Error('A reversal ledger transaction already exists for this disbursement.'),
+                { statusCode: 409, code: 'ALREADY_REVERSED' }
               );
             }
             if (!isOperationalCurrency(wdrCurrency) || !isOperationalCurrency(walletCurrency)) {
@@ -3714,15 +4166,198 @@ export function createWalletRouter(deps: {
             if (governance.withdrawalRequiresDualControl && wdr.verified_by === req.user.id) {
               throw Object.assign(
                 new Error(
-                  'Dual-Control Policy Violation: Payout reversal must be authorized by an administrator other than the verifier who confirmed settlement.'
+                  'Dual-Control Policy Violation: Payout reversal cannot be submitted by the administrator who verified settlement.'
                 ),
                 { statusCode: 403 }
               );
             }
+            if (!reversalSubmitPayload || !storedReversalEvidence) {
+              throw Object.assign(new Error('Return-of-funds reference and uploaded evidence are required.'), {
+                statusCode: 400,
+              });
+            }
+            if (
+              wdr.external_reference &&
+              reversalSubmitPayload.reversalExtRef.toUpperCase() === String(wdr.external_reference).trim().toUpperCase()
+            ) {
+              throw Object.assign(
+                new Error('Return-of-funds reference must be distinct from the original outbound payout external reference.'),
+                { statusCode: 400, code: 'INVALID_REVERSAL_REFERENCE' }
+              );
+            }
 
-            const reversalExtRef = normalizeDepositReference(
-              req.body?.reversalReference || req.body?.externalReference
-            ).raw;
+            const dupRevRef = await trx.queryOne<any>(
+              `SELECT id, request_reference
+               FROM wallet_withdrawal_requests
+               WHERE UPPER(TRIM(COALESCE(reversal_external_reference, ''))) = UPPER(?)
+                 AND id <> ?
+               LIMIT 1`,
+              [reversalSubmitPayload.reversalExtRef, wdr.id]
+            );
+            if (dupRevRef) {
+              throw Object.assign(
+                new Error(
+                  `Duplicate return-of-funds reference '${reversalSubmitPayload.reversalExtRef}' is already attached to withdrawal ${dupRevRef.request_reference}.`
+                ),
+                { statusCode: 409, code: 'DUPLICATE_REVERSAL_REFERENCE' }
+              );
+            }
+
+            const prevEvidencePath = wdr.reversal_evidence_file_path;
+            const updSub = await trx.execute(
+              `UPDATE wallet_withdrawal_requests
+               SET status = 'REVERSAL_PENDING',
+                   reversal_status = 'PENDING_VERIFICATION',
+                   reversal_external_reference = ?,
+                   reversal_reason = ?,
+                   reversal_submitted_by = ?,
+                   reversal_submitted_at = ?,
+                   reversal_evidence_reference = ?,
+                   reversal_evidence_source = ?,
+                   reversal_evidence_file_path = ?,
+                   reversal_evidence_original_name = ?,
+                   reversal_evidence_mime_type = ?,
+                   reversal_evidence_size_bytes = ?,
+                   reversal_evidence_sha256 = ?,
+                   updated_at = ?
+               WHERE id = ? AND status IN ('COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED') AND reversed_payout_tx_id IS NULL`,
+              [
+                reversalSubmitPayload.reversalExtRef,
+                notes,
+                req.user.id,
+                nowSql,
+                reversalSubmitPayload.evidenceRef,
+                reversalSubmitPayload.evidenceSource,
+                storedReversalEvidence.relativeFileName,
+                storedReversalEvidence.originalName,
+                storedReversalEvidence.mimeType,
+                storedReversalEvidence.sizeBytes,
+                storedReversalEvidence.sha256,
+                nowSql,
+                wdr.id,
+              ]
+            );
+            if (updSub.changes !== 1) {
+              throw Object.assign(new Error('Concurrent payout reversal submission conflict detected.'), {
+                statusCode: 409,
+              });
+            }
+
+            await recordWithdrawalEvent(trx, {
+              withdrawalId: wdr.id,
+              userId: wdr.user_id,
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              fromStatus,
+              toStatus: 'REVERSAL_PENDING',
+              actorId: req.user.id,
+              payoutChannel: wdr.payout_channel || null,
+              externalReference: reversalSubmitPayload.reversalExtRef,
+              evidenceReference: reversalSubmitPayload.evidenceRef,
+              notes,
+              metadata: {
+                requestedAction: rawAction,
+                evidenceVerificationSource: reversalSubmitPayload.evidenceSource,
+                evidenceSha256: storedReversalEvidence.sha256,
+                originalDisburseTxId: wdr.disburse_tx_id,
+                originalExternalReference: wdr.external_reference || null,
+                requiresSecondAdminVerification: true,
+              },
+            });
+
+            if (prevEvidencePath && prevEvidencePath !== storedReversalEvidence.relativeFileName) {
+              deleteReversalEvidenceSafe(prevEvidencePath);
+            }
+          } else if (isReversalVerifyAction) {
+            if (fromStatus !== 'REVERSAL_PENDING') {
+              throw Object.assign(
+                new Error(
+                  fromStatus === 'REVERSED'
+                    ? 'Completed payout has already been reversed. Duplicate reversal blocked.'
+                    : `Cannot verify payout reversal from '${fromStatus}' status. Reversal proof must first be submitted (REVERSAL_PENDING).`
+                ),
+                { statusCode: 409, code: fromStatus === 'REVERSED' ? 'ALREADY_REVERSED' : 'INVALID_WITHDRAWAL_STATUS' }
+              );
+            }
+            if (!wdr.reversal_submitted_by) {
+              throw Object.assign(
+                new Error('Cannot verify payout reversal without a recorded submitter.'),
+                { statusCode: 409 }
+              );
+            }
+            if (wdr.reversal_submitted_by === req.user.id) {
+              throw Object.assign(
+                new Error(
+                  'Dual-Control Policy Violation: The same administrator cannot both submit and independently verify a completed payout reversal.'
+                ),
+                { statusCode: 403, code: 'DUAL_CONTROL_VIOLATION' }
+              );
+            }
+            if (!wdr.disburse_tx_id) {
+              throw Object.assign(
+                new Error('Cannot verify payout reversal without a recorded original disbursement transaction.'),
+                { statusCode: 409 }
+              );
+            }
+            if (wdr.reversed_payout_tx_id || wdr.reversal_tx_id) {
+              throw Object.assign(
+                new Error('Completed payout has already been reversed. Duplicate reversal blocked.'),
+                { statusCode: 409 }
+              );
+            }
+            const origDisbTx = await trx.queryOne<any>(
+              'SELECT id, user_id, transaction_type, status, amount, currency FROM wallet_transactions WHERE id = ? LIMIT 1',
+              [wdr.disburse_tx_id]
+            );
+            if (
+              !origDisbTx ||
+              String(origDisbTx.user_id) !== String(wdr.user_id) ||
+              String(origDisbTx.transaction_type || '').toUpperCase() !== 'PAYOUT_DISBURSED' ||
+              String(origDisbTx.status || '').toUpperCase() !== 'COMPLETED' ||
+              Math.abs(Number(origDisbTx.amount || 0)) !== Number(wdr.amount)
+            ) {
+              throw Object.assign(
+                new Error('Original completed disbursement transaction could not be verified.'),
+                { statusCode: 409, code: 'MISSING_ORIGINAL_DISBURSEMENT' }
+              );
+            }
+            const existingRevLedgerTx = await trx.queryOne<any>(
+              'SELECT id FROM wallet_transactions WHERE reversed_transaction_id = ? LIMIT 1',
+              [wdr.disburse_tx_id]
+            );
+            if (existingRevLedgerTx) {
+              throw Object.assign(
+                new Error('A reversal ledger transaction already exists for this disbursement.'),
+                { statusCode: 409, code: 'ALREADY_REVERSED' }
+              );
+            }
+            if (!isOperationalCurrency(wdrCurrency) || !isOperationalCurrency(walletCurrency)) {
+              throw Object.assign(
+                new Error(`Legacy non-USD payout (${wdrCurrency}/${walletCurrency}) cannot be reversed operationally.`),
+                { statusCode: 409, code: 'LEGACY_CURRENCY_MIGRATION_REQUIRED' }
+              );
+            }
+            if (
+              !wdr.reversal_external_reference ||
+              !wdr.reversal_evidence_reference ||
+              !ALLOWED_REVERSAL_EVIDENCE_SOURCES.has(String(wdr.reversal_evidence_source || '').toUpperCase())
+            ) {
+              throw Object.assign(
+                new Error('Reversal lacks required return reference, evidence reference, or evidence source classification.'),
+                { statusCode: 409, code: 'EVIDENCE_REQUIRED' }
+              );
+            }
+
+            verifyStoredEvidenceIntegrity({
+              rootDir: REVERSAL_EVIDENCE_ROOT,
+              relativeFilePath: wdr.reversal_evidence_file_path,
+              expectedSha256: wdr.reversal_evidence_sha256,
+            });
+
+            const walletStatusBeforeReversal = String(wallet.status || 'ACTIVE').toUpperCase();
+            const frozenWalletCreditPolicy =
+              walletStatusBeforeReversal === 'FROZEN'
+                ? 'CREDIT_ALLOWED_WALLET_REMAINS_FROZEN'
+                : 'ACTIVE_WALLET_CREDITED';
 
             const revRes = await applyWalletTransactionInTrx(trx, {
               userId: wdr.user_id,
@@ -3738,57 +4373,77 @@ export function createWalletRouter(deps: {
               fundingSourceType: wdr.payout_channel || 'MANUAL_TREASURY_USD',
               isWithdrawable: true,
               actorId: req.user.id,
-              description: `Completed payout ${wdr.request_reference} reversed (${notes}). Credited back to available balance.`,
+              description: `Dual-verified payout reversal for ${wdr.request_reference} (${wdr.reversal_reason || notes}). Credited back to available balance.`,
               reason: notes,
-              externalReference: reversalExtRef,
+              externalReference: wdr.reversal_external_reference,
               reversedTransactionId: wdr.disburse_tx_id,
               metadata: {
                 originalDisburseTxId: wdr.disburse_tx_id,
                 originalExternalReference: wdr.external_reference || null,
-                reversalExternalReference: reversalExtRef,
-                reversedBy: req.user.id,
+                reversalExternalReference: wdr.reversal_external_reference,
+                reversalEvidenceReference: wdr.reversal_evidence_reference,
+                evidenceVerificationSource: wdr.reversal_evidence_source,
+                reversalEvidenceSha256: wdr.reversal_evidence_sha256,
+                reversalSubmittedBy: wdr.reversal_submitted_by,
+                reversalVerifiedBy: req.user.id,
+                walletStatusAtReversal: walletStatusBeforeReversal,
+                frozenWalletCreditPolicy,
               },
               idempotencyKey: `WDR-PAYOUT-REV-${wdr.id}`,
               allowOnFrozenWallet: true,
             });
 
-            await trx.execute(
+            const updRev = await trx.execute(
               `UPDATE wallet_withdrawal_requests
                SET status = 'REVERSED',
+                   reversal_status = 'VERIFIED',
                    reversed_payout_tx_id = ?,
-                   reversal_reason = ?,
                    reversed_by = ?,
                    reversed_at = ?,
-                   reversal_external_reference = ?,
+                   reversal_verified_by = ?,
+                   reversal_verified_at = ?,
+                   reversal_verification_notes = ?,
                    failure_reason = ?,
                    updated_at = ?
-               WHERE id = ? AND status = 'COMPLETED'`,
+               WHERE id = ? AND status = 'REVERSAL_PENDING' AND reversed_payout_tx_id IS NULL`,
               [
                 revRes.transaction.id,
-                notes,
                 req.user.id,
                 nowSql,
-                reversalExtRef,
-                `Payout reversed: ${notes}`,
+                req.user.id,
+                nowSql,
+                notes,
+                `Payout reversed (dual-verified): ${wdr.reversal_reason || notes}`,
                 nowSql,
                 wdr.id,
               ]
             );
+            if (updRev.changes !== 1) {
+              throw Object.assign(
+                new Error('Concurrent payout reversal verification conflict detected. Duplicate credit prevented.'),
+                { statusCode: 409 }
+              );
+            }
 
             await recordWithdrawalEvent(trx, {
               withdrawalId: wdr.id,
               userId: wdr.user_id,
-              action: 'REVERSE_PAYOUT',
+              action: 'VERIFY_PAYOUT_REVERSAL',
               fromStatus,
               toStatus: 'REVERSED',
               actorId: req.user.id,
               payoutChannel: wdr.payout_channel || null,
-              externalReference: reversalExtRef,
-              evidenceReference: wdr.evidence_reference || null,
+              externalReference: wdr.reversal_external_reference,
+              evidenceReference: wdr.reversal_evidence_reference,
               notes,
               metadata: {
                 reversedPayoutTxId: revRes.transaction.id,
                 originalDisburseTxId: wdr.disburse_tx_id,
+                reversalSubmittedBy: wdr.reversal_submitted_by,
+                reversalVerifiedBy: req.user.id,
+                evidenceVerificationSource: wdr.reversal_evidence_source,
+                reversalEvidenceSha256: wdr.reversal_evidence_sha256,
+                frozenWalletCreditPolicy,
               },
             });
 
@@ -3799,9 +4454,104 @@ export function createWalletRouter(deps: {
                 generateId('notif'),
                 wdr.user_id,
                 `Payout Reversed — Funds Returned (${formatCurrency(Number(wdr.amount), wdrCurrency)})`,
-                `Completed withdrawal ${wdr.request_reference} was reversed (${notes}). ${formatCurrency(Number(wdr.amount), wdrCurrency)} has been credited back to your available wallet balance (Ref: ${reversalExtRef}).`,
+                `Completed withdrawal ${wdr.request_reference} was independently verified as returned (${wdr.reversal_reason || notes}). ${formatCurrency(Number(wdr.amount), wdrCurrency)} has been credited back to your available wallet balance (Return Ref: ${wdr.reversal_external_reference}).`,
               ]
             );
+          } else if (isReversalFlagReconAction) {
+            if (!['COMPLETED', 'REVERSAL_PENDING'].includes(fromStatus)) {
+              throw Object.assign(
+                new Error(
+                  `Cannot escalate payout reversal to reconciliation from '${fromStatus}'. Only COMPLETED or REVERSAL_PENDING withdrawals apply.`
+                ),
+                { statusCode: 409 }
+              );
+            }
+            if (rawAction === 'REJECT_PAYOUT_REVERSAL' && fromStatus !== 'REVERSAL_PENDING') {
+              throw Object.assign(
+                new Error("Action 'REJECT_PAYOUT_REVERSAL' applies only to withdrawals in REVERSAL_PENDING status."),
+                { statusCode: 409 }
+              );
+            }
+            if (fromStatus === 'REVERSAL_PENDING' && wdr.reversal_submitted_by === req.user.id && rawAction === 'REJECT_PAYOUT_REVERSAL') {
+              throw Object.assign(
+                new Error(
+                  'Dual-Control Policy Violation: Rejection/escalation of a pending payout reversal must be recorded by an independent administrator.'
+                ),
+                { statusCode: 403, code: 'DUAL_CONTROL_VIOLATION' }
+              );
+            }
+
+            await trx.execute(
+              `UPDATE wallet_withdrawal_requests
+               SET status = 'REVERSAL_RECONCILIATION_REQUIRED',
+                   reversal_status = 'RECONCILIATION_REQUIRED',
+                   reversal_reconciled_by = ?,
+                   reversal_reconciled_at = ?,
+                   reversal_reconciliation_notes = ?,
+                   updated_at = ?
+               WHERE id = ? AND status IN ('COMPLETED', 'REVERSAL_PENDING') AND reversed_payout_tx_id IS NULL`,
+              [req.user.id, nowSql, notes, nowSql, wdr.id]
+            );
+
+            await recordWithdrawalEvent(trx, {
+              withdrawalId: wdr.id,
+              userId: wdr.user_id,
+              action: rawAction,
+              fromStatus,
+              toStatus: 'REVERSAL_RECONCILIATION_REQUIRED',
+              actorId: req.user.id,
+              payoutChannel: wdr.payout_channel || null,
+              externalReference: wdr.reversal_external_reference || wdr.external_reference || null,
+              evidenceReference: wdr.reversal_evidence_reference || wdr.evidence_reference || null,
+              notes,
+              metadata: {
+                walletCredited: false,
+                reason: 'Insufficient or unverified return-of-funds proof; escalated for Finance reconciliation',
+              },
+            });
+          } else if (isReversalKeepCompletedAction) {
+            if (fromStatus !== 'REVERSAL_RECONCILIATION_REQUIRED') {
+              throw Object.assign(
+                new Error(
+                  `Cannot resolve reversal reconciliation to COMPLETED from '${fromStatus}' status.`
+                ),
+                { statusCode: 409 }
+              );
+            }
+            if (wdr.reversal_submitted_by && wdr.reversal_submitted_by === req.user.id) {
+              throw Object.assign(
+                new Error(
+                  'Dual-Control Policy Violation: Closing a reversal reconciliation case must be reviewed by an administrator other than the original reversal submitter.'
+                ),
+                { statusCode: 403, code: 'DUAL_CONTROL_VIOLATION' }
+              );
+            }
+
+            await trx.execute(
+              `UPDATE wallet_withdrawal_requests
+               SET status = 'COMPLETED',
+                   reversal_status = 'KEPT_COMPLETED',
+                   reversal_reconciled_by = ?,
+                   reversal_reconciled_at = ?,
+                   reversal_reconciliation_notes = ?,
+                   updated_at = ?
+               WHERE id = ? AND status = 'REVERSAL_RECONCILIATION_REQUIRED' AND reversed_payout_tx_id IS NULL`,
+              [req.user.id, nowSql, notes, nowSql, wdr.id]
+            );
+
+            await recordWithdrawalEvent(trx, {
+              withdrawalId: wdr.id,
+              userId: wdr.user_id,
+              action: 'RESOLVE_REVERSAL_KEEP_COMPLETED',
+              fromStatus,
+              toStatus: 'COMPLETED',
+              actorId: req.user.id,
+              payoutChannel: wdr.payout_channel || null,
+              externalReference: wdr.external_reference || null,
+              evidenceReference: wdr.evidence_reference || null,
+              notes,
+              metadata: { walletCredited: false },
+            });
           }
 
           const updatedWdr = await trx.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [wdr.id]);
@@ -3809,22 +4559,36 @@ export function createWalletRouter(deps: {
           return { fromStatus, withdrawal: updatedWdr, wallet: updatedWallet };
         });
 
+        const requiresDualApprovalResp =
+          result.withdrawal.status === 'REVERSAL_PENDING';
+
         await logAudit(req.user.id, `ADMIN_WITHDRAWAL_${rawAction}`, 'WITHDRAWAL_REQUEST', req.params.id, {
           fromStatus: result.fromStatus,
           toStatus: result.withdrawal.status,
+          reversalStatus: result.withdrawal.reversal_status || 'NONE',
           payoutChannel: result.withdrawal.payout_channel || null,
           externalReference: result.withdrawal.reversal_external_reference || result.withdrawal.external_reference || null,
-          evidenceReference: result.withdrawal.evidence_reference || null,
+          evidenceReference: result.withdrawal.reversal_evidence_reference || result.withdrawal.evidence_reference || null,
+          evidenceVerificationSource: result.withdrawal.reversal_evidence_source || null,
+          reversalEvidenceSha256: result.withdrawal.reversal_evidence_sha256 || null,
+          walletFrozenAtReversal: String(result.wallet?.status || '').toUpperCase() === 'FROZEN',
           notes,
         });
 
-        res.json({
+        res.status(requiresDualApprovalResp ? 202 : 200).json({
           success: true,
-          withdrawal: result.withdrawal,
+          requiresDualApproval: requiresDualApprovalResp,
+          withdrawal: sanitizeWithdrawalRow(result.withdrawal, 'admin'),
           wallet: result.wallet,
-          message: `Withdrawal request transitioned ${result.fromStatus} -> ${result.withdrawal.status}.`,
+          message:
+            result.withdrawal.status === 'REVERSAL_PENDING'
+              ? `Payout reversal proof submitted for ${result.withdrawal.request_reference}. Awaiting independent second-admin verification before any wallet credit.`
+              : `Withdrawal request transitioned ${result.fromStatus} -> ${result.withdrawal.status}.`,
         });
       } catch (err: any) {
+        if (storedReversalEvidence) {
+          deleteReversalEvidenceSafe(storedReversalEvidence.relativeFileName);
+        }
         if (req.user?.id) {
           await logAudit(req.user.id, 'ADMIN_WITHDRAWAL_DECISION_BLOCKED', 'WITHDRAWAL_REQUEST', req.params.id, {
             action: rawAction,
@@ -4304,7 +5068,10 @@ export function createWalletRouter(deps: {
       const membershipWalletPaid = Number(membershipAgg?.wallet_paid || 0);
       const adminDirectExternalFunding = ledgerMap.get('VERIFIED_EXTERNAL_FUNDING:COMPLETED') || 0;
 
-      const settledManualWithdrawals = wdrMap.get('COMPLETED')?.amount || 0;
+      const settledManualWithdrawals =
+        (wdrMap.get('COMPLETED')?.amount || 0) +
+        (wdrMap.get('REVERSAL_PENDING')?.amount || 0) +
+        (wdrMap.get('REVERSAL_RECONCILIATION_REQUIRED')?.amount || 0);
       const reversedManualWithdrawals = wdrMap.get('REVERSED')?.amount || 0;
       const settledBatchPayoutsGross = piMap.get('SETTLED')?.amount || 0;
       const settledBatchPayouts = piMap.get('SETTLED')?.standaloneAmount || 0;
@@ -4608,7 +5375,7 @@ export function createWalletRouter(deps: {
         transactions,
         freezeHistory,
         adjustmentRequests,
-        withdrawalRequests,
+        withdrawalRequests: withdrawalRequests.map((w: any) => sanitizeWithdrawalRow(w, 'admin')),
         depositRequests: depositRequestsRaw.map((d: any) => sanitizeDepositRow(d, 'admin')),
         reconciliation,
       });
@@ -4660,10 +5427,12 @@ export function createWalletRouter(deps: {
           normalizeDepositReference(externalReference);
         }
         const governance = await getWalletGovernanceConfig();
-        const idempRaw =
-          (req.headers['idempotency-key'] as string) ||
-          normalizeRwfText(req.body?.idempotencyKey, 120) ||
-          generateId('topup_idem');
+        const idempRaw = resolveRequestIdempotencyKey({
+          headerValue: req.headers['idempotency-key'],
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: 'topup_idem',
+          generateId,
+        });
 
         if (req.body?.currency !== undefined) {
           assertOperationalCurrency(req.body.currency, 'manual wallet top-up');
@@ -4683,53 +5452,96 @@ export function createWalletRouter(deps: {
         }
 
         const requiresDualApproval = amount > governance.dualApprovalThresholdUsdCents;
+        const operationType = requiresDualApproval ? 'ADMIN_WALLET_TOPUP_ADJUSTMENT' : 'ADMIN_WALLET_TOPUP';
+        const payloadHash = computeCanonicalPayloadHash({
+          ownerId: String(userId),
+          operationType,
+          walletId: String(wallet.id),
+          amount,
+          currency: walletCurrency,
+          classification,
+          externalReference: externalReference || null,
+          reason,
+        });
 
         if (requiresDualApproval) {
-          const existingReq = await db.queryOne<any>(
-            'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ?',
-            [idempRaw]
-          );
-          if (existingReq) {
+          const queued = await db.transaction(async (trx) => {
+            const nowSql = toSqlDateTime();
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'WALLET_ADJUSTMENT_REQUEST',
+              referenceId: wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
+
+            const existingReq = await trx.queryOne<any>(
+              'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (!claimed || existingReq) {
+              const ownerMatch = existingReq && String(existingReq.user_id) === String(userId);
+              const payloadMatch =
+                existingReq &&
+                String(existingReq.action_type || '').toUpperCase() === 'MANUAL_CREDIT' &&
+                Number(existingReq.amount) === amount &&
+                String(existingReq.funding_classification || '').toUpperCase() === classification &&
+                String(existingReq.reason || '') === reason;
+              if (!ownerMatch || !payloadMatch) {
+                throw buildIdempotencyConflictError();
+              }
+              return { idempotentReplay: true, adjReq: existingReq };
+            }
+
+            const reqId = generateId('wadj');
+            const reqRef = generateTxReference('WADJ');
+            await trx.execute(
+              `INSERT INTO wallet_adjustment_requests (
+                id, request_reference, wallet_id, user_id, action_type, transaction_type,
+                funding_classification, funding_source_type, amount, currency, is_withdrawable,
+                reason, external_reference, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key, idempotency_payload_hash
+              )
+              VALUES (?, ?, ?, ?, 'MANUAL_CREDIT', ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?, ?)`,
+              [
+                reqId,
+                reqRef,
+                wallet.id,
+                userId,
+                config.transactionType,
+                classification,
+                config.fundingSourceType,
+                amount,
+                walletCurrency,
+                config.isWithdrawable ? 1 : 0,
+                reason,
+                externalReference || null,
+                governance.dualApprovalThresholdRwf,
+                req.user.id,
+                idempRaw,
+                payloadHash,
+              ]
+            );
+
+            const adjReq = await trx.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
+            return { idempotentReplay: false, adjReq };
+          });
+
+          if (queued.idempotentReplay) {
             return res.status(200).json({
               success: true,
               requiresDualApproval: true,
               idempotentReplay: true,
-              adjustmentRequest: existingReq,
+              adjustmentRequest: queued.adjReq,
               wallet,
-              message: `Credit request ${existingReq.request_reference} already queued for secondary admin approval.`,
+              message: `Credit request ${queued.adjReq.request_reference} already queued for secondary admin approval.`,
             });
           }
 
-          const reqId = generateId('wadj');
-          const reqRef = generateTxReference('WADJ');
-          await db.execute(
-            `INSERT INTO wallet_adjustment_requests (
-              id, request_reference, wallet_id, user_id, action_type, transaction_type,
-              funding_classification, funding_source_type, amount, currency, is_withdrawable,
-              reason, external_reference, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key
-            )
-            VALUES (?, ?, ?, ?, 'MANUAL_CREDIT', ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?)`,
-            [
-              reqId,
-              reqRef,
-              wallet.id,
-              userId,
-              config.transactionType,
-              classification,
-              config.fundingSourceType,
-              amount,
-              walletCurrency,
-              config.isWithdrawable ? 1 : 0,
-              reason,
-              externalReference || null,
-              governance.dualApprovalThresholdRwf,
-              req.user.id,
-              idempRaw,
-            ]
-          );
-
-          const adjReq = await db.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
-          await logAudit(req.user.id, 'ADMIN_WALLET_TOPUP_QUEUED_DUAL_APPROVAL', 'WALLET_ADJUSTMENT_REQUEST', reqId, {
+          await logAudit(req.user.id, 'ADMIN_WALLET_TOPUP_QUEUED_DUAL_APPROVAL', 'WALLET_ADJUSTMENT_REQUEST', queued.adjReq.id, {
             userId,
             amount,
             currency: walletCurrency,
@@ -4740,13 +5552,26 @@ export function createWalletRouter(deps: {
           return res.status(202).json({
             success: true,
             requiresDualApproval: true,
-            adjustmentRequest: adjReq,
+            adjustmentRequest: queued.adjReq,
             wallet,
-            message: `Amount exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} single-admin limit. Queued (${reqRef}) for secondary administrator approval.`,
+            message: `Amount exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} single-admin limit. Queued (${queued.adjReq.request_reference}) for secondary administrator approval.`,
           });
         }
 
         const posted = await db.transaction(async (trx) => {
+          const nowSql = toSqlDateTime();
+          await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: idempRaw,
+            ownerId: String(userId),
+            operationType,
+            amount,
+            currency: walletCurrency,
+            referenceType: 'ADMIN_MANUAL_TOPUP',
+            referenceId: externalReference || wallet.id,
+            payloadHash,
+            createdAt: nowSql,
+          });
+
           const txRes = await applyWalletTransactionInTrx(trx, {
             userId,
             transactionType: config.transactionType,
@@ -4802,7 +5627,7 @@ export function createWalletRouter(deps: {
           message: `Wallet credited with ${formatCurrency(amount, walletCurrency)} (${txLabel(classification)}). Reference: ${posted.transaction.transaction_reference}`,
         });
       } catch (err: any) {
-        res.status(err.statusCode || 500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
       }
     }
   );
@@ -4864,63 +5689,128 @@ export function createWalletRouter(deps: {
             code: 'WALLET_FROZEN',
           });
         }
+
+        const governance = await getWalletGovernanceConfig();
+        const idempRaw = resolveRequestIdempotencyKey({
+          headerValue: req.headers['idempotency-key'],
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: 'debit_idem',
+          generateId,
+        });
+        const requiresDualApproval = amount > governance.dualApprovalThresholdUsdCents;
+        const operationType = requiresDualApproval ? 'ADMIN_WALLET_DEBIT_ADJUSTMENT' : 'ADMIN_WALLET_DEBIT';
+        const payloadHash = computeCanonicalPayloadHash({
+          ownerId: String(userId),
+          operationType,
+          walletId: String(wallet.id),
+          amount,
+          currency: walletCurrency,
+          adjustmentType,
+          externalReference: externalReference || null,
+          reason,
+        });
+
+        const preExistingKey = await db.queryOne<any>(
+          'SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ? LIMIT 1',
+          [idempRaw]
+        );
+        if (preExistingKey) {
+          const sameOwner = String(preExistingKey.owner_id) === String(userId);
+          const sameOp = String(preExistingKey.operation_type || '').toUpperCase() === operationType;
+          const sameAmt = Number(preExistingKey.amount) === amount;
+          const sameCur = String(preExistingKey.currency || '').toUpperCase() === walletCurrency;
+          const sameHash = timingSafeEqualHex(preExistingKey.payload_hash, payloadHash);
+          if (!sameOwner || !sameOp || !sameAmt || !sameCur || !sameHash) {
+            return res.status(409).json({
+              error: 'Idempotency key conflict: key is already bound to a different owner, operation, or request payload.',
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
+            });
+          }
+        }
+
         const availableBucket = isPromo ? Number(wallet.promotional_balance || 0) : Number(wallet.available_balance || 0);
-        if (availableBucket < amount) {
+        if (!preExistingKey && availableBucket < amount) {
           return res.status(400).json({
             error: `Debit rejected: insufficient ${isPromo ? 'promotional' : 'withdrawable'} balance (${formatCurrency(availableBucket, walletCurrency)} available vs ${formatCurrency(amount, walletCurrency)} requested).`,
           });
         }
 
-        const governance = await getWalletGovernanceConfig();
-        const idempRaw =
-          (req.headers['idempotency-key'] as string) ||
-          normalizeRwfText(req.body?.idempotencyKey, 120) ||
-          generateId('debit_idem');
+        if (requiresDualApproval) {
+          const queued = await db.transaction(async (trx) => {
+            const nowSql = toSqlDateTime();
+            const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+              idempotencyKey: idempRaw,
+              ownerId: String(userId),
+              operationType,
+              amount,
+              currency: walletCurrency,
+              referenceType: 'WALLET_ADJUSTMENT_REQUEST',
+              referenceId: wallet.id,
+              payloadHash,
+              createdAt: nowSql,
+            });
 
-        if (amount > governance.dualApprovalThresholdUsdCents) {
-          const existingReq = await db.queryOne<any>(
-            'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ?',
-            [idempRaw]
-          );
-          if (existingReq) {
+            const existingReq = await trx.queryOne<any>(
+              'SELECT * FROM wallet_adjustment_requests WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
+              [idempRaw]
+            );
+            if (!claimed || existingReq) {
+              const ownerMatch = existingReq && String(existingReq.user_id) === String(userId);
+              const payloadMatch =
+                existingReq &&
+                String(existingReq.action_type || '').toUpperCase() === 'MANUAL_DEBIT' &&
+                Number(existingReq.amount) === amount &&
+                String(existingReq.funding_classification || '').toUpperCase() === adjustmentType &&
+                String(existingReq.reason || '') === reason;
+              if (!ownerMatch || !payloadMatch) {
+                throw buildIdempotencyConflictError();
+              }
+              return { idempotentReplay: true, adjReq: existingReq };
+            }
+
+            const reqId = generateId('wadj');
+            const reqRef = generateTxReference('WADJ');
+            await trx.execute(
+              `INSERT INTO wallet_adjustment_requests (
+                id, request_reference, wallet_id, user_id, action_type, transaction_type,
+                funding_classification, funding_source_type, amount, currency, is_withdrawable,
+                reason, external_reference, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key, idempotency_payload_hash
+              )
+              VALUES (?, ?, ?, ?, 'MANUAL_DEBIT', ?, ?, 'ADMIN_CONTROL', ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?, ?)`,
+              [
+                reqId,
+                reqRef,
+                wallet.id,
+                userId,
+                isPromo ? 'PROMOTIONAL_DEBIT' : adjustmentType === 'CORRECTION_DEBIT' ? 'CORRECTION_ADJUSTMENT' : 'MANUAL_DEBIT',
+                adjustmentType,
+                amount,
+                walletCurrency,
+                isPromo ? 0 : 1,
+                reason,
+                externalReference || null,
+                governance.dualApprovalThresholdRwf,
+                req.user.id,
+                idempRaw,
+                payloadHash,
+              ]
+            );
+            const adjReq = await trx.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
+            return { idempotentReplay: false, adjReq };
+          });
+
+          if (queued.idempotentReplay) {
             return res.status(200).json({
               success: true,
               requiresDualApproval: true,
               idempotentReplay: true,
-              adjustmentRequest: existingReq,
+              adjustmentRequest: queued.adjReq,
               wallet,
-              message: `Debit request ${existingReq.request_reference} already queued for secondary admin approval.`,
+              message: `Debit request ${queued.adjReq.request_reference} already queued for secondary admin approval.`,
             });
           }
 
-          const reqId = generateId('wadj');
-          const reqRef = generateTxReference('WADJ');
-          await db.execute(
-            `INSERT INTO wallet_adjustment_requests (
-              id, request_reference, wallet_id, user_id, action_type, transaction_type,
-              funding_classification, funding_source_type, amount, currency, is_withdrawable,
-              reason, external_reference, status, requires_dual_approval, threshold_rwf, requested_by, idempotency_key
-            )
-            VALUES (?, ?, ?, ?, 'MANUAL_DEBIT', ?, ?, 'ADMIN_CONTROL', ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?)`,
-            [
-              reqId,
-              reqRef,
-              wallet.id,
-              userId,
-              isPromo ? 'PROMOTIONAL_DEBIT' : adjustmentType === 'CORRECTION_DEBIT' ? 'CORRECTION_ADJUSTMENT' : 'MANUAL_DEBIT',
-              adjustmentType,
-              amount,
-              walletCurrency,
-              isPromo ? 0 : 1,
-              reason,
-              externalReference || null,
-              governance.dualApprovalThresholdRwf,
-              req.user.id,
-              idempRaw,
-            ]
-          );
-          const adjReq = await db.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [reqId]);
-          await logAudit(req.user.id, 'ADMIN_WALLET_DEBIT_QUEUED_DUAL_APPROVAL', 'WALLET_ADJUSTMENT_REQUEST', reqId, {
+          await logAudit(req.user.id, 'ADMIN_WALLET_DEBIT_QUEUED_DUAL_APPROVAL', 'WALLET_ADJUSTMENT_REQUEST', queued.adjReq.id, {
             userId,
             amount,
             currency: walletCurrency,
@@ -4929,13 +5819,26 @@ export function createWalletRouter(deps: {
           return res.status(202).json({
             success: true,
             requiresDualApproval: true,
-            adjustmentRequest: adjReq,
+            adjustmentRequest: queued.adjReq,
             wallet,
-            message: `Debit exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} threshold. Queued (${reqRef}) for secondary admin approval.`,
+            message: `Debit exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} threshold. Queued (${queued.adjReq.request_reference}) for secondary admin approval.`,
           });
         }
 
         const posted = await db.transaction(async (trx) => {
+          const nowSql = toSqlDateTime();
+          await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: idempRaw,
+            ownerId: String(userId),
+            operationType,
+            amount,
+            currency: walletCurrency,
+            referenceType: 'ADMIN_MANUAL_DEBIT',
+            referenceId: externalReference || wallet.id,
+            payloadHash,
+            createdAt: nowSql,
+          });
+
           return applyWalletTransactionInTrx(trx, {
             userId,
             transactionType:
@@ -4970,12 +5873,13 @@ export function createWalletRouter(deps: {
         res.status(posted.idempotentReplay ? 200 : 201).json({
           success: true,
           requiresDualApproval: false,
+          idempotentReplay: posted.idempotentReplay,
           transaction: posted.transaction,
           wallet: posted.wallet,
           message: `Administrative debit of ${formatCurrency(amount, walletCurrency)} posted. Ref: ${posted.transaction.transaction_reference}`,
         });
       } catch (err: any) {
-        res.status(err.statusCode || 500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
       }
     }
   );

@@ -302,7 +302,7 @@ export async function getAdminAnalyticsOverview(
       `SELECT COALESCE(SUM(wr.amount), 0) AS total_rwf, COUNT(*) AS cnt
        FROM wallet_withdrawal_requests wr
        JOIN users u ON wr.user_id = u.id
-       WHERE wr.status = 'COMPLETED' AND COALESCE(u.is_demo, 0) = 0 AND COALESCE(wr.currency, 'USD') = 'USD'`
+       WHERE wr.status IN ('COMPLETED', 'REVERSAL_PENDING', 'REVERSAL_RECONCILIATION_REQUIRED') AND COALESCE(u.is_demo, 0) = 0 AND COALESCE(wr.currency, 'USD') = 'USD'`
     ),
     db.queryOne<any>(
       `SELECT COALESCE(SUM(pi.amount), 0) AS total_rwf, COUNT(*) AS cnt
@@ -704,7 +704,16 @@ export async function getAdminAnalyticsOverview(
     amountRwf: getSt('PROCESSING').amountRwf + getSt('BATCHED').amountRwf,
   };
 
-  const completedRequests = getSt('COMPLETED');
+  const completedRequests = {
+    count:
+      getSt('COMPLETED').count +
+      getSt('REVERSAL_PENDING').count +
+      getSt('REVERSAL_RECONCILIATION_REQUIRED').count,
+    amountRwf:
+      getSt('COMPLETED').amountRwf +
+      getSt('REVERSAL_PENDING').amountRwf +
+      getSt('REVERSAL_RECONCILIATION_REQUIRED').amountRwf,
+  };
   const settledBatchItems = {
     count: toInt(settledBatchItemRow?.cnt),
     amountRwf: toInt(settledBatchItemRow?.total_rwf),
@@ -716,7 +725,10 @@ export async function getAdminAnalyticsOverview(
       { status: 'APPROVED', label: 'Approved (Awaiting Payout)', ...getSt('APPROVED'), color: '#38bdf8' },
       { status: 'PROCESSING', label: 'Processing / Batched', ...processingCombined, color: '#6366f1' },
       { status: 'RECONCILIATION_REQUIRED', label: 'Reconciliation Required', ...getSt('RECONCILIATION_REQUIRED'), color: '#f59e0b' },
-      { status: 'COMPLETED', label: 'Completed Withdrawals', ...completedRequests, color: '#10b981' },
+      { status: 'REVERSAL_PENDING', label: 'Reversal Pending Verification', ...getSt('REVERSAL_PENDING'), color: '#a855f7' },
+      { status: 'REVERSAL_RECONCILIATION_REQUIRED', label: 'Reversal Reconciliation Required', ...getSt('REVERSAL_RECONCILIATION_REQUIRED'), color: '#f97316' },
+      { status: 'COMPLETED', label: 'Completed Withdrawals', ...getSt('COMPLETED'), color: '#10b981' },
+      { status: 'REVERSED', label: 'Reversed Payouts', ...getSt('REVERSED'), color: '#c084fc' },
       { status: 'FAILED', label: 'Failed Withdrawals', ...getSt('FAILED'), color: '#ef4444' },
       { status: 'REJECTED', label: 'Rejected Requests', ...getSt('REJECTED'), color: '#94a3b8' },
       { status: 'CANCELLED', label: 'Cancelled by Member', ...getSt('CANCELLED'), color: '#64748b' },

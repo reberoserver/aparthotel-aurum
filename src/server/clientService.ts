@@ -37,6 +37,13 @@ import {
   resolveUserRbacContext,
 } from './rbacService.ts';
 import { validatePasswordComplexity } from './routes.ts';
+import {
+  buildIdempotencyConflictError,
+  claimOrVerifyIdempotencyKeyInTrx,
+  computeCanonicalPayloadHash,
+  resolveRequestIdempotencyKey,
+  timingSafeEqualHex,
+} from './idempotency.ts';
 
 export type ClientAccountStatus = 'PENDING_VERIFICATION' | 'ACTIVE' | 'SUSPENDED' | 'REJECTED';
 export type ClientVerificationStatus = 'UNVERIFIED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
@@ -153,13 +160,50 @@ export async function applyClientFundingTransactionInTrx(
     );
   }
 
-  // 2. Check idempotency key inside the locked transaction
+  // 2. Claim & verify canonical idempotency key inside the locked transaction
+  const txTaskId = (input.metadata as any)?.taskId ? String((input.metadata as any).taskId) : null;
+  const txSubmissionId = (input.metadata as any)?.submissionId ? String((input.metadata as any).submissionId) : null;
+  const payloadHash = computeCanonicalPayloadHash({
+    ownerId: String(input.clientId),
+    fundingAccountId: String(account.id),
+    operationType: `CLIENT_FUNDING:${input.transactionType}`,
+    amount,
+    currency,
+    providerReference: input.providerReference || null,
+    taskId: txTaskId,
+    submissionId: txSubmissionId,
+    reason: input.transactionType === 'ADMIN_ADJUSTMENT' ? input.reason || null : null,
+  });
+
+  const { claimed } = await claimOrVerifyIdempotencyKeyInTrx(trx, {
+    idempotencyKey: input.idempotencyKey,
+    ownerId: String(input.clientId),
+    operationType: `CLIENT_FUNDING:${input.transactionType}`,
+    amount,
+    currency,
+    referenceType: txTaskId ? 'TASK' : 'CLIENT_FUNDING_ACCOUNT',
+    referenceId: txTaskId || account.id,
+    payloadHash,
+  });
+
   const existingTx = await trx.queryOne<any>(
-    'SELECT * FROM client_funding_transactions WHERE idempotency_key = ? LIMIT 1',
+    'SELECT * FROM client_funding_transactions WHERE idempotency_key = ? LIMIT 1 FOR UPDATE',
     [input.idempotencyKey]
   );
 
-  if (existingTx) {
+  if (!claimed || existingTx) {
+    if (!existingTx) {
+      throw buildIdempotencyConflictError();
+    }
+    const ownerMatch = String(existingTx.client_id) === String(input.clientId);
+    const typeMatch = String(existingTx.transaction_type || '').toUpperCase() === String(input.transactionType).toUpperCase();
+    const amountMatch = Number(existingTx.amount) === amount;
+    const currencyMatch = String(existingTx.currency || '').toUpperCase() === currency;
+    const hashMatch =
+      !existingTx.idempotency_payload_hash || timingSafeEqualHex(existingTx.idempotency_payload_hash, payloadHash);
+    if (!ownerMatch || !typeMatch || !amountMatch || !currencyMatch || !hashMatch) {
+      throw buildIdempotencyConflictError();
+    }
     return {
       idempotentReplay: true,
       transaction: existingTx,
@@ -299,9 +343,9 @@ export async function applyClientFundingTransactionInTrx(
     `INSERT INTO client_funding_transactions (
       id, client_id, funding_account_id, transaction_reference, transaction_type,
       amount, currency, balance_before, balance_after, status,
-      provider_reference, idempotency_key, actor_id, reason, metadata_json, verified_at, created_at
+      provider_reference, idempotency_key, idempotency_payload_hash, actor_id, reason, metadata_json, verified_at, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?)`,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       txId,
       input.clientId,
@@ -314,6 +358,7 @@ export async function applyClientFundingTransactionInTrx(
       availableBalance,
       input.providerReference || null,
       input.idempotencyKey,
+      payloadHash,
       input.actorId || null,
       input.reason || null,
       metadataStr,
@@ -1400,93 +1445,133 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
         });
       }
 
-      const rawIdemKey = sanitizeText(req.get('Idempotency-Key') || req.body?.idempotencyKey || '', 120);
-      const txReference = rawIdemKey
-        ? `cdep_${crypto.createHash('sha256').update(`${client.id}:${rawIdemKey}`).digest('hex').slice(0, 24)}`
-        : generateId('cdep');
-      const lockKey = `${client.id}:${txReference}`;
+      let idempRaw: string;
+      try {
+        idempRaw = resolveRequestIdempotencyKey({
+          headerValue: req.get('Idempotency-Key'),
+          bodyValue: req.body?.idempotencyKey,
+          fallbackPrefix: 'cdep_idem',
+          generateId,
+        });
+      } catch (err: any) {
+        return res.status(err.statusCode || 400).json({ error: err.message, code: err.code });
+      }
+
+      const payloadHash = computeCanonicalPayloadHash({
+        ownerId: String(client.id),
+        operationType: 'CLIENT_DEPOSIT_INITIATE',
+        amount: rawAmount,
+        currency,
+      });
+
+      const txReference =
+        req.get('Idempotency-Key') || req.body?.idempotencyKey
+          ? `cdep_${crypto.createHash('sha256').update(`${client.id}:${idempRaw}`).digest('hex').slice(0, 24)}`
+          : generateId('cdep');
+      const lockKey = `${client.id}:${idempRaw}`;
 
       const executeInitiation = async (): Promise<{ statusCode: number; body: any }> => {
-        const fundingAccount = await db.queryOne<any>(
-          'SELECT * FROM client_funding_accounts WHERE client_id = ?',
-          [client.id]
-        );
-        if (!fundingAccount) {
-          return { statusCode: 404, body: { error: 'Client funding account not initialized.' } };
-        }
-
-        // Check existing deposit for this transaction_reference (idempotent retry protection)
-        const existingDep = await db.queryOne<any>(
-          'SELECT * FROM client_deposits WHERE transaction_reference = ? LIMIT 1',
-          [txReference]
-        );
-
-        if (existingDep) {
-          if (existingDep.client_id !== client.id) {
-            return { statusCode: 409, body: { error: 'Deposit transaction reference conflict.' } };
+        const step1 = await db.transaction(async (trx) => {
+          const fundingAccount = await trx.queryOne<any>(
+            'SELECT * FROM client_funding_accounts WHERE client_id = ? FOR UPDATE',
+            [client.id]
+          );
+          if (!fundingAccount) {
+            return { kind: 'ERROR' as const, statusCode: 404, body: { error: 'Client funding account not initialized.' } };
           }
-          if (Number(existingDep.amount) !== rawAmount || String(existingDep.currency).toUpperCase() !== currency) {
+
+          await claimOrVerifyIdempotencyKeyInTrx(trx, {
+            idempotencyKey: idempRaw,
+            ownerId: String(client.id),
+            operationType: 'CLIENT_DEPOSIT_INITIATE',
+            amount: rawAmount,
+            currency,
+            referenceType: 'CLIENT_DEPOSIT',
+            referenceId: txReference,
+            payloadHash,
+          });
+
+          // Check existing deposit for this transaction_reference (idempotent retry protection)
+          const existingDep = await trx.queryOne<any>(
+            'SELECT * FROM client_deposits WHERE transaction_reference = ? LIMIT 1 FOR UPDATE',
+            [txReference]
+          );
+
+          if (existingDep) {
+            if (
+              existingDep.client_id !== client.id ||
+              Number(existingDep.amount) !== rawAmount ||
+              String(existingDep.currency).toUpperCase() !== currency
+            ) {
+              throw buildIdempotencyConflictError();
+            }
+            if (existingDep.status === 'SUCCESSFUL') {
+              return {
+                kind: 'RETURN' as const,
+                statusCode: 200,
+                body: {
+                  success: true,
+                  idempotentReplay: true,
+                  alreadyProcessed: true,
+                  depositId: existingDep.id,
+                  transactionReference: existingDep.transaction_reference,
+                  orderTrackingId: existingDep.provider_reference,
+                  amount: existingDep.amount,
+                  currency: existingDep.currency,
+                  status: 'SUCCESSFUL',
+                  redirectUrl: null,
+                },
+              };
+            }
+            if (existingDep.status === 'PENDING' && existingDep.provider_reference) {
+              return {
+                kind: 'RETURN' as const,
+                statusCode: 200,
+                body: {
+                  success: true,
+                  idempotentReplay: true,
+                  alreadyProcessed: false,
+                  depositId: existingDep.id,
+                  transactionReference: existingDep.transaction_reference,
+                  orderTrackingId: existingDep.provider_reference,
+                  amount: existingDep.amount,
+                  currency: existingDep.currency,
+                  status: 'PENDING',
+                  redirectUrl: null,
+                },
+              };
+            }
             return {
+              kind: 'RETURN' as const,
               statusCode: 409,
-              body: { error: 'Idempotency key was already used for a different deposit amount or currency.' },
-            };
-          }
-          if (existingDep.status === 'SUCCESSFUL') {
-            return {
-              statusCode: 200,
               body: {
-                success: true,
-                idempotentReplay: true,
-                alreadyProcessed: true,
+                error: `Deposit attempt for this reference already ended in status '${existingDep.status}'. Please start a new deposit.`,
                 depositId: existingDep.id,
-                transactionReference: existingDep.transaction_reference,
-                orderTrackingId: existingDep.provider_reference,
-                amount: existingDep.amount,
-                currency: existingDep.currency,
-                status: 'SUCCESSFUL',
-                redirectUrl: null,
+                status: existingDep.status,
               },
             };
           }
-          if (existingDep.status === 'PENDING' && existingDep.provider_reference) {
-            return {
-              statusCode: 200,
-              body: {
-                success: true,
-                idempotentReplay: true,
-                alreadyProcessed: false,
-                depositId: existingDep.id,
-                transactionReference: existingDep.transaction_reference,
-                orderTrackingId: existingDep.provider_reference,
-                amount: existingDep.amount,
-                currency: existingDep.currency,
-                status: 'PENDING',
-                redirectUrl: null,
-              },
-            };
-          }
-          return {
-            statusCode: 409,
-            body: {
-              error: `Deposit attempt for this reference already ended in status '${existingDep.status}'. Please start a new deposit.`,
-              depositId: existingDep.id,
-              status: existingDep.status,
-            },
-          };
+
+          const depositId = generateId('cdip');
+          const nowSql = toSqlDateTime();
+
+          // STEP 1: Create unique PENDING deposit record BEFORE submitting order to PesaPal
+          await trx.execute(
+            `INSERT INTO client_deposits (
+              id, client_id, funding_account_id, transaction_reference, amount, currency,
+              payment_method, provider_reference, external_transaction_id, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'PESAPAL', NULL, NULL, 'PENDING', ?, ?)`,
+            [depositId, client.id, fundingAccount.id, txReference, rawAmount, currency, nowSql, nowSql]
+          );
+
+          return { kind: 'CREATED' as const, depositId };
+        });
+
+        if (step1.kind === 'ERROR' || step1.kind === 'RETURN') {
+          return { statusCode: step1.statusCode, body: step1.body };
         }
-
-        const depositId = generateId('cdip');
-        const nowSql = toSqlDateTime();
-
-        // STEP 1: Create unique PENDING deposit record BEFORE submitting order to PesaPal
-        await db.execute(
-          `INSERT INTO client_deposits (
-            id, client_id, funding_account_id, transaction_reference, amount, currency,
-            payment_method, provider_reference, external_transaction_id, status, created_at, updated_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, 'PESAPAL', NULL, NULL, 'PENDING', ?, ?)`,
-          [depositId, client.id, fundingAccount.id, txReference, rawAmount, currency, nowSql, nowSql]
-        );
+        const depositId = step1.depositId;
 
         const origin = resolveRequestOrigin(req);
         const callbackUrl = pesapalAdapter.getCallbackUrl(origin);
@@ -1613,6 +1698,11 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
       try {
         const result = await current;
         return res.status(result.statusCode).json(result.body);
+      } catch (err: any) {
+        return res.status(err?.statusCode || 500).json({
+          error: err?.message || 'Unable to initiate client deposit.',
+          code: err?.code,
+        });
       } finally {
         if (inFlightDepositInitiations.get(lockKey) === current) {
           inFlightDepositInitiations.delete(lockKey);
@@ -1972,7 +2062,12 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
       }
       const amount = Number(req.body?.amount);
       const reason = sanitizeText(req.body?.reason, 500);
-      const idempotencyKey = sanitizeText(req.body?.idempotencyKey, 120) || `ADJ-${req.params.id}-${generateId('k')}`;
+      const idempotencyKey = resolveRequestIdempotencyKey({
+        headerValue: req.headers['idempotency-key'],
+        bodyValue: req.body?.idempotencyKey,
+        fallbackPrefix: `ADJ-${req.params.id}`,
+        generateId,
+      });
 
       if (!Number.isSafeInteger(amount) || amount === 0) {
         return res.status(400).json({ error: 'Adjustment amount must be a non-zero integer value.' });
@@ -2036,7 +2131,7 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
           fundingAccount: result.fundingAccount,
         });
       } catch (err: any) {
-        res.status(err.statusCode || 500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
       }
     }
   );

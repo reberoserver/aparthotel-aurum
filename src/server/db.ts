@@ -190,6 +190,7 @@ export class MysqlAdapter implements IDatabaseClient {
 export class SqliteAdapter implements IDatabaseClient {
   public readonly engine: DatabaseEngine = 'sqlite';
   public readonly sqlite: any;
+  private txMutex: Promise<void> = Promise.resolve();
 
   constructor(sqliteInstance: any) {
     this.sqlite = sqliteInstance;
@@ -225,14 +226,30 @@ export class SqliteAdapter implements IDatabaseClient {
   }
 
   public async transaction<T>(callback: (trx: IDatabaseExecutor) => Promise<T>): Promise<T> {
-    this.sqlite.exec('BEGIN IMMEDIATE TRANSACTION;');
+    let releaseMutex!: () => void;
+    const nextLock = new Promise<void>((resolve) => {
+      releaseMutex = resolve;
+    });
+    const prevLock = this.txMutex;
+    this.txMutex = prevLock.then(() => nextLock, () => nextLock);
+    await prevLock;
+
     try {
-      const res = await callback(this);
-      this.sqlite.exec('COMMIT;');
-      return res;
-    } catch (err) {
-      this.sqlite.exec('ROLLBACK;');
-      throw err;
+      this.sqlite.exec('BEGIN IMMEDIATE TRANSACTION;');
+      try {
+        const res = await callback(this);
+        this.sqlite.exec('COMMIT;');
+        return res;
+      } catch (err) {
+        try {
+          this.sqlite.exec('ROLLBACK;');
+        } catch {
+          // ignore rollback errors after failed BEGIN/statement
+        }
+        throw err;
+      }
+    } finally {
+      releaseMutex();
     }
   }
 
@@ -878,6 +895,10 @@ export interface WalletLedgerVerification {
     reconciliationCount: number;
     completedAmount: number;
     completedCount: number;
+    reversalPendingAmount: number;
+    reversalPendingCount: number;
+    reversalReconciliationAmount: number;
+    reversalReconciliationCount: number;
     failedAmount: number;
     failedCount: number;
     cancelledAmount: number;
@@ -1022,6 +1043,10 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
     reconciliationCount: 0,
     completedAmount: 0,
     completedCount: 0,
+    reversalPendingAmount: 0,
+    reversalPendingCount: 0,
+    reversalReconciliationAmount: 0,
+    reversalReconciliationCount: 0,
     failedAmount: 0,
     failedCount: 0,
     cancelledAmount: 0,
@@ -1075,15 +1100,16 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
     const wSt = String(w.status || '').trim().toUpperCase();
     const piSt = String(pi.status || '').trim().toUpperCase();
     const isOpenWdr = ['PENDING', 'APPROVED', 'PROCESSING', 'BATCHED', 'RECONCILIATION_REQUIRED'].includes(wSt);
+    const isPostSettlementReversalReview = ['REVERSAL_PENDING', 'REVERSAL_RECONCILIATION_REQUIRED'].includes(wSt);
     const isReleasedWdr = ['FAILED', 'CANCELLED', 'REJECTED'].includes(wSt);
 
     if (isOpenWdr && !['PENDING', 'PROCESSING'].includes(piSt)) {
       discrepancies.push(
         `Open withdrawal ${w.request_reference || w.id} (${wSt}) has incompatible linked payout_item ${pi.id} status (${piSt}).`
       );
-    } else if (wSt === 'COMPLETED' && piSt !== 'SETTLED') {
+    } else if ((wSt === 'COMPLETED' || isPostSettlementReversalReview) && piSt !== 'SETTLED') {
       discrepancies.push(
-        `COMPLETED withdrawal ${w.request_reference || w.id} has linked payout_item ${pi.id} status (${piSt}), expected SETTLED.`
+        `${wSt} withdrawal ${w.request_reference || w.id} has linked payout_item ${pi.id} status (${piSt}), expected SETTLED.`
       );
     } else if (wSt === 'REVERSED' && piSt !== 'SETTLED') {
       discrepancies.push(
@@ -1097,8 +1123,11 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
 
     withdrawalSummary.linkedBatchWithdrawalsCount += 1;
     if (isOpenWdr) withdrawalSummary.linkedBatchWithdrawalsOpenAmount += wAmt;
-    else if (wSt === 'COMPLETED') withdrawalSummary.linkedBatchWithdrawalsCompletedAmount += wAmt;
-    else if (wSt === 'REVERSED') withdrawalSummary.linkedBatchWithdrawalsReversedAmount += wAmt;
+    else if (wSt === 'COMPLETED' || isPostSettlementReversalReview) {
+      withdrawalSummary.linkedBatchWithdrawalsCompletedAmount += wAmt;
+    } else if (wSt === 'REVERSED') {
+      withdrawalSummary.linkedBatchWithdrawalsReversedAmount += wAmt;
+    }
     return true;
   };
 
@@ -1210,14 +1239,22 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
     } else if (st === 'RECONCILIATION_REQUIRED') {
       withdrawalSummary.reconciliationAmount += amt;
       withdrawalSummary.reconciliationCount += 1;
-    } else if (st === 'COMPLETED') {
-      withdrawalSummary.completedAmount += amt;
-      withdrawalSummary.completedCount += 1;
+    } else if (st === 'COMPLETED' || st === 'REVERSAL_PENDING' || st === 'REVERSAL_RECONCILIATION_REQUIRED') {
+      if (st === 'COMPLETED') {
+        withdrawalSummary.completedAmount += amt;
+        withdrawalSummary.completedCount += 1;
+      } else if (st === 'REVERSAL_PENDING') {
+        withdrawalSummary.reversalPendingAmount += amt;
+        withdrawalSummary.reversalPendingCount += 1;
+      } else {
+        withdrawalSummary.reversalReconciliationAmount += amt;
+        withdrawalSummary.reversalReconciliationCount += 1;
+      }
       if (!w.disburse_tx_id || !w.external_reference) {
-        discrepancies.push(`COMPLETED withdrawal ${w.request_reference || w.id} lacks disburse_tx_id or external_reference.`);
+        discrepancies.push(`${st} withdrawal ${w.request_reference || w.id} lacks disburse_tx_id or external_reference.`);
       }
       if (!evList.some((ev) => String(ev.action).toUpperCase() === 'CONFIRM_SETTLEMENT' || String(ev.to_status).toUpperCase() === 'COMPLETED')) {
-        discrepancies.push(`COMPLETED withdrawal ${w.request_reference || w.id} lacks settlement event record.`);
+        discrepancies.push(`${st} withdrawal ${w.request_reference || w.id} lacks settlement event record.`);
       }
     } else if (st === 'FAILED') {
       withdrawalSummary.failedAmount += amt;
@@ -1243,8 +1280,14 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
       if (!w.reversed_payout_tx_id || !txIdSet.has(w.reversed_payout_tx_id)) {
         discrepancies.push(`REVERSED withdrawal ${w.request_reference || w.id} lacks valid reversed_payout_tx_id.`);
       }
-      if (!evList.some((ev) => String(ev.action).toUpperCase() === 'REVERSE_PAYOUT' || String(ev.to_status).toUpperCase() === 'REVERSED')) {
-        discrepancies.push(`REVERSED withdrawal ${w.request_reference || w.id} lacks REVERSE_PAYOUT event record.`);
+      if (
+        !evList.some((ev) =>
+          ['REVERSE_PAYOUT', 'VERIFY_PAYOUT_REVERSAL', 'APPROVE_PAYOUT_REVERSAL'].includes(
+            String(ev.action).toUpperCase()
+          ) || String(ev.to_status).toUpperCase() === 'REVERSED'
+        )
+      ) {
+        discrepancies.push(`REVERSED withdrawal ${w.request_reference || w.id} lacks reversal verification event record.`);
       }
     }
   }
@@ -1281,7 +1324,10 @@ export async function verifyWalletLedgerInvariants(userId: string): Promise<Wall
     withdrawalSummary.openPayoutItemsAmount;
 
   const expectedPaidFromRecords =
-    withdrawalSummary.completedAmount + withdrawalSummary.settledPayoutItemsAmount;
+    withdrawalSummary.completedAmount +
+    withdrawalSummary.reversalPendingAmount +
+    withdrawalSummary.reversalReconciliationAmount +
+    withdrawalSummary.settledPayoutItemsAmount;
 
   const availableDiscrepancy = computedAvailable - available;
   const promotionalDiscrepancy = computedPromo - promotional;
@@ -3737,5 +3783,73 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
   }
   await targetDb.exec(`
     CREATE INDEX IF NOT EXISTS idx_wwdr_reversed_payout_tx ON wallet_withdrawal_requests(reversed_payout_tx_id);
+  `);
+
+  // =========================================================================
+  // V25 SCHEMA UPGRADES (Wallet Security Hardening: Idempotency Ownership &
+  // Payload Binding + Completed Payout Reversal Evidence & Dual Control)
+  // =========================================================================
+  await targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS financial_idempotency_keys (
+      idempotency_key TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      operation_type TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL,
+      reference_type TEXT,
+      reference_id TEXT,
+      payload_hash TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_fik_owner_op ON financial_idempotency_keys(owner_id, operation_type, created_at);
+  `);
+
+  const hashTables = [
+    'wallet_transactions',
+    'wallet_withdrawal_requests',
+    'wallet_deposit_requests',
+    'wallet_adjustment_requests',
+    'membership_payments',
+    'client_funding_transactions',
+    'company_fund_transactions',
+    'referral_marketing_transactions',
+  ];
+  for (const tbl of hashTables) {
+    const tblCols = await targetDb.queryAll<any>(`PRAGMA table_info(${tbl})`);
+    const tblColNames = new Set(tblCols.map((c: any) => c.name));
+    if (!tblColNames.has('idempotency_payload_hash')) {
+      await targetDb.exec(`ALTER TABLE ${tbl} ADD COLUMN idempotency_payload_hash TEXT`);
+    }
+  }
+
+  const wdrV25Cols = await targetDb.queryAll<any>('PRAGMA table_info(wallet_withdrawal_requests)');
+  const wdrV25ColNames = new Set(wdrV25Cols.map((c: any) => c.name));
+  const missingV25WdrAlters: Array<[string, string]> = [
+    ['reversal_status', "ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_status TEXT NOT NULL DEFAULT 'NONE'"],
+    ['reversal_submitted_by', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_submitted_by TEXT'],
+    ['reversal_submitted_at', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_submitted_at DATETIME'],
+    ['reversal_verified_by', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_verified_by TEXT'],
+    ['reversal_verified_at', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_verified_at DATETIME'],
+    ['reversal_verification_notes', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_verification_notes TEXT'],
+    ['reversal_evidence_reference', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_reference TEXT'],
+    ['reversal_evidence_source', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_source TEXT'],
+    ['reversal_evidence_file_path', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_file_path TEXT'],
+    ['reversal_evidence_original_name', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_original_name TEXT'],
+    ['reversal_evidence_mime_type', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_mime_type TEXT'],
+    ['reversal_evidence_size_bytes', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_size_bytes INTEGER'],
+    ['reversal_evidence_sha256', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_evidence_sha256 TEXT'],
+    ['reversal_reconciled_by', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_reconciled_by TEXT'],
+    ['reversal_reconciled_at', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_reconciled_at DATETIME'],
+    ['reversal_reconciliation_notes', 'ALTER TABLE wallet_withdrawal_requests ADD COLUMN reversal_reconciliation_notes TEXT'],
+  ];
+  for (const [col, sql] of missingV25WdrAlters) {
+    if (!wdrV25ColNames.has(col)) {
+      await targetDb.exec(sql);
+    }
+  }
+
+  await targetDb.exec(`
+    CREATE INDEX IF NOT EXISTS idx_wwdr_reversal_status ON wallet_withdrawal_requests(reversal_status, status);
+    CREATE INDEX IF NOT EXISTS idx_wwdr_reversal_ext_ref ON wallet_withdrawal_requests(reversal_external_reference);
   `);
 }

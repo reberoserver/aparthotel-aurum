@@ -4338,7 +4338,7 @@ export async function runAutomatedTestSuite(): Promise<{
         }
         refundTopUpTxId = refundRes.data.transaction.id;
 
-        // Idempotent replay with same idempotencyKey must NOT double credit
+        // Idempotent replay with same idempotencyKey and identical payload must NOT double credit
         const refundReplay = await apiCall('POST', `/admin/wallets/${mem1UserId}/topup`, {
           token: adminToken,
           uniqueIp: true,
@@ -4346,6 +4346,7 @@ export async function runAutomatedTestSuite(): Promise<{
             amount: 4000,
             classification: 'REFUND',
             reason: 'Membership billing overcharge reimbursement',
+            externalReference: 'REF-INV-2026-01',
             idempotencyKey: 'TEST68-REFUND-1',
           },
         });
@@ -10987,6 +10988,19 @@ export async function runAutomatedTestSuite(): Promise<{
               '2026.11.24_v24_clean_usd_referral_schema',
             ],
           },
+          {
+            order: 25,
+            version: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
+            file: 'db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql',
+            tokens: [
+              'CREATE TABLE IF NOT EXISTS financial_idempotency_keys',
+              'ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64)',
+              'ADD COLUMN IF NOT EXISTS reversal_submitted_by VARCHAR(64)',
+              'ADD COLUMN IF NOT EXISTS reversal_verified_by VARCHAR(64)',
+              'ADD COLUMN IF NOT EXISTS reversal_evidence_sha256 VARCHAR(64)',
+              '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
+            ],
+          },
         ];
 
         const preMigReportPath = path.resolve(process.cwd(), 'db', 'pre_migration_022_report.sql');
@@ -11001,8 +11015,8 @@ export async function runAutomatedTestSuite(): Promise<{
         }
 
         const plan = new MysqlDatabase().getMigrationPlan();
-        if (plan.length !== 24) {
-          throw new Error(`Expected 24 migrations in MysqlDatabase.getMigrationPlan(), got ${plan.length}`);
+        if (plan.length !== 25) {
+          throw new Error(`Expected 25 migrations in MysqlDatabase.getMigrationPlan(), got ${plan.length}`);
         }
 
         const checksumFile = path.resolve(process.cwd(), 'db', 'MIGRATION_CHECKSUMS.sha256');
@@ -11012,8 +11026,8 @@ export async function runAutomatedTestSuite(): Promise<{
           if (!m) throw new Error(`Malformed checksum manifest entry: ${line}`);
           manifestMap.set(m[2].trim(), m[1].toLowerCase());
         }
-        if (manifestMap.size !== 24) {
-          throw new Error(`Expected 24 entries in db/MIGRATION_CHECKSUMS.sha256, got ${manifestMap.size}`);
+        if (manifestMap.size !== 25) {
+          throw new Error(`Expected 25 entries in db/MIGRATION_CHECKSUMS.sha256, got ${manifestMap.size}`);
         }
 
         for (const exp of expectedMigrations) {
@@ -11052,7 +11066,7 @@ export async function runAutomatedTestSuite(): Promise<{
           }
         }
 
-        return 'Verified 24/24 migration files, V16-V24 MariaDB DDL constructs, MysqlDatabase plan parity, and V1-V24 SHA-256 checksums.';
+        return 'Verified 25/25 migration files, V16-V25 MariaDB DDL constructs, MysqlDatabase plan parity, and V1-V25 SHA-256 checksums.';
       });
 
       // =====================================================================
@@ -11627,7 +11641,10 @@ export async function runAutomatedTestSuite(): Promise<{
       // AURUM STEP 1 — USD-ONLY ENFORCEMENT & HISTORICAL PRESERVATION (USD-01 .. USD-09)
       // =====================================================================
       const usdTs = Date.now();
-      const createIsolatedAdmin = async (tag: string, roleId: 'ROLE_SUPER_ADMIN' | 'ROLE_FINANCE_ADMIN' = 'ROLE_SUPER_ADMIN') => {
+      const createIsolatedAdmin = async (
+        tag: string,
+        roleId: 'ROLE_SUPER_ADMIN' | 'ROLE_FINANCE_ADMIN' | 'ROLE_FINANCE_OFFICER' = 'ROLE_SUPER_ADMIN'
+      ) => {
         const aid = `usr_usd_${tag}_${usdTs}`;
         const atok = `hsess_usd_${tag}_${usdTs}`;
         const aExpSql = toSqlDateTime(new Date(Date.now() + 86400000));
@@ -13221,35 +13238,79 @@ export async function runAutomatedTestSuite(): Promise<{
           return `midAvail=${midW.available_balance}, midRes=${midW.reserved_payout_balance} -> endAvail=${endW.available_balance}, endRes=${endW.reserved_payout_balance}, failId=${failId}, dupFail=409, balanced=${inv.isBalanced}`;
         });
 
-        // TEST-175: Post-Settlement Payout Reversal (COMPLETED -> REVERSED)
-        await test('TEST-175', 'WITHDRAWAL_LIFECYCLE', 'Completed Payout Reversal Debits Paid Earnings, Credits Available Balance & Blocks Duplicate Reversal', async () => {
+        // TEST-175: Post-Settlement Payout Reversal (COMPLETED -> REVERSAL_PENDING -> REVERSED with dual control + evidence)
+        await test('TEST-175', 'WITHDRAWAL_LIFECYCLE', 'Completed Payout Reversal Requires Proof & Dual Control, Credits Available Balance & Blocks Duplicate Reversal', async () => {
           const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wCompMember.userId]);
-          // Verifier (usdAdmin2) cannot self-reverse
+          // Verifier (usdAdmin2) cannot submit reversal on payout they confirmed
           const verifierSelfRev = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
             token: usdAdmin2.token,
             uniqueIp: true,
-            body: { action: 'REVERSE_PAYOUT', reversalReference: `REV-PAY-${wCompTs}`, notes: 'Attempt self reverse by verifier' },
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `REV-PAY-${wCompTs}`,
+              evidenceReference: `EVID-REV-${wCompTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'bank_return_175.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Attempt self reverse by settlement verifier',
+            },
           });
           if (verifierSelfRev.status !== 403) {
             throw new Error(`Expected 403 SoD for settlement verifier reversing payout, got ${verifierSelfRev.status}`);
           }
 
-          const revRes = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
+          // Step 1: Submit reversal proof (usdAdmin3) -> 202 REVERSAL_PENDING with ZERO wallet credit
+          const revSub = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
             body: {
-              action: 'REVERSE_PAYOUT',
+              action: 'SUBMIT_PAYOUT_REVERSAL',
               reversalReference: `BANK-RETURN-${wCompTs}-175`,
+              evidenceReference: `MT103-RETURN-${wCompTs}-175`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'bank_return_175.png',
+              reversalEvidenceMimeType: 'image/png',
               notes: 'Bank returned settled wire due to closed destination IBAN',
+            },
+          });
+          const pendingDbWdr = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [wdrCompletedId]);
+          if (pendingDbWdr?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(
+              path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pendingDbWdr.reversal_evidence_file_path))
+            );
+          }
+          const midW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wCompMember.userId]);
+          if (revSub.status !== 202 || pendingDbWdr?.status !== 'REVERSAL_PENDING' || Number(midW.available_balance) !== 0) {
+            throw new Error(`Step 1 reversal submission mismatch: status=${revSub.status}, db=${pendingDbWdr?.status}, midAvail=${midW?.available_balance}`);
+          }
+
+          // Submitter (usdAdmin3) cannot self-verify
+          const selfVerify = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Submitter self-verify attempt must be rejected' },
+          });
+          if (selfVerify.status !== 403) {
+            throw new Error(`Expected 403 dual-control rejection for self-verify, got ${selfVerify.status}`);
+          }
+
+          // Step 2: Independent admin (adminToken) verifies return -> 200 REVERSED
+          const revRes = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              action: 'VERIFY_PAYOUT_REVERSAL',
+              notes: 'Independently confirmed bank return receipt and MT103 credit advice',
             },
           });
           const dupRev = await apiCall('POST', `/admin/wallets/withdrawals/${wdrCompletedId}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
             body: {
-              action: 'REVERSE_PAYOUT',
-              reversalReference: `BANK-RETURN-${wCompTs}-175-DUP`,
-              notes: 'Duplicate reversal attempt',
+              action: 'VERIFY_PAYOUT_REVERSAL',
+              notes: 'Duplicate reversal verification attempt',
             },
           });
           const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wCompMember.userId]);
@@ -13269,7 +13330,7 @@ export async function runAutomatedTestSuite(): Promise<{
           ) {
             throw new Error(`Payout reversal mismatch: revRes=${revRes.status}/${JSON.stringify(revRes.data)}, endW=${JSON.stringify(endW)}, inv=${JSON.stringify(inv)}`);
           }
-          return `startAvail=${startW.available_balance}, startPaid=${startW.total_paid_earnings} -> endAvail=${endW.available_balance}, endPaid=${endW.total_paid_earnings}, revTx=${revTx.id}, dupRev=409, balanced=${inv.isBalanced}`;
+          return `startAvail=${startW.available_balance}, startPaid=${startW.total_paid_earnings} -> pendingAvail=${midW.available_balance} -> endAvail=${endW.available_balance}, endPaid=${endW.total_paid_earnings}, revTx=${revTx.id}, dupRev=409, balanced=${inv.isBalanced}`;
         });
 
         // TEST-176: Concurrent Deposit Approval & Withdrawal Request Race Safety
@@ -13965,11 +14026,31 @@ export async function runAutomatedTestSuite(): Promise<{
             throw new Error(`Payout batch mapping did not recover after ambiguity was removed: ${JSON.stringify(invBatchOnlyRestored)}`);
           }
 
-          // 4) Reverse settled linked withdrawal #1 -> paid becomes 0 even though historical payout_item remains SETTLED
-          const revLinked = await apiCall('POST', `/admin/wallets/withdrawals/${w1Id}/decision`, {
+          // 4) Reverse settled linked withdrawal #1 via 2-step dual-control proof -> paid becomes 0 even though historical payout_item remains SETTLED
+          const revLinkedSub = await apiCall('POST', `/admin/wallets/withdrawals/${w1Id}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
-            body: { action: 'REVERSE_PAYOUT', reversalReference: `REV-DEDUP1-${wCompTs}`, notes: 'Reversed linked batch payout test' },
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `REV-DEDUP1-${wCompTs}`,
+              evidenceReference: `EVID-DEDUP1-${wCompTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'dedup1_return.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Submitted linked batch payout return proof',
+            },
+          });
+          const w1Pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [w1Id]);
+          if (w1Pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(
+              path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(w1Pending.reversal_evidence_file_path))
+            );
+          }
+          const revLinked = await apiCall('POST', `/admin/wallets/withdrawals/${w1Id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Verified linked batch payout return proof' },
           });
           const invReversed = await verifyV23Invariants(dedupMem.userId);
           const treasReversed = await apiCall('GET', '/admin/wallets/treasury-reconciliation', { token: adminToken });
@@ -13978,6 +14059,7 @@ export async function runAutomatedTestSuite(): Promise<{
             Number(treasReversed.data?.actualCashHeld?.netActualCashHeldUsd || 0) -
             Number(treasBefore.data?.actualCashHeld?.netActualCashHeldUsd || 0);
           if (
+            revLinkedSub.status !== 202 ||
             revLinked.status !== 200 ||
             !invReversed.isBalanced ||
             invReversed.totalPaid !== 0 ||
@@ -13986,7 +14068,7 @@ export async function runAutomatedTestSuite(): Promise<{
             newDiffsReversed.length !== 0 ||
             revCashDelta !== 0
           ) {
-            throw new Error(`Reversed linked withdrawal check failed: status=${revLinked.status}, inv=${JSON.stringify(invReversed)}, newDiffs=${JSON.stringify(newDiffsReversed)}, revCashDelta=${revCashDelta}`);
+            throw new Error(`Reversed linked withdrawal check failed: sub=${revLinkedSub.status}, status=${revLinked.status}, inv=${JSON.stringify(invReversed)}, newDiffs=${JSON.stringify(newDiffsReversed)}, revCashDelta=${revCashDelta}`);
           }
 
           // 5) Tampering linked payout_item amount must be flagged unbalanced
@@ -14055,22 +14137,40 @@ export async function runAutomatedTestSuite(): Promise<{
           const treasBeforeRev = await apiCall('GET', '/admin/wallets/treasury-reconciliation', { token: adminToken });
           const beforeDiffCount = (treasBeforeRev.data?.reconciliationStatus?.unexplainedDifferences || []).length;
 
-          const doRev = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+          const subRev = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
             body: {
-              action: 'REVERSE_PAYOUT',
+              action: 'SUBMIT_PAYOUT_REVERSAL',
               reversalReference: `RET-REVSEQ-${wCompTs}`,
-              notes: 'Receiving bank returned wire; restoring available funds',
+              evidenceReference: `EVID-REVSEQ-${wCompTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'revseq_return.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Receiving bank returned wire; submitted proof for dual verification',
+            },
+          });
+          const wPending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [wId]);
+          if (wPending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(
+              path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(wPending.reversal_evidence_file_path))
+            );
+          }
+          const doRev = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              action: 'VERIFY_PAYOUT_REVERSAL',
+              notes: 'Independently verified returned wire advice; restoring available funds',
             },
           });
           const dupRev = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
             token: usdAdmin3.token,
             uniqueIp: true,
             body: {
-              action: 'REVERSE_PAYOUT',
-              reversalReference: `RET-REVSEQ-${wCompTs}-DUP`,
-              notes: 'Duplicate reversal must fail',
+              action: 'VERIFY_PAYOUT_REVERSAL',
+              notes: 'Duplicate reversal verification must fail',
             },
           });
 
@@ -14086,6 +14186,7 @@ export async function runAutomatedTestSuite(): Promise<{
           const inv = await verifyV23Invariants(revSeqMem.userId);
 
           if (
+            subRev.status !== 202 ||
             doRev.status !== 200 ||
             dupRev.status !== 409 ||
             !origDisbTx ||
@@ -14097,16 +14198,16 @@ export async function runAutomatedTestSuite(): Promise<{
             Number(afterDisbTx.balance_after) !== Number(origDisbTx.balance_after) ||
             compRevTx?.transaction_type !== 'PAYOUT_REVERSAL_CREDIT' ||
             compRevTx?.reversed_transaction_id !== origDisbTx.id ||
-            events.map((e) => e.action).join(',') !== 'REQUESTED,APPROVE,START_PROCESSING,CONFIRM_SETTLEMENT,REVERSE_PAYOUT' ||
+            events.map((e) => e.action).join(',') !== 'REQUESTED,APPROVE,START_PROCESSING,CONFIRM_SETTLEMENT,SUBMIT_PAYOUT_REVERSAL,VERIFY_PAYOUT_REVERSAL' ||
             !inv.isBalanced ||
             afterDiffCount !== beforeDiffCount ||
             Number(treasAfterRev.data.actualCashHeld.netActualCashHeldUsd) - Number(treasBeforeRev.data.actualCashHeld.netActualCashHeldUsd) !== 1200 ||
             Number(treasAfterRev.data.actualCashHeld.reversedWithdrawalsReturnedUsd) - Number(treasBeforeRev.data.actualCashHeld.reversedWithdrawalsReturnedUsd) !== 1200
           ) {
-            throw new Error(`Payout reversal full sequence assertion failed: orig=${JSON.stringify(origDisbTx)}, after=${JSON.stringify(afterDisbTx)}, events=${JSON.stringify(events)}, inv=${JSON.stringify(inv)}, diffCounts=${beforeDiffCount}->${afterDiffCount}`);
+            throw new Error(`Payout reversal full sequence assertion failed: sub=${subRev.status}, rev=${doRev.status}, orig=${JSON.stringify(origDisbTx)}, after=${JSON.stringify(afterDisbTx)}, events=${JSON.stringify(events)}, inv=${JSON.stringify(inv)}, diffCounts=${beforeDiffCount}->${afterDiffCount}`);
           }
 
-          return `origTxPreserved=${afterDisbTx.id}(${afterDisbTx.status}/${afterDisbTx.amount}), compTx=${compRevTx.id}, events=5(REQUEST->REVERSE_PAYOUT), cashDelta=+1200, dupRev=409, zeroNewTreasuryDiffs=true`;
+          return `origTxPreserved=${afterDisbTx.id}(${afterDisbTx.status}/${afterDisbTx.amount}), compTx=${compRevTx.id}, events=6(REQUESTED->VERIFY_PAYOUT_REVERSAL), cashDelta=+1200, dupRev=409, zeroNewTreasuryDiffs=true`;
         });
 
         // TEST-185: Full Wallet & Treasury Reconciliation Balance Sheet Proof Across All Buckets (Clean Isolated DB)
@@ -14270,13 +14371,33 @@ export async function runAutomatedTestSuite(): Promise<{
               uniqueIp: true,
               body: { action: 'CONFIRM_SETTLEMENT', notes: 'Confirmed initial bank dispatch' },
             });
-            const rRev = await apiCall('POST', `/admin/wallets/withdrawals/${wRevId}/decision`, {
+            const rSubRev = await apiCall('POST', `/admin/wallets/withdrawals/${wRevId}/decision`, {
               token: bsAdmin3Tok,
               uniqueIp: true,
-              body: { action: 'REVERSE_PAYOUT', reversalReference: `BS-RET-${bsTs}`, notes: 'Bank bounced wire back to treasury' },
+              body: {
+                action: 'SUBMIT_PAYOUT_REVERSAL',
+                reversalReference: `BS-RET-${bsTs}`,
+                evidenceReference: `BS-EVID-RET-${bsTs}`,
+                evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+                reversalEvidenceBase64: samplePngDataUri,
+                reversalEvidenceFileName: 'bs_return.png',
+                reversalEvidenceMimeType: 'image/png',
+                notes: 'Bank bounced wire back to treasury — proof submitted',
+              },
             });
-            if (rApv.status !== 200 || rProc.status !== 200 || rSettle.status !== 200 || rRev.status !== 200) {
-              throw new Error(`Reversed withdrawal flow failed: ${[rApv.status, rProc.status, rSettle.status, rRev.status].join(',')}`);
+            const bsPending = await bsDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [wRevId]);
+            if (bsPending?.reversal_evidence_file_path) {
+              wCompEvidencePaths.push(
+                path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(bsPending.reversal_evidence_file_path))
+              );
+            }
+            const rRev = await apiCall('POST', `/admin/wallets/withdrawals/${wRevId}/decision`, {
+              token: bsAdmin1Tok,
+              uniqueIp: true,
+              body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Independently verified bank bounce advice for treasury balance sheet proof' },
+            });
+            if (rApv.status !== 200 || rProc.status !== 200 || rSettle.status !== 200 || rSubRev.status !== 202 || rRev.status !== 200) {
+              throw new Error(`Reversed withdrawal flow failed: ${[rApv.status, rProc.status, rSettle.status, rSubRev.status, rRev.status].join(',')}`);
             }
 
             const inv = await verifyV23Invariants('bs_mem1');
@@ -14361,6 +14482,1375 @@ export async function runAutomatedTestSuite(): Promise<{
               if (fs.existsSync(`${bsPath}${suffix}`)) fs.unlinkSync(`${bsPath}${suffix}`);
             }
           }
+        });
+
+        // =====================================================================
+        // AURUM v1.3.6 — WALLET SECURITY HARDENING SUITE (WSEC-01 .. WSEC-25)
+        // Idempotency Ownership & Canonical Payload Binding + Reversal Proof
+        // =====================================================================
+        const wsecTs = Date.now();
+        const { applyWalletTransactionInTrx } = await import('./walletService.ts');
+        const { applyMarketingBudgetTransactionInTrx } = await import('./referralService.ts');
+        const { reserveCompanyTaskBudgetInTrx } = await import('./companyFundingService.ts');
+
+        const wsecMemA = await createTestMemberWithCurrency({ tag: 'wsec_a', currency: 'USD' });
+        const wsecMemB = await createTestMemberWithCurrency({ tag: 'wsec_b', currency: 'USD' });
+        const seedWsecBalance = async (userId: string, amount: number, reason: string) => {
+          const topRes = await apiCall('POST', `/admin/wallets/${userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { amount, classification: 'PAYMENT_CORRECTION', reason },
+          });
+          if (topRes.status === 202 && topRes.data?.adjustmentRequest?.id) {
+            const dec = await apiCall('POST', `/admin/wallets/adjustments/${topRes.data.adjustmentRequest.id}/decision`, {
+              token: usdAdmin2.token,
+              uniqueIp: true,
+              body: { decision: 'APPROVE', notes: `Dual-control approval for ${reason}` },
+            });
+            if (dec.status !== 200) {
+              throw new Error(`Failed dual-approving WSEC seed topup: ${dec.status} ${JSON.stringify(dec.data)}`);
+            }
+          } else if (topRes.status !== 200 && topRes.status !== 201) {
+            throw new Error(`Failed seeding WSEC balance: ${topRes.status} ${JSON.stringify(topRes.data)}`);
+          }
+        };
+        await seedWsecBalance(wsecMemA.userId, 25000, 'Seed $250.00 for WSEC idempotency and reversal security tests');
+        await seedWsecBalance(wsecMemB.userId, 15000, 'Seed $150.00 for WSEC cross-member tests');
+
+        // Helper: create & settle a USD withdrawal for reversal security tests
+        const createSettledWsecWithdrawal = async (member: { userId: string; token: string }, tag: string, amount = 1200) => {
+          const wReq = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: member.token,
+            uniqueIp: true,
+            body: { amount, idempotencyKey: `WSEC-WDR-${tag}-${wsecTs}` },
+          });
+          if (wReq.status !== 201) {
+            throw new Error(`Helper withdrawal creation failed (${tag}): ${wReq.status} ${JSON.stringify(wReq.data)}`);
+          }
+          const wId = wReq.data.withdrawal.id as string;
+          const apv = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'APPROVE', notes: `Approve WSEC ${tag}` },
+          });
+          const proc = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              action: 'START_PROCESSING',
+              payoutChannel: 'USD_BANK_TRANSFER_MANUAL',
+              externalReference: `WSEC-OUT-${tag}-${wsecTs}`,
+              evidenceReference: `WSEC-SLIP-${tag}-${wsecTs}`,
+              notes: `Process WSEC ${tag}`,
+            },
+          });
+          const settle = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+            token: usdAdmin2.token,
+            uniqueIp: true,
+            body: { action: 'CONFIRM_SETTLEMENT', notes: `Settle WSEC ${tag}` },
+          });
+          if (apv.status !== 200 || proc.status !== 200 || settle.status !== 200) {
+            throw new Error(`Helper settlement failed (${tag}): ${apv.status}/${proc.status}/${settle.status}`);
+          }
+          return (await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [wId])) as any;
+        };
+
+        const samplePdfBase64 = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n%%EOF\n', 'utf8').toString('base64')}`;
+        const sharedWdrKey = `WSEC-SHARED-WDR-${wsecTs}`;
+        let sharedWdrId = '';
+        let sharedWdrRef = '';
+
+        // WSEC-01: Identical withdrawal retry with same idempotency key replays cleanly
+        await test('WSEC-01', 'IDEMPOTENCY_SECURITY', 'Identical Withdrawal Retry Replays Original Withdrawal Without Double Reservation or Ledger Entry', async () => {
+          const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const first = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            headers: { 'Idempotency-Key': sharedWdrKey },
+            body: { amount: 2000, destinationPhone: '+243810000777' },
+          });
+          if (first.status !== 201 || first.data?.idempotentReplay !== false) {
+            throw new Error(`Expected 201 initial withdrawal, got ${first.status} ${JSON.stringify(first.data)}`);
+          }
+          sharedWdrId = first.data.withdrawal.id;
+          sharedWdrRef = first.data.withdrawal.request_reference;
+
+          const replay = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2000, destinationPhone: '+243810000777', idempotencyKey: sharedWdrKey },
+          });
+          const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const txCnt = await testDb.queryOne<any>(
+            "SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE user_id = ? AND idempotency_key = ?",
+            [wsecMemA.userId, `WDR-RES-${sharedWdrKey}`]
+          );
+          const wdrCnt = await testDb.queryOne<any>(
+            'SELECT COUNT(*) AS cnt FROM wallet_withdrawal_requests WHERE idempotency_key = ?',
+            [sharedWdrKey]
+          );
+          const inv = await verifyV23Invariants(wsecMemA.userId);
+          if (
+            replay.status !== 200 ||
+            replay.data?.idempotentReplay !== true ||
+            replay.data?.withdrawal?.id !== sharedWdrId ||
+            Number(endW.available_balance) !== Number(startW.available_balance) - 2000 ||
+            Number(endW.reserved_payout_balance) !== Number(startW.reserved_payout_balance) + 2000 ||
+            Number(txCnt?.cnt) !== 1 ||
+            Number(wdrCnt?.cnt) !== 1 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Withdrawal replay mismatch: replay=${replay.status}/${JSON.stringify(replay.data)}, txCnt=${txCnt?.cnt}, wdrCnt=${wdrCnt?.cnt}`);
+          }
+          return `wdrId=${sharedWdrId}, replay=200(idempotentReplay=true), txCnt=1, wdrCnt=1, balanced=true`;
+        });
+
+        // WSEC-02: Same member reuses withdrawal key with different amount -> 409
+        await test('WSEC-02', 'IDEMPOTENCY_SECURITY', 'Same Member Reusing Withdrawal Idempotency Key With Different Amount Fails 409 Without Balance Mutation', async () => {
+          const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const conflict = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2500, destinationPhone: '+243810000777', idempotencyKey: sharedWdrKey },
+          });
+          const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          if (
+            conflict.status !== 409 ||
+            conflict.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT' ||
+            Number(endW.available_balance) !== Number(startW.available_balance) ||
+            Number(endW.reserved_payout_balance) !== Number(startW.reserved_payout_balance)
+          ) {
+            throw new Error(`Expected 409 IDEMPOTENCY_KEY_CONFLICT for amount mismatch, got ${conflict.status} ${JSON.stringify(conflict.data)}`);
+          }
+          return `amountMismatch=409(${conflict.data.code}), balanceUnchanged=true`;
+        });
+
+        // WSEC-03: Same member differing currency -> blocked before mutation (HTTP currency guard + direct TRX 409 conflict)
+        await test('WSEC-03', 'IDEMPOTENCY_SECURITY', 'Differing Currency Reusing Idempotency Key Is Rejected Without Ledger Mutation', async () => {
+          const httpNonUsd = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2000, currency: 'CDF', destinationPhone: '+243810000777', idempotencyKey: sharedWdrKey },
+          });
+          if (httpNonUsd.status !== 400 && httpNonUsd.status !== 409) {
+            throw new Error(`Expected 400/409 for non-USD withdrawal key reuse, got ${httpNonUsd.status}`);
+          }
+
+          let txConflictCode = '';
+          let txConflictStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyWalletTransactionInTrx(trx, {
+                userId: wsecMemA.userId,
+                transactionType: 'WITHDRAWAL_RESERVED',
+                transactionCategory: 'WITHDRAWAL_REQUEST',
+                direction: 'DEBIT',
+                amount: 2000,
+                currency: 'CDF',
+                bucketTarget: 'RESERVE_HOLD',
+                status: 'PENDING',
+                referenceType: 'WITHDRAWAL_REQUEST',
+                referenceId: sharedWdrId,
+                fundingSourceType: 'WALLET_WITHDRAWAL',
+                description: 'Currency mismatch probe',
+                idempotencyKey: `WDR-RES-${sharedWdrKey}`,
+              });
+            } catch (err: any) {
+              txConflictStatus = Number(err?.statusCode || 0);
+              txConflictCode = String(err?.code || '');
+            }
+          });
+          if (txConflictStatus !== 409 || (txConflictCode !== 'CURRENCY_MISMATCH' && txConflictCode !== 'IDEMPOTENCY_KEY_CONFLICT')) {
+            throw new Error(`Expected direct applyWalletTransactionInTrx currency mismatch 409, got ${txConflictStatus}/${txConflictCode}`);
+          }
+
+          // Also verify financial_idempotency_keys blocks currency mismatch even if wallet itself were USD
+          const cdfBoundKey = `WSEC-CUR-BOUND-${wsecTs}`;
+          await testDb.execute(
+            `INSERT INTO financial_idempotency_keys (idempotency_key, owner_id, operation_type, amount, currency, reference_type, reference_id, payload_hash)
+             VALUES (?, ?, 'PAYMENT_CORRECTION_CREDIT', 500, 'CDF', 'ADMIN_CORRECTION', ?, ?)`,
+            [cdfBoundKey, wsecMemA.userId, `cur_ref_${wsecTs}`, '0'.repeat(64)]
+          );
+          let idempCurStatus = 0;
+          let idempCurCode = '';
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyWalletTransactionInTrx(trx, {
+                userId: wsecMemA.userId,
+                transactionType: 'PAYMENT_CORRECTION_CREDIT',
+                transactionCategory: 'PAYMENT_CORRECTION',
+                direction: 'CREDIT',
+                amount: 500,
+                currency: 'USD',
+                bucketTarget: 'AVAILABLE',
+                status: 'COMPLETED',
+                referenceType: 'ADMIN_CORRECTION',
+                referenceId: `cur_ref_${wsecTs}`,
+                fundingSourceType: 'AURUM_ADMIN_ADJUSTMENT',
+                actorId: adminUserId,
+                description: 'USD reuse of CDF-bound idempotency key',
+                idempotencyKey: cdfBoundKey,
+              });
+            } catch (err: any) {
+              idempCurStatus = Number(err?.statusCode || 0);
+              idempCurCode = String(err?.code || '');
+            }
+          });
+          if (idempCurStatus !== 409 || idempCurCode !== 'IDEMPOTENCY_KEY_CONFLICT') {
+            throw new Error(`Expected 409 IDEMPOTENCY_KEY_CONFLICT on CDF->USD key reuse, got ${idempCurStatus}/${idempCurCode}`);
+          }
+          return `httpNonUsd=${httpNonUsd.status}, trxCurrencyMismatch=${txConflictStatus}(${txConflictCode}), idempCurrencyConflict=${idempCurStatus}(${idempCurCode})`;
+        });
+
+        // WSEC-04: Phone normalization equivalence vs differing destinationPhone conflict
+        await test('WSEC-04', 'IDEMPOTENCY_SECURITY', 'Equivalent Formatted Phone Replays 200 While Differing Destination Phone Fails 409', async () => {
+          const equivReplay = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2000, destinationPhone: ' +243 81-000-0777 ', idempotencyKey: sharedWdrKey },
+          });
+          const diffPhone = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2000, destinationPhone: '+243810000888', idempotencyKey: sharedWdrKey },
+          });
+          if (
+            equivReplay.status !== 200 ||
+            equivReplay.data?.idempotentReplay !== true ||
+            equivReplay.data?.withdrawal?.id !== sharedWdrId ||
+            diffPhone.status !== 409 ||
+            diffPhone.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT'
+          ) {
+            throw new Error(`Phone equivalence/conflict mismatch: equiv=${equivReplay.status}, diff=${diffPhone.status}/${JSON.stringify(diffPhone.data)}`);
+          }
+          return `normalizedPhoneReplay=200, differentPhoneConflict=409`;
+        });
+
+        // WSEC-05: Cross-member idempotency key reuse -> 409 + zero leakage
+        await test('WSEC-05', 'IDEMPOTENCY_SECURITY', 'Cross-Member Idempotency Key Reuse Fails 409 With Zero Leakage of Original Member Data', async () => {
+          const memBStart = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const cross = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemB.token,
+            uniqueIp: true,
+            body: { amount: 2000, destinationPhone: '+243810000777', idempotencyKey: sharedWdrKey },
+          });
+          const memBEnd = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const serialized = JSON.stringify(cross.data || {});
+          if (
+            cross.status !== 409 ||
+            cross.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT' ||
+            serialized.includes(sharedWdrId) ||
+            serialized.includes(sharedWdrRef) ||
+            serialized.includes(wsecMemA.userId) ||
+            serialized.includes('+243810000777') ||
+            Number(memBEnd.available_balance) !== Number(memBStart.available_balance) ||
+            Number(memBEnd.reserved_payout_balance) !== Number(memBStart.reserved_payout_balance)
+          ) {
+            throw new Error(`Cross-member key reuse check failed or leaked data: ${cross.status} ${serialized}`);
+          }
+          return `crossMember=409, zeroDataLeakage=true, memBBalanceIntact=true`;
+        });
+
+        // WSEC-06: Cross-operation idempotency key reuse -> 409 across deposit / checkout / topup
+        await test('WSEC-06', 'IDEMPOTENCY_SECURITY', 'Cross-Operation Idempotency Key Reuse Fails 409 Across Deposit, Checkout, and Admin Topup', async () => {
+          const depCross = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: {
+              amount: 2000,
+              paymentMethod: 'CASH_OFFICE_USD',
+              externalReference: `CROSS-OP-DEP-${wsecTs}`,
+              idempotencyKey: sharedWdrKey,
+            },
+          });
+          const chkCross = await apiCall('POST', '/memberships/subscribe', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { planId: mtPlanUsdStarterId, paymentMethod: 'WALLET', currency: 'USD', idempotencyKey: sharedWdrKey },
+          });
+          const topupCross = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              amount: 2000,
+              classification: 'PAYMENT_CORRECTION',
+              reason: 'Cross-operation topup collision check',
+              idempotencyKey: sharedWdrKey,
+            },
+          });
+          if (
+            depCross.status !== 409 ||
+            chkCross.status !== 409 ||
+            topupCross.status !== 409 ||
+            depCross.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT' ||
+            chkCross.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT' ||
+            topupCross.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT'
+          ) {
+            throw new Error(`Cross-operation conflict failed: dep=${depCross.status}, chk=${chkCross.status}, topup=${topupCross.status}`);
+          }
+          return `depositCrossOp=409, checkoutCrossOp=409, topupCrossOp=409`;
+        });
+
+        // WSEC-07: Direct applyWalletTransactionInTrx ownership, operation, amount, referenceType, referenceId, description checks
+        await test('WSEC-07', 'IDEMPOTENCY_SECURITY', 'applyWalletTransactionInTrx Strictly Validates Owner, Operation, Amount, Currency, Reference & Payload Hash', async () => {
+          const directKey = `WSEC-DIRECT-${wsecTs}`;
+          const baseInput = {
+            userId: wsecMemA.userId,
+            transactionType: 'PAYMENT_CORRECTION_CREDIT',
+            transactionCategory: 'PAYMENT_CORRECTION',
+            direction: 'CREDIT' as const,
+            amount: 500,
+            currency: 'USD',
+            bucketTarget: 'AVAILABLE' as const,
+            status: 'COMPLETED' as const,
+            referenceType: 'ADMIN_CORRECTION',
+            referenceId: `corr_ref_${wsecTs}`,
+            fundingSourceType: 'AURUM_ADMIN_ADJUSTMENT',
+            actorId: adminUserId,
+            description: 'Direct trx idempotency test credit',
+            reason: 'Direct test seed',
+            idempotencyKey: directKey,
+          };
+
+          const first = await testDb.transaction((trx) => applyWalletTransactionInTrx(trx, baseInput));
+          const replay = await testDb.transaction((trx) => applyWalletTransactionInTrx(trx, { ...baseInput }));
+          if (first.idempotentReplay !== false || replay.idempotentReplay !== true || replay.transaction.id !== first.transaction.id) {
+            throw new Error(`Expected identical direct trx replay: first=${first.idempotentReplay}, replay=${replay.idempotentReplay}`);
+          }
+
+          const mutations: Array<{ label: string; patch: Partial<typeof baseInput> }> = [
+            { label: 'userId', patch: { userId: wsecMemB.userId } },
+            { label: 'transactionType', patch: { transactionType: 'REFUND_CREDIT' } },
+            { label: 'amount', patch: { amount: 600 } },
+            { label: 'referenceType', patch: { referenceType: 'OTHER_REF_TYPE' } },
+            { label: 'referenceId', patch: { referenceId: `other_${wsecTs}` } },
+            { label: 'description', patch: { description: 'Tampered description text' } },
+          ];
+
+          for (const m of mutations) {
+            let status = 0;
+            let code = '';
+            await testDb.transaction(async (trx) => {
+              try {
+                await applyWalletTransactionInTrx(trx, { ...baseInput, ...m.patch });
+              } catch (err: any) {
+                status = Number(err?.statusCode || 0);
+                code = String(err?.code || '');
+              }
+            });
+            if (status !== 409 || code !== 'IDEMPOTENCY_KEY_CONFLICT') {
+              throw new Error(`Mutation '${m.label}' did not trigger 409 IDEMPOTENCY_KEY_CONFLICT (got ${status}/${code})`);
+            }
+          }
+          const cnt = await testDb.queryOne<any>('SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE idempotency_key = ?', [directKey]);
+          if (Number(cnt?.cnt) !== 1) {
+            throw new Error(`Expected exactly 1 transaction for ${directKey}, found ${cnt?.cnt}`);
+          }
+          return `identicalReplay=true, verifiedMutations=${mutations.length}(all 409), txRows=1`;
+        });
+
+        // WSEC-08: Concurrent identical withdrawal retries -> single reservation & zero 500s
+        await test('WSEC-08', 'IDEMPOTENCY_SECURITY', 'Concurrent Identical Withdrawal Retries Create Exactly One Reservation Without 500 Errors', async () => {
+          const concKey = `WSEC-CONC-IDENT-${wsecTs}`;
+          const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const resps = await Promise.all([
+            apiCall('POST', '/wallet/withdrawals/request', {
+              token: wsecMemB.token,
+              uniqueIp: true,
+              body: { amount: 1100, destinationPhone: '+243810000555', idempotencyKey: concKey },
+            }),
+            apiCall('POST', '/wallet/withdrawals/request', {
+              token: wsecMemB.token,
+              uniqueIp: true,
+              body: { amount: 1100, destinationPhone: '+243810000555', idempotencyKey: concKey },
+            }),
+            apiCall('POST', '/wallet/withdrawals/request', {
+              token: wsecMemB.token,
+              uniqueIp: true,
+              body: { amount: 1100, destinationPhone: '+243810000555', idempotencyKey: concKey },
+            }),
+          ]);
+          const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const rows = await testDb.queryAll<any>('SELECT id FROM wallet_withdrawal_requests WHERE idempotency_key = ?', [concKey]);
+          const inv = await verifyV23Invariants(wsecMemB.userId);
+          const createdCount = resps.filter((r) => r.status === 201).length;
+          const replayCount = resps.filter((r) => r.status === 200 && r.data?.idempotentReplay === true).length;
+          if (
+            createdCount !== 1 ||
+            replayCount !== 2 ||
+            rows.length !== 1 ||
+            Number(endW.available_balance) !== Number(startW.available_balance) - 1100 ||
+            Number(endW.reserved_payout_balance) !== Number(startW.reserved_payout_balance) + 1100 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Concurrent identical retries failed: statuses=${resps.map((r) => r.status).join(',')}, rows=${rows.length}, inv=${JSON.stringify(inv)}`);
+          }
+          return `created=1(201), replays=2(200), dbRows=1, reserved=+1100, balanced=true`;
+        });
+
+        // WSEC-09: Concurrent conflicting withdrawal payloads -> 1 succeeds, 1 rejected 409
+        await test('WSEC-09', 'IDEMPOTENCY_SECURITY', 'Concurrent Conflicting Withdrawal Payloads Permit One Winner and Reject Conflict 409', async () => {
+          const raceConfKey = `WSEC-CONC-CONF-${wsecTs}`;
+          const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const [r1, r2] = await Promise.all([
+            apiCall('POST', '/wallet/withdrawals/request', {
+              token: wsecMemB.token,
+              uniqueIp: true,
+              body: { amount: 1000, destinationPhone: '+243810000666', idempotencyKey: raceConfKey },
+            }),
+            apiCall('POST', '/wallet/withdrawals/request', {
+              token: wsecMemB.token,
+              uniqueIp: true,
+              body: { amount: 1400, destinationPhone: '+243810000666', idempotencyKey: raceConfKey },
+            }),
+          ]);
+          const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+          const winner = r1.status === 201 ? r1 : r2;
+          const loser = r1.status === 201 ? r2 : r1;
+          const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const inv = await verifyV23Invariants(wsecMemB.userId);
+          const wonAmount = Number(winner.data?.withdrawal?.amount || 0);
+          if (
+            statuses[0] !== 201 ||
+            statuses[1] !== 409 ||
+            loser.data?.code !== 'IDEMPOTENCY_KEY_CONFLICT' ||
+            Number(endW.available_balance) !== Number(startW.available_balance) - wonAmount ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Concurrent conflict race mismatch: statuses=${statuses.join(',')}, loser=${JSON.stringify(loser.data)}, inv=${JSON.stringify(inv)}`);
+          }
+          return `raceWinner=201(amount=${wonAmount}), raceConflict=409(${loser.data.code}), balanced=true`;
+        });
+
+        // WSEC-10: Deposit, client funding deposit, admin topup/debit, and WALLET membership checkout idempotency checks
+        await test('WSEC-10', 'IDEMPOTENCY_SECURITY', 'Deposit, Client Deposit, Admin Adjustment & Membership Wallet Checkout Enforce Idempotency Conflicts', async () => {
+          // Member deposit replay vs conflict
+          const depKey = `WSEC-DEP-${wsecTs}`;
+          const d1 = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2500, paymentMethod: 'CASH_OFFICE_USD', externalReference: `WSEC-CASH-${wsecTs}`, idempotencyKey: depKey },
+          });
+          const dReplay = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2500, paymentMethod: 'CASH_OFFICE_USD', externalReference: `WSEC-CASH-${wsecTs}`, idempotencyKey: depKey },
+          });
+          const dConf = await apiCall('POST', '/wallet/deposits/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 2600, paymentMethod: 'CASH_OFFICE_USD', externalReference: `WSEC-CASH-${wsecTs}`, idempotencyKey: depKey },
+          });
+          if (d1.status !== 201 || dReplay.status !== 200 || dConf.status !== 409) {
+            throw new Error(`Member deposit idempotency failed: d1=${d1.status}, replay=${dReplay.status}, conf=${dConf.status}`);
+          }
+
+          // Admin topup replay vs conflict
+          const admKey = `WSEC-ADM-TOP-${wsecTs}`;
+          const a1 = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { amount: 800, classification: 'PAYMENT_CORRECTION', reason: 'Admin topup idempotency check', idempotencyKey: admKey },
+          });
+          const aReplay = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { amount: 800, classification: 'PAYMENT_CORRECTION', reason: 'Admin topup idempotency check', idempotencyKey: admKey },
+          });
+          const aConf = await apiCall('POST', `/admin/wallets/${wsecMemA.userId}/topup`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { amount: 900, classification: 'PAYMENT_CORRECTION', reason: 'Admin topup idempotency check', idempotencyKey: admKey },
+          });
+          if (a1.status !== 201 || aReplay.status !== 200 || aConf.status !== 409) {
+            throw new Error(`Admin topup idempotency failed: a1=${a1.status}, replay=${aReplay.status}, conf=${aConf.status}`);
+          }
+
+          // Client funding deposit replay vs conflict
+          const cli = await createVerifiedUsdClient(`wsec_${wsecTs}`);
+          const cliKey = `WSEC-CLI-DEP-${wsecTs}`;
+          const c1 = await apiCall('POST', '/clients/me/deposits/initiate', {
+            token: cli.token,
+            uniqueIp: true,
+            body: { amount: 3000, paymentMethod: 'CASH_OFFICE', idempotencyKey: cliKey },
+          });
+          const cReplay = await apiCall('POST', '/clients/me/deposits/initiate', {
+            token: cli.token,
+            uniqueIp: true,
+            body: { amount: 3000, paymentMethod: 'CASH_OFFICE', idempotencyKey: cliKey },
+          });
+          const cConf = await apiCall('POST', '/clients/me/deposits/initiate', {
+            token: cli.token,
+            uniqueIp: true,
+            body: { amount: 3500, paymentMethod: 'CASH_OFFICE', idempotencyKey: cliKey },
+          });
+          if (c1.status !== 201 || cReplay.status !== 200 || cConf.status !== 409) {
+            throw new Error(`Client deposit idempotency failed: c1=${c1.status}, replay=${cReplay.status}, conf=${cConf.status}`);
+          }
+
+          // Membership WALLET checkout replay vs conflict
+          const wsecPlanAltId = `plan_wsec_alt_${wsecTs}`;
+          await testDb.execute(
+            `INSERT INTO membership_plans (id, code, name, description, price_rwf, price_cdf, price_usd, billing_period_days, max_concurrent_assignments, is_active)
+             VALUES (?, ?, 'WSEC Alt USD Plan', 'Alt USD plan for idempotency conflict check', 15000, NULL, 1200, 30, 5, 1)`,
+            [wsecPlanAltId, `WSEC_ALT_${wsecTs}`]
+          );
+          const mChkKey = `WSEC-MCHK-${wsecTs}`;
+          const m1 = await apiCall('POST', '/memberships/subscribe', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { planId: mtPlanUsdStarterId, paymentMethod: 'WALLET', currency: 'USD', idempotencyKey: mChkKey },
+          });
+          const mReplay = await apiCall('POST', '/memberships/subscribe', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { planId: mtPlanUsdStarterId, paymentMethod: 'WALLET', currency: 'USD', idempotencyKey: mChkKey },
+          });
+          const mConf = await apiCall('POST', '/memberships/subscribe', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { planId: wsecPlanAltId, paymentMethod: 'WALLET', currency: 'USD', idempotencyKey: mChkKey },
+          });
+          if (m1.status !== 200 || m1.data?.idempotentReplay !== false || mReplay.status !== 200 || mReplay.data?.idempotentReplay !== true || mConf.status !== 409) {
+            throw new Error(`Wallet membership checkout idempotency failed: m1=${m1.status}/${JSON.stringify(m1.data)}, replay=${mReplay.status}, conf=${mConf.status}`);
+          }
+          return `memberDeposit=201/200/409, adminTopup=201/200/409, clientDeposit=201/200/409, walletCheckout=200/200/409`;
+        });
+
+        // WSEC-11: Marketing & Company fund transaction idempotency replay vs conflict
+        await test('WSEC-11', 'IDEMPOTENCY_SECURITY', 'Company Fund & Marketing Budget Ledger Helpers Reject Conflicting Payloads on Reused Keys', async () => {
+          const cfCat = await testDb.queryOne<any>('SELECT id FROM task_categories LIMIT 1');
+          const cfTaskId = `wsec_task_${wsecTs}`;
+          await testDb.execute(
+            `INSERT INTO tasks (id, category_id, title, description, instructions, reward_amount, currency, max_assignments, total_budget, evidence_requirements, funding_status, approval_status, created_by)
+             VALUES (?, ?, 'WSEC Reserve Check Task', 'Task for company fund idempotency test', 'Complete verification', 300, 'USD', 1, 300, 'Screenshot proof', 'FUNDED', 'APPROVED', ?)`,
+            [cfTaskId, cfCat.id, adminUserId]
+          );
+          const cfKey = `WSEC-CF-${wsecTs}`;
+          const cf1 = await testDb.transaction((trx) =>
+            reserveCompanyTaskBudgetInTrx(trx, {
+              taskId: cfTaskId,
+              taskTitle: 'WSEC Reserve Check',
+              amount: 300,
+              actorId: adminUserId,
+              idempotencyKey: cfKey,
+            })
+          );
+          const cfReplay = await testDb.transaction((trx) =>
+            reserveCompanyTaskBudgetInTrx(trx, {
+              taskId: cfTaskId,
+              taskTitle: 'WSEC Reserve Check Retry',
+              amount: 300,
+              actorId: adminUserId,
+              idempotencyKey: cfKey,
+            })
+          );
+          let cfConfStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await reserveCompanyTaskBudgetInTrx(trx, {
+                taskId: cfTaskId,
+                taskTitle: 'WSEC Reserve Conflict',
+                amount: 450,
+                actorId: adminUserId,
+                idempotencyKey: cfKey,
+              });
+            } catch (err: any) {
+              cfConfStatus = Number(err?.statusCode || 0);
+            }
+          });
+
+          const mktAccount = await testDb.queryOne<any>('SELECT id FROM referral_marketing_accounts LIMIT 1');
+          const mktKey = `WSEC-MKT-${wsecTs}`;
+          const mk1 = await testDb.transaction((trx) =>
+            applyMarketingBudgetTransactionInTrx(trx, {
+              accountId: mktAccount?.id,
+              transactionType: 'BUDGET_ALLOCATION',
+              amount: 200,
+              actorId: adminUserId,
+              reason: 'WSEC marketing test allocation',
+              idempotencyKey: mktKey,
+            })
+          );
+          let mkConfStatus = 0;
+          await testDb.transaction(async (trx) => {
+            try {
+              await applyMarketingBudgetTransactionInTrx(trx, {
+                accountId: mktAccount?.id,
+                transactionType: 'BUDGET_ALLOCATION',
+                amount: 250,
+                actorId: adminUserId,
+                reason: 'WSEC marketing test allocation conflict',
+                idempotencyKey: mktKey,
+              });
+            } catch (err: any) {
+              mkConfStatus = Number(err?.statusCode || 0);
+            }
+          });
+          if (cf1.idempotentReplay || !cfReplay.idempotentReplay || cfConfStatus !== 409 || mk1.idempotentReplay || mkConfStatus !== 409) {
+            throw new Error(`Company/Marketing idempotency mismatch: cfConf=${cfConfStatus}, mkConf=${mkConfStatus}`);
+          }
+          return `companyFund=replay/409, marketingBudget=created/409`;
+        });
+
+        // WSEC-12: Reversal rejected on non-completed withdrawals
+        await test('WSEC-12', 'PAYOUT_REVERSAL_SECURITY', 'Payout Reversal Blocked 409 on Non-Completed Withdrawals (PENDING, PROCESSING, FAILED)', async () => {
+          const wPend = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { amount: 1000, idempotencyKey: `WSEC-NONCOMP-PEND-${wsecTs}` },
+          });
+          const wPendId = wPend.data.withdrawal.id;
+
+          const subOnPend = await apiCall('POST', `/admin/wallets/withdrawals/${wPendId}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `WSEC-RET-PEND-${wsecTs}`,
+              evidenceReference: `WSEC-EV-PEND-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'pend_rev.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Attempt reversal on PENDING withdrawal',
+            },
+          });
+          // Reject wPend so reserved funds return cleanly
+          await apiCall('POST', `/admin/wallets/withdrawals/${wPendId}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'REJECT', notes: 'Cleanup non-completed test withdrawal' },
+          });
+          const subOnRej = await apiCall('POST', `/admin/wallets/withdrawals/${wPendId}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `WSEC-RET-REJ-${wsecTs}`,
+              evidenceReference: `WSEC-EV-REJ-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'rej_rev.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Attempt reversal on REJECTED withdrawal',
+            },
+          });
+          if (subOnPend.status !== 409 || subOnRej.status !== 409) {
+            throw new Error(`Expected 409 on non-completed reversal, got pend=${subOnPend.status}, rej=${subOnRej.status}`);
+          }
+          return `pendingBlocked=409, rejectedBlocked=409`;
+        });
+
+        // WSEC-13: Missing or corrupted original disburse_tx_id blocks reversal
+        await test('WSEC-13', 'PAYOUT_REVERSAL_SECURITY', 'Reversal Blocked 409 When Original Completed PAYOUT_DISBURSED Transaction Is Missing or Corrupted', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'missing_disb', 1200);
+          const origDisbId = settled.disburse_tx_id;
+          await testDb.execute('UPDATE wallet_withdrawal_requests SET disburse_tx_id = NULL WHERE id = ?', [settled.id]);
+          const noDisb = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `WSEC-NODISB-${wsecTs}`,
+              evidenceReference: `WSEC-EV-NODISB-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'nodisb.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Must fail without original disburse_tx_id',
+            },
+          });
+          await testDb.execute('UPDATE wallet_withdrawal_requests SET disburse_tx_id = ? WHERE id = ?', [origDisbId, settled.id]);
+          if (noDisb.status !== 409) {
+            throw new Error(`Expected 409 for missing disburse_tx_id, got ${noDisb.status}`);
+          }
+          return `missingDisburseTxId=409`;
+        });
+
+        // WSEC-14: Invalid, placeholder, outbound-matching, or duplicate return references blocked
+        await test('WSEC-14', 'PAYOUT_REVERSAL_SECURITY', 'Rejects Missing, Placeholder, Outbound-Matching, or Duplicate Return References', async () => {
+          const wA = await createSettledWsecWithdrawal(wsecMemA, 'ref_chk_a', 1200);
+          const wB = await createSettledWsecWithdrawal(wsecMemA, 'ref_chk_b', 1200);
+
+          const badRefs = ['', 'TEST-REF-99999', 'N/A', wA.external_reference];
+          for (const badRef of badRefs) {
+            const resp = await apiCall('POST', `/admin/wallets/withdrawals/${wA.id}/decision`, {
+              token: usdAdmin3.token,
+              uniqueIp: true,
+              body: {
+                action: 'SUBMIT_PAYOUT_REVERSAL',
+                reversalReference: badRef,
+                evidenceReference: `WSEC-EV-REFCHK-${wsecTs}`,
+                evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+                reversalEvidenceBase64: samplePngDataUri,
+                reversalEvidenceFileName: 'refchk.png',
+                reversalEvidenceMimeType: 'image/png',
+                notes: 'Invalid return reference probe',
+              },
+            });
+            if (resp.status !== 400) {
+              throw new Error(`Expected 400 for invalid return ref '${badRef}', got ${resp.status} ${JSON.stringify(resp.data)}`);
+            }
+          }
+
+          const uniqueRetRef = `BNK-UNIQ-RET-${wsecTs}`;
+          const okSub = await apiCall('POST', `/admin/wallets/withdrawals/${wA.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: uniqueRetRef,
+              evidenceReference: `WSEC-EV-UNIQ-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'uniq_ret.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Valid return reference for duplicate collision test',
+            },
+          });
+          const wAPend = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [wA.id]);
+          if (wAPend?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(wAPend.reversal_evidence_file_path)));
+          }
+          const dupRefResp = await apiCall('POST', `/admin/wallets/withdrawals/${wB.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `  ${uniqueRetRef.toLowerCase()} `,
+              evidenceReference: `WSEC-EV-DUPREF-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'dup_ret.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Reusing return reference from wA must fail 409',
+            },
+          });
+          if (okSub.status !== 202 || dupRefResp.status !== 409 || dupRefResp.data?.code !== 'DUPLICATE_REVERSAL_REFERENCE') {
+            throw new Error(`Expected 409 DUPLICATE_REVERSAL_REFERENCE, got okSub=${okSub.status}, dup=${dupRefResp.status}/${JSON.stringify(dupRefResp.data)}`);
+          }
+          return `rejectedInvalidRefs=${badRefs.length}(400), duplicateReturnRef=409`;
+        });
+
+        // WSEC-15: Missing evidence ref, missing file, spoofed MIME magic bytes, and >3MB file rejected
+        await test('WSEC-15', 'PAYOUT_REVERSAL_SECURITY', 'Rejects Missing Evidence, Spoofed Magic Bytes & Oversized Reversal Evidence Uploads', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'evid_val', 1200);
+          const noRef = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-EVVAL1-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Missing evidenceReference probe',
+            },
+          });
+          const noFile = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-EVVAL2-${wsecTs}`,
+              evidenceReference: `MT103-EVVAL2-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              notes: 'Missing binary upload probe',
+            },
+          });
+          const spoofMime = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-EVVAL3-${wsecTs}`,
+              evidenceReference: `MT103-EVVAL3-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: Buffer.from('not-a-real-png-executable-payload-bytes').toString('base64'),
+              reversalEvidenceFileName: 'spoof.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Spoofed PNG magic bytes probe',
+            },
+          });
+          const oversizedBuf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(3 * 1024 * 1024 + 64, 0x41)]);
+          const tooBig = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-EVVAL4-${wsecTs}`,
+              evidenceReference: `MT103-EVVAL4-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: oversizedBuf.toString('base64'),
+              reversalEvidenceFileName: 'oversize.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Oversized evidence upload probe',
+            },
+          });
+          if (noRef.status !== 400 || noFile.status !== 400 || spoofMime.status !== 400 || tooBig.status !== 400) {
+            throw new Error(`Evidence rejection mismatch: noRef=${noRef.status}, noFile=${noFile.status}, spoof=${spoofMime.status}, big=${tooBig.status}`);
+          }
+          return `missingRef=400, missingBinary=400, spoofedMagicBytes=400, oversized=400`;
+        });
+
+        // WSEC-16: Evidence source classification validation (MANUALLY_VERIFIED_EVIDENCE vs PROVIDER_CONFIRMED_EVIDENCE)
+        await test('WSEC-16', 'PAYOUT_REVERSAL_SECURITY', 'Requires Explicit Evidence Source & Distinguishes Manually Verified vs Provider Confirmed Proof', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'evid_src', 1200);
+          const badSrc = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-BADSRC-${wsecTs}`,
+              evidenceReference: `MT103-BADSRC-${wsecTs}`,
+              evidenceVerificationSource: 'AUTO_BANK_POLLING',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'provider_rev.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Invalid verification source probe',
+            },
+          });
+          const provSrc = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `PROV-CONF-${wsecTs}`,
+              evidenceReference: `PSP-REV-${wsecTs}`,
+              evidenceVerificationSource: 'PROVIDER_CONFIRMED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'provider_rev.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Payment provider portal confirmed disbursement reversal',
+            },
+          });
+          const dbRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (dbRow?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path)));
+          }
+          if (
+            badSrc.status !== 400 ||
+            badSrc.data?.code !== 'INVALID_EVIDENCE_SOURCE' ||
+            provSrc.status !== 202 ||
+            dbRow.reversal_evidence_source !== 'PROVIDER_CONFIRMED_EVIDENCE'
+          ) {
+            throw new Error(`Evidence source check failed: bad=${badSrc.status}, prov=${provSrc.status}, db=${dbRow?.reversal_evidence_source}`);
+          }
+          return `invalidSource=400(${badSrc.data.code}), providerConfirmedStored=true(202)`;
+        });
+
+        // WSEC-17: Step 1 SUBMIT_PAYOUT_REVERSAL & REVERSE_PAYOUT alias leave wallet credit at ZERO
+        await test('WSEC-17', 'PAYOUT_REVERSAL_SECURITY', 'Step 1 SUBMIT_PAYOUT_REVERSAL Enters REVERSAL_PENDING With Zero Premature Wallet Credit', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'step1_zero', 1200);
+          const beforeW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const step1 = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'REVERSE_PAYOUT', // Legacy alias routed safely to Step 1
+              reversalReference: `BNK-STEP1-${wsecTs}`,
+              evidenceReference: `MT103-STEP1-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'step1_proof.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Submitted bank return notice awaiting second-admin verification',
+            },
+          });
+          const afterW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const dbRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (dbRow?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path)));
+          }
+          if (
+            step1.status !== 202 ||
+            step1.data?.requiresDualApproval !== true ||
+            dbRow.status !== 'REVERSAL_PENDING' ||
+            dbRow.reversal_submitted_by !== usdAdmin3.userId ||
+            dbRow.reversed_payout_tx_id !== null ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance) ||
+            Number(afterW.total_paid_earnings) !== Number(beforeW.total_paid_earnings)
+          ) {
+            throw new Error(`Step 1 prematurely credited or misconfigured: status=${step1.status}, db=${dbRow?.status}`);
+          }
+          return `step1Status=202(REVERSAL_PENDING), requiresDualApproval=true, walletBalanceDelta=0`;
+        });
+
+        // WSEC-18: Dual-control & RBAC role boundaries on Step 1 & Step 2
+        await test('WSEC-18', 'PAYOUT_REVERSAL_SECURITY', 'Enforces Dual Control & RBAC (Finance Officer Can Submit Step 1 But Cannot Self-Verify or Approve Step 2)', async () => {
+          const finOfficer = await createIsolatedAdmin(`fino_${wsecTs}`, 'ROLE_FINANCE_OFFICER');
+          const finAdmin = await createIsolatedAdmin(`fina_${wsecTs}`, 'ROLE_FINANCE_ADMIN');
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'dual_rbac', 1200);
+
+          // Member blocked 403
+          const memTry = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: wsecMemA.token,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Member reversal escalation attempt' },
+          });
+          // Finance officer can submit Step 1 via finance.reconcile
+          const offSub = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: finOfficer.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-RBAC-${wsecTs}`,
+              evidenceReference: `MT103-RBAC-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'rbac_proof.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Finance officer submits return advice for verification',
+            },
+          });
+          const dbRow = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (dbRow?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path)));
+          }
+          // Submitter self-verify blocked 403; also Finance Officer lacks wallets.approve/payouts.approve
+          const offSelf = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: finOfficer.token,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Officer self-verify must fail 403' },
+          });
+          // Finance Officer verification even on ANOTHER admin's submission fails 403 RBAC
+          const settled2 = await createSettledWsecWithdrawal(wsecMemA, 'dual_rbac2', 1200);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled2.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-RBAC2-${wsecTs}`,
+              evidenceReference: `MT103-RBAC2-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'rbac2_proof.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Admin3 submits proof; officer verification must be RBAC denied',
+            },
+          });
+          const dbRow2 = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled2.id]);
+          if (dbRow2?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow2.reversal_evidence_file_path)));
+          }
+          const offOther = await apiCall('POST', `/admin/wallets/withdrawals/${settled2.id}/decision`, {
+            token: finOfficer.token,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Finance officer lacks approval permission' },
+          });
+          // Finance Admin (has finance.reconcile + wallets.approve) can independently verify
+          const finAdmOk = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: finAdmin.token,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Finance admin verified officer reversal submission' },
+          });
+          if (memTry.status !== 403 || offSub.status !== 202 || offSelf.status !== 403 || offOther.status !== 403 || finAdmOk.status !== 200) {
+            throw new Error(`RBAC/dual-control mismatch: mem=${memTry.status}, offSub=${offSub.status}, offSelf=${offSelf.status}, offOther=${offOther.status}, finAdm=${finAdmOk.status}`);
+          }
+          return `member=403, officerSubmit=202, officerVerify=403, financeAdminVerify=200`;
+        });
+
+        // WSEC-19: Private evidence retrieval authorization, nosniff header, and SHA-256 tamper protection
+        await test('WSEC-19', 'PAYOUT_REVERSAL_SECURITY', 'Private Reversal Evidence Endpoint Enforces Auth, nosniff Header & Detects SHA-256 File Tampering', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'evid_fetch', 1200);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-EVFETCH-${wsecTs}`,
+              evidenceReference: `MT103-EVFETCH-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'fetch_proof.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Upload PDF reversal slip for access & integrity checks',
+            },
+          });
+          const dbRow = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const storedPath = path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(dbRow.reversal_evidence_file_path));
+          wCompEvidencePaths.push(storedPath);
+
+          const [staticFetch, anonFetch, memFetch, admFetch] = await Promise.all([
+            fetch(`${baseUrl.replace(/\/api$/, '')}/uploads/reversal-evidence/${encodeURIComponent(path.basename(dbRow.reversal_evidence_file_path))}`),
+            fetch(`${baseUrl}/admin/wallets/withdrawals/${encodeURIComponent(settled.id)}/reversal-evidence`),
+            fetch(`${baseUrl}/admin/wallets/withdrawals/${encodeURIComponent(settled.id)}/reversal-evidence`, {
+              headers: { Authorization: `Bearer ${wsecMemA.token}` },
+            }),
+            fetch(`${baseUrl}/admin/wallets/withdrawals/${encodeURIComponent(settled.id)}/reversal-evidence`, {
+              headers: { Authorization: `Bearer ${adminToken}` },
+            }),
+          ]);
+          const admBytes = Buffer.from(await admFetch.arrayBuffer());
+          const noSniff = admFetch.headers.get('x-content-type-options');
+
+          // Tamper file bytes on disk -> both download and verification must reject 409 SHA-256 mismatch
+          const origBytes = fs.readFileSync(storedPath);
+          fs.writeFileSync(storedPath, Buffer.concat([origBytes, Buffer.from('%TAMPER')]));
+          const tamperedDownload = await fetch(`${baseUrl}/admin/wallets/withdrawals/${encodeURIComponent(settled.id)}/reversal-evidence`, {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          });
+          const tamperedVerify = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Tampered disk file must fail SHA-256 check' },
+          });
+          fs.writeFileSync(storedPath, origBytes);
+
+          if (
+            staticFetch.status === 200 ||
+            anonFetch.status !== 401 ||
+            memFetch.status !== 403 ||
+            admFetch.status !== 200 ||
+            noSniff !== 'nosniff' ||
+            !admBytes.subarray(0, 5).toString('ascii').startsWith('%PDF-') ||
+            tamperedDownload.status !== 409 ||
+            tamperedVerify.status !== 409
+          ) {
+            throw new Error(`Reversal evidence security check failed: static=${staticFetch.status}, anon=${anonFetch.status}, mem=${memFetch.status}, adm=${admFetch.status}, nosniff=${noSniff}, tamperDl=${tamperedDownload.status}, tamperVer=${tamperedVerify.status}`);
+          }
+          return `staticBlocked=${staticFetch.status}, anon=401, member=403, admin=200(nosniff), shaTamperBlocked=409`;
+        });
+
+        // WSEC-20 & WSEC-21: Atomic verification + audit trail + duplicate reversal blocked
+        await test('WSEC-20', 'PAYOUT_REVERSAL_SECURITY', 'Atomic Two-Admin Verification Credits Wallet Once, Logs Audit & Preserves Original Payout Row', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'atomic_rev', 1200);
+          const beforeW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const sub = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-ATOMIC-${wsecTs}`,
+              evidenceReference: `MT103-ATOMIC-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'atomic_rev.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Atomic two-admin verification step 1',
+            },
+          });
+          const pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pending.reversal_evidence_file_path)));
+          }
+          const ver = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Atomic two-admin verification step 2' },
+          });
+          const afterW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const dbRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const inv = await verifyV23Invariants(wsecMemA.userId);
+          if (
+            sub.status !== 202 ||
+            ver.status !== 200 ||
+            dbRow.status !== 'REVERSED' ||
+            dbRow.reversal_submitted_by !== usdAdmin3.userId ||
+            dbRow.reversal_verified_by !== adminUserId ||
+            !dbRow.reversed_payout_tx_id ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance) + 1200 ||
+            Number(afterW.total_paid_earnings) !== Number(beforeW.total_paid_earnings) - 1200 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Atomic reversal verification failed: sub=${sub.status}, ver=${ver.status}, db=${JSON.stringify(dbRow)}`);
+          }
+
+          // WSEC-21 inline check: Duplicate reversal blocked 409
+          const dupSub = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-ATOMIC-DUP-${wsecTs}`,
+              evidenceReference: `MT103-ATOMIC-DUP-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'dup_rev.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Duplicate submit after REVERSED must fail 409',
+            },
+          });
+          const dupVer = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Duplicate verify after REVERSED must fail 409' },
+          });
+          if (dupSub.status !== 409 || dupVer.status !== 409) {
+            throw new Error(`Duplicate post-REVERSED operations not blocked 409: sub=${dupSub.status}, ver=${dupVer.status}`);
+          }
+          return `avail=+1200, paid=-1200, submitter=${usdAdmin3.userId}, verifier=${adminUserId}, dupBlocked=409/409`;
+        });
+
+        // WSEC-21: Dedicated explicit duplicate payout reversal credit prevention assertion
+        await test('WSEC-21', 'PAYOUT_REVERSAL_SECURITY', 'Explicit Reversal Credit Row Uniqueness Blocks Second Reversal Credit Under Any Alias', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemB, 'dup_alias', 1000);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-DUPAL-${wsecTs}`,
+              evidenceReference: `MT103-DUPAL-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'dupal.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Submit for alias duplicate test',
+            },
+          });
+          const pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pending.reversal_evidence_file_path)));
+          }
+          const ver1 = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'APPROVE_PAYOUT_REVERSAL', notes: 'Approve via APPROVE_PAYOUT_REVERSAL alias' },
+          });
+          const ver2 = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Second verification must return 409' },
+          });
+          const revTxCnt = await testDb.queryOne<any>(
+            'SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE reversed_transaction_id = ?',
+            [settled.disburse_tx_id]
+          );
+          if (ver1.status !== 200 || ver2.status !== 409 || Number(revTxCnt?.cnt) !== 1) {
+            throw new Error(`Duplicate reversal alias check failed: ver1=${ver1.status}, ver2=${ver2.status}, revTxCnt=${revTxCnt?.cnt}`);
+          }
+          return `ver1=200(APPROVE_PAYOUT_REVERSAL), ver2=409, reversalLedgerRows=1`;
+        });
+
+        // WSEC-22: Concurrent VERIFY_PAYOUT_REVERSAL race safety
+        await test('WSEC-22', 'CONCURRENCY', 'Concurrent VERIFY_PAYOUT_REVERSAL Requests Issue Strictly One Credit Without Double Refund', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemB, 'conc_ver', 1000);
+          const beforeW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-CONCVER-${wsecTs}`,
+              evidenceReference: `MT103-CONCVER-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'concver.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Submit reversal for concurrent verify race test',
+            },
+          });
+          const pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pending.reversal_evidence_file_path)));
+          }
+          const verifierAlt = await createIsolatedAdmin(`veralt_${wsecTs}`, 'ROLE_FINANCE_ADMIN');
+          const [v1, v2] = await Promise.all([
+            apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+              token: adminToken,
+              uniqueIp: true,
+              body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Concurrent verifier 1' },
+            }),
+            apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+              token: verifierAlt.token,
+              uniqueIp: true,
+              body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Concurrent verifier 2' },
+            }),
+          ]);
+          const statuses = [v1.status, v2.status].sort((a, b) => a - b);
+          const afterW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const revTxCnt = await testDb.queryOne<any>(
+            'SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE reversed_transaction_id = ?',
+            [settled.disburse_tx_id]
+          );
+          const inv = await verifyV23Invariants(wsecMemB.userId);
+          if (
+            statuses[0] !== 200 ||
+            statuses[1] !== 409 ||
+            Number(revTxCnt?.cnt) !== 1 ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance) + 1000 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Concurrent verify race failed: statuses=${statuses.join(',')}, revTxCnt=${revTxCnt?.cnt}, inv=${JSON.stringify(inv)}`);
+          }
+          return `raceWinner=200, raceLoser=409, creditRows=1, availDelta=+1000, balanced=true`;
+        });
+
+        // WSEC-23: Reconciliation-Required escalation (unverified proof -> zero credit, keep completed or re-submit)
+        await test('WSEC-23', 'PAYOUT_REVERSAL_SECURITY', 'Unverified Proof Escalates to REVERSAL_RECONCILIATION_REQUIRED With Zero Credit & Clean Resolution', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemA, 'recon_req', 1200);
+          const startW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-RECON-${wsecTs}`,
+              evidenceReference: `MT103-RECON-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'recon_req.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Submit questionable reversal proof for escalation',
+            },
+          });
+          const pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pending.reversal_evidence_file_path)));
+          }
+          const rejToRecon = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              action: 'REJECT_PAYOUT_REVERSAL',
+              notes: 'Uploaded bank slip amount does not match treasury dispatch; escalate to finance reconciliation',
+            },
+          });
+          const reconRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          const reconW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const invRecon = await verifyV23Invariants(wsecMemA.userId);
+          if (
+            rejToRecon.status !== 200 ||
+            reconRow.status !== 'REVERSAL_RECONCILIATION_REQUIRED' ||
+            reconRow.reversed_payout_tx_id !== null ||
+            Number(reconW.available_balance) !== Number(startW.available_balance) ||
+            !invRecon.isBalanced
+          ) {
+            throw new Error(`Escalation to REVERSAL_RECONCILIATION_REQUIRED failed: status=${rejToRecon.status}, db=${reconRow?.status}`);
+          }
+
+          // Resolve back to COMPLETED without crediting wallet
+          const keepDone = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: {
+              action: 'RESOLVE_REVERSAL_KEEP_COMPLETED',
+              notes: 'Bank confirmed recipient received funds; payout remains COMPLETED',
+            },
+          });
+          const endW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemA.userId]);
+          const keptRow = await testDb.queryOne<any>('SELECT * FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (
+            keepDone.status !== 200 ||
+            keptRow.status !== 'COMPLETED' ||
+            keptRow.reversal_status !== 'KEPT_COMPLETED' ||
+            Number(endW.available_balance) !== Number(startW.available_balance)
+          ) {
+            throw new Error(`RESOLVE_REVERSAL_KEEP_COMPLETED mismatch: status=${keepDone.status}, row=${JSON.stringify(keptRow)}`);
+          }
+          return `escalated=REVERSAL_RECONCILIATION_REQUIRED(credit=0), resolved=COMPLETED(credit=0), balanced=true`;
+        });
+
+        // WSEC-24: Frozen wallet reversal policy (credit allowed, wallet remains FROZEN, withdrawals blocked)
+        await test('WSEC-24', 'PAYOUT_REVERSAL_SECURITY', 'Frozen Wallet Payout Reversal Credits Available Balance While Preserving FROZEN Compliance State', async () => {
+          const settled = await createSettledWsecWithdrawal(wsecMemB, 'frozen_rev', 1000);
+          const frz = await apiCall('POST', `/admin/wallets/${wsecMemB.userId}/freeze`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { reason: 'Compliance investigation hold before inbound bank return' },
+          });
+          if (frz.status !== 200) throw new Error(`Wallet freeze failed: ${frz.status}`);
+
+          const beforeW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const sub = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-FROZEN-${wsecTs}`,
+              evidenceReference: `MT103-FROZEN-${wsecTs}`,
+              evidenceVerificationSource: 'PROVIDER_CONFIRMED_EVIDENCE',
+              reversalEvidenceBase64: samplePdfBase64,
+              reversalEvidenceFileName: 'frozen_return.pdf',
+              reversalEvidenceMimeType: 'application/pdf',
+              notes: 'Bounced wire returned while member wallet is FROZEN',
+            },
+          });
+          const pending = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settled.id]);
+          if (pending?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pending.reversal_evidence_file_path)));
+          }
+          const ver = await apiCall('POST', `/admin/wallets/withdrawals/${settled.id}/decision`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Verified returned payout onto FROZEN compliance wallet' },
+          });
+          const afterW = await testDb.queryOne<any>('SELECT * FROM wallets WHERE user_id = ?', [wsecMemB.userId]);
+          const newWdrOnFrozen = await apiCall('POST', '/wallet/withdrawals/request', {
+            token: wsecMemB.token,
+            uniqueIp: true,
+            body: { amount: 1000, idempotencyKey: `WSEC-FRZ-BLOCK-${wsecTs}` },
+          });
+          const inv = await verifyV23Invariants(wsecMemB.userId);
+          // Unfreeze after verification so cleanup/other checks stay clean
+          await apiCall('POST', `/admin/wallets/${wsecMemB.userId}/unfreeze`, {
+            token: adminToken,
+            uniqueIp: true,
+            body: { reason: 'WSEC-24 test complete' },
+          });
+          if (
+            sub.status !== 202 ||
+            ver.status !== 200 ||
+            afterW.status !== 'FROZEN' ||
+            Number(afterW.available_balance) !== Number(beforeW.available_balance) + 1000 ||
+            newWdrOnFrozen.status !== 403 ||
+            !inv.isBalanced
+          ) {
+            throw new Error(`Frozen wallet reversal failed: sub=${sub.status}, ver=${ver.status}, status=${afterW.status}, newWdr=${newWdrOnFrozen.status}, inv=${JSON.stringify(inv)}`);
+          }
+          return `reversedOnFrozen=200, walletStatus=FROZEN, availDelta=+1000, outboundWithdrawalBlocked=403, balanced=true`;
+        });
+
+        // WSEC-25: Treasury & invariant reconciliation across REVERSAL_PENDING, REVERSAL_RECONCILIATION_REQUIRED, and REVERSED
+        await test('WSEC-25', 'RECONCILIATION', 'Treasury Reconciliation & Ledger Invariants Remain Clean Across REVERSAL_PENDING and REVERSAL_RECONCILIATION_REQUIRED States', async () => {
+          const settledPend = await createSettledWsecWithdrawal(wsecMemA, 'treas_pend', 1200);
+          const settledRecon = await createSettledWsecWithdrawal(wsecMemA, 'treas_recon', 1200);
+
+          const treasBefore = await apiCall('GET', '/admin/wallets/treasury-reconciliation', { token: adminToken });
+          const settledBefore = Number(treasBefore.data?.actualCashHeld?.settledManualWithdrawalsUsd || 0);
+          const discrepanciesBefore = Number(treasBefore.data?.reconciliationStatus?.walletLedgerDiscrepancyCount || 0);
+
+          await apiCall('POST', `/admin/wallets/withdrawals/${settledPend.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: {
+              action: 'SUBMIT_PAYOUT_REVERSAL',
+              reversalReference: `BNK-TRP-${wsecTs}`,
+              evidenceReference: `MT103-TRP-${wsecTs}`,
+              evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+              reversalEvidenceBase64: samplePngDataUri,
+              reversalEvidenceFileName: 'trp.png',
+              reversalEvidenceMimeType: 'image/png',
+              notes: 'Place payout into REVERSAL_PENDING for treasury verification',
+            },
+          });
+          const pRow = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [settledPend.id]);
+          if (pRow?.reversal_evidence_file_path) {
+            wCompEvidencePaths.push(path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(pRow.reversal_evidence_file_path)));
+          }
+          await apiCall('POST', `/admin/wallets/withdrawals/${settledRecon.id}/decision`, {
+            token: usdAdmin3.token,
+            uniqueIp: true,
+            body: { action: 'FLAG_REVERSAL_RECONCILIATION', notes: 'Flag payout into REVERSAL_RECONCILIATION_REQUIRED for treasury test' },
+          });
+
+          const invMem = await verifyV23Invariants(wsecMemA.userId);
+          const invMemB = await verifyV23Invariants(wsecMemB.userId);
+          const treasAfter = await apiCall('GET', '/admin/wallets/treasury-reconciliation', { token: adminToken });
+          const settledAfter = Number(treasAfter.data?.actualCashHeld?.settledManualWithdrawalsUsd || 0);
+          const discrepanciesAfter = Number(treasAfter.data?.reconciliationStatus?.walletLedgerDiscrepancyCount || 0);
+          if (
+            !invMem.isBalanced ||
+            !invMemB.isBalanced ||
+            treasAfter.status !== 200 ||
+            discrepanciesAfter !== discrepanciesBefore ||
+            settledAfter !== settledBefore
+          ) {
+            throw new Error(`Treasury reconciliation drift during reversal pending/recon states: invA=${JSON.stringify(invMem)}, settled=${settledBefore}->${settledAfter}, discrepancies=${discrepanciesBefore}->${discrepanciesAfter}`);
+          }
+          return `walletBalanced=true, newDiscrepancies=0(${discrepanciesBefore}->${discrepanciesAfter}), settledOutflowsPreserved=${settledAfter}`;
         });
       } finally {
         for (const evFile of wCompEvidencePaths) {

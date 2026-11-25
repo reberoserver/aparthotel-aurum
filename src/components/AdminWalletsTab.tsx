@@ -104,6 +104,13 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
   const [wdrExtRefs, setWdrExtRefs] = useState<Record<string, string>>({});
   const [wdrEvidRefs, setWdrEvidRefs] = useState<Record<string, string>>({});
   const [wdrRevRefs, setWdrRevRefs] = useState<Record<string, string>>({});
+  const [wdrRevEvidRefs, setWdrRevEvidRefs] = useState<Record<string, string>>({});
+  const [wdrRevSources, setWdrRevSources] = useState<
+    Record<string, 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE'>
+  >({});
+  const [wdrRevFiles, setWdrRevFiles] = useState<
+    Record<string, { fileName: string; mimeType: string; base64: string } | undefined>
+  >({});
 
   // Platform Ledger & Export
   const [ledgerEntries, setLedgerEntries] = useState<WalletTransaction[]>([]);
@@ -404,6 +411,48 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
     setAdminEvidencePreview(null);
   };
 
+  const handleWithdrawalReversalFileChange = (withdrawalId: string, file: File | null) => {
+    if (!file) {
+      setWdrRevFiles((p) => {
+        const next = { ...p };
+        delete next[withdrawalId];
+        return next;
+      });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const resultStr = typeof reader.result === 'string' ? reader.result : '';
+      const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : resultStr;
+      setWdrRevFiles((p) => ({
+        ...p,
+        [withdrawalId]: {
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          base64,
+        },
+      }));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleOpenReversalEvidence = async (w: WalletWithdrawalRequest) => {
+    setBusy(true);
+    onBanner(null);
+    try {
+      const loaded = await api.fetchWithdrawalReversalEvidenceObjectUrl(w.id);
+      setAdminEvidencePreview({
+        title: `${w.request_reference} — ${w.reversal_evidence_original_name || w.reversal_evidence_reference || 'Reversal Proof'}`,
+        objectUrl: loaded.objectUrl,
+        mimeType: loaded.mimeType,
+      });
+    } catch (err: any) {
+      onBanner({ type: 'error', text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleWithdrawalDecision = async (
     id: string,
     action:
@@ -413,19 +462,38 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
       | 'FLAG_RECONCILIATION'
       | 'CONFIRM_SETTLEMENT'
       | 'MARK_FAILED'
-      | 'REVERSE_PAYOUT'
+      | 'SUBMIT_PAYOUT_REVERSAL'
+      | 'VERIFY_PAYOUT_REVERSAL'
+      | 'FLAG_REVERSAL_RECONCILIATION'
+      | 'REJECT_PAYOUT_REVERSAL'
+      | 'RESOLVE_REVERSAL_KEEP_COMPLETED'
   ) => {
+    if (action === 'SUBMIT_PAYOUT_REVERSAL') {
+      const attached = wdrRevFiles[id];
+      if (!attached?.base64 || !(wdrRevRefs[id] || '').trim() || !(wdrRevEvidRefs[id] || '').trim()) {
+        onBanner({ type: 'error', text: t('adminWallets.reversalEvidenceMissingError') });
+        return;
+      }
+    }
     setBusy(true);
     onBanner(null);
     try {
       const defaultChan = 'MANUAL_TREASURY_USD';
+      const isSubmitReversal = action === 'SUBMIT_PAYOUT_REVERSAL';
+      const attached = wdrRevFiles[id];
       const res = await api.decideAdminWalletWithdrawal(id, {
         action,
         notes: wdrNotes[id] || undefined,
         payoutChannel: wdrChannels[id] || (action === 'START_PROCESSING' ? defaultChan : undefined),
-        externalReference: action === 'REVERSE_PAYOUT' ? undefined : wdrExtRefs[id] || undefined,
-        evidenceReference: wdrEvidRefs[id] || undefined,
-        reversalReference: action === 'REVERSE_PAYOUT' ? wdrRevRefs[id] || undefined : undefined,
+        externalReference: isSubmitReversal ? undefined : wdrExtRefs[id] || undefined,
+        evidenceReference: isSubmitReversal ? wdrRevEvidRefs[id] || undefined : wdrEvidRefs[id] || undefined,
+        reversalReference: isSubmitReversal ? wdrRevRefs[id] || undefined : undefined,
+        evidenceVerificationSource: isSubmitReversal
+          ? wdrRevSources[id] || 'MANUALLY_VERIFIED_EVIDENCE'
+          : undefined,
+        evidenceBase64: isSubmitReversal ? attached?.base64 : undefined,
+        evidenceFileName: isSubmitReversal ? attached?.fileName : undefined,
+        evidenceMimeType: isSubmitReversal ? attached?.mimeType : undefined,
       });
       onBanner({ type: 'success', text: res.message });
       await Promise.all([loadWithdrawals(), loadOverviewAndSearch()]);
@@ -1377,13 +1445,13 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                           className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                             w.status === 'COMPLETED'
                               ? 'bg-emerald-500/20 text-emerald-300'
-                              : w.status === 'RECONCILIATION_REQUIRED'
-                                ? 'bg-purple-500/20 text-purple-300'
+                              : w.status === 'RECONCILIATION_REQUIRED' || w.status === 'REVERSAL_RECONCILIATION_REQUIRED'
+                                ? 'bg-orange-500/20 text-orange-300'
                                 : w.status === 'PROCESSING'
                                   ? 'bg-indigo-500/20 text-indigo-300'
                                   : w.status === 'APPROVED'
                                     ? 'bg-sky-500/20 text-sky-300'
-                                    : w.status === 'REVERSED'
+                                    : w.status === 'REVERSED' || w.status === 'REVERSAL_PENDING'
                                       ? 'bg-purple-500/20 text-purple-300'
                                       : w.status === 'REJECTED' || w.status === 'FAILED'
                                         ? 'bg-red-500/20 text-red-300'
@@ -1573,41 +1641,167 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                     </div>
                   )}
 
-                  {w.status === 'COMPLETED' && isOperationalCurrency(w.currency || 'USD') && (
+                  {(w.status === 'COMPLETED' || w.status === 'REVERSAL_RECONCILIATION_REQUIRED') &&
+                    isOperationalCurrency(w.currency || 'USD') && (
+                      <div className="pt-2 border-t border-slate-800/70 space-y-2">
+                        <div className="text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2">
+                          <span className={w.status === 'REVERSAL_RECONCILIATION_REQUIRED' ? 'text-orange-300' : 'text-purple-300'}>
+                            {w.status === 'REVERSAL_RECONCILIATION_REQUIRED'
+                              ? t('adminWallets.reversalReconRequiredTitle')
+                              : t('adminWallets.reversalSectionTitle')}
+                          </span>
+                          {w.reversal_reconciliation_notes && (
+                            <span className="text-[10px] text-orange-200 font-normal">
+                              {w.reversal_reconciliation_notes}
+                            </span>
+                          )}
+                        </div>
+                        {w.user_id === currentUser.id || (w.verified_by && w.verified_by === currentUser.id) ? (
+                          <div className="px-3 py-1.5 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
+                            {t('adminWallets.reversalSelfLock')}
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                              <input
+                                type="text"
+                                placeholder={t('adminWallets.reversalRefPlaceholder')}
+                                value={wdrRevRefs[w.id] || ''}
+                                onChange={(e) => setWdrRevRefs((p) => ({ ...p, [w.id]: e.target.value }))}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                              />
+                              <input
+                                type="text"
+                                placeholder={t('adminWallets.reversalEvidRefPlaceholder')}
+                                value={wdrRevEvidRefs[w.id] || ''}
+                                onChange={(e) => setWdrRevEvidRefs((p) => ({ ...p, [w.id]: e.target.value }))}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                              />
+                              <select
+                                value={wdrRevSources[w.id] || 'MANUALLY_VERIFIED_EVIDENCE'}
+                                onChange={(e) =>
+                                  setWdrRevSources((p) => ({
+                                    ...p,
+                                    [w.id]: e.target.value as 'MANUALLY_VERIFIED_EVIDENCE' | 'PROVIDER_CONFIRMED_EVIDENCE',
+                                  }))
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                              >
+                                <option value="MANUALLY_VERIFIED_EVIDENCE">{t('adminWallets.reversalSourceManual')}</option>
+                                <option value="PROVIDER_CONFIRMED_EVIDENCE">{t('adminWallets.reversalSourceProvider')}</option>
+                              </select>
+                              <label className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 text-xs cursor-pointer flex items-center justify-between gap-2 truncate">
+                                <span className="truncate">
+                                  {wdrRevFiles[w.id]?.fileName
+                                    ? t('adminWallets.reversalFileSelected', { name: wdrRevFiles[w.id]?.fileName || '' })
+                                    : t('adminWallets.reversalFileLabel')}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,application/pdf"
+                                  onChange={(e) =>
+                                    handleWithdrawalReversalFileChange(w.id, e.target.files?.[0] || null)
+                                  }
+                                  className="hidden"
+                                />
+                              </label>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                placeholder={t('adminWallets.reversalReasonPlaceholder')}
+                                value={wdrNotes[w.id] || ''}
+                                onChange={(e) => setWdrNotes((p) => ({ ...p, [w.id]: e.target.value }))}
+                                className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                              />
+                              <button
+                                onClick={() => handleWithdrawalDecision(w.id, 'SUBMIT_PAYOUT_REVERSAL')}
+                                disabled={busy}
+                                className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white font-bold flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>{t('adminWallets.reversalBtn')}</span>
+                              </button>
+                              {w.status === 'COMPLETED' && (
+                                <button
+                                  onClick={() => handleWithdrawalDecision(w.id, 'FLAG_REVERSAL_RECONCILIATION')}
+                                  disabled={busy}
+                                  className="px-3 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-600 text-white font-bold"
+                                >
+                                  {t('adminWallets.reversalFlagReconBtn')}
+                                </button>
+                              )}
+                              {w.status === 'REVERSAL_RECONCILIATION_REQUIRED' &&
+                                w.reversal_submitted_by !== currentUser.id && (
+                                  <button
+                                    onClick={() => handleWithdrawalDecision(w.id, 'RESOLVE_REVERSAL_KEEP_COMPLETED')}
+                                    disabled={busy}
+                                    className="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold"
+                                  >
+                                    {t('adminWallets.reversalKeepCompletedBtn')}
+                                  </button>
+                                )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                  {w.status === 'REVERSAL_PENDING' && isOperationalCurrency(w.currency || 'USD') && (
                     <div className="pt-2 border-t border-slate-800/70 space-y-2">
                       <div className="text-[11px] text-purple-300 font-semibold">
-                        {t('adminWallets.reversalSectionTitle')}
+                        {t('adminWallets.reversalPendingTitle')}
                       </div>
-                      {w.user_id === currentUser.id || (w.verified_by && w.verified_by === currentUser.id) ? (
-                        <div className="px-3 py-1.5 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
-                          {t('adminWallets.reversalSelfLock')}
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="text"
-                            placeholder={t('adminWallets.reversalRefPlaceholder')}
-                            value={wdrRevRefs[w.id] || ''}
-                            onChange={(e) => setWdrRevRefs((p) => ({ ...p, [w.id]: e.target.value }))}
-                            className="w-56 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
-                          />
-                          <input
-                            type="text"
-                            placeholder={t('adminWallets.reversalReasonPlaceholder')}
-                            value={wdrNotes[w.id] || ''}
-                            onChange={(e) => setWdrNotes((p) => ({ ...p, [w.id]: e.target.value }))}
-                            className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
-                          />
+                      <div className="text-[11px] font-mono text-slate-300">
+                        {t('adminWallets.reversalMetaDetails', {
+                          revRef: w.reversal_external_reference || '—',
+                          evidRef: w.reversal_evidence_reference || '—',
+                          source: w.reversal_evidence_source ? tStatus(w.reversal_evidence_source) : '—',
+                        })}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {w.has_reversal_evidence && (
                           <button
-                            onClick={() => handleWithdrawalDecision(w.id, 'REVERSE_PAYOUT')}
+                            type="button"
+                            onClick={() => handleOpenReversalEvidence(w)}
                             disabled={busy}
-                            className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white font-bold flex items-center gap-1"
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 font-semibold flex items-center gap-1"
                           >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>{t('adminWallets.reversalBtn')}</span>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>{t('adminWallets.reversalViewEvidenceBtn')}</span>
                           </button>
-                        </div>
-                      )}
+                        )}
+                        <input
+                          type="text"
+                          placeholder={t('adminWallets.reversalReasonPlaceholder')}
+                          value={wdrNotes[w.id] || ''}
+                          onChange={(e) => setWdrNotes((p) => ({ ...p, [w.id]: e.target.value }))}
+                          className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                        />
+                        {w.reversal_submitted_by === currentUser.id || w.user_id === currentUser.id ? (
+                          <span className="px-3 py-1.5 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
+                            {t('adminWallets.reversalDualControlLock')}
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              onClick={() => handleWithdrawalDecision(w.id, 'VERIFY_PAYOUT_REVERSAL')}
+                              disabled={busy}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>{t('adminWallets.reversalVerifyBtn')}</span>
+                            </button>
+                            <button
+                              onClick={() => handleWithdrawalDecision(w.id, 'REJECT_PAYOUT_REVERSAL')}
+                              disabled={busy}
+                              className="px-3 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-600 text-white font-bold"
+                            >
+                              {t('adminWallets.reversalRejectReconBtn')}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
