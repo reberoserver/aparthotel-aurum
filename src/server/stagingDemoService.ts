@@ -158,7 +158,8 @@ export async function loadStagingFixturesReport(
        ORDER BY created_at DESC, id ASC
        LIMIT 201`
     );
-    const visibleTaskRows = taskRows.slice(0, 200);\n    tasks = visibleTaskRows.map((t) => ({
+    const visibleTaskRows = taskRows.slice(0, 200);
+    tasks = visibleTaskRows.map((t) => ({
       id: String(t.id),
       title: String(t.title || ''),
       category_id: t.category_id ? String(t.category_id) : null,
@@ -226,7 +227,8 @@ export async function loadStagingFixturesReport(
        ORDER BY business_name ASC
        LIMIT 101`
     );
-    const visibleBusinessRows = bizRows.slice(0, 100);\n    businesses = visibleBusinessRows.map((b) => ({
+    const visibleBusinessRows = bizRows.slice(0, 100);
+    businesses = visibleBusinessRows.map((b) => ({
       id: String(b.id),
       business_name: String(b.business_name || ''),
       category_code: b.category_code ? String(b.category_code) : null,
