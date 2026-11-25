@@ -31,6 +31,7 @@ import {
   generateTranslationCompletenessReport,
   type TranslationCompletenessReport,
 } from './bilingualTests.ts';
+import { runV22MigrationTests } from './v22MigrationTests.ts';
 import {
   RBAC_SYSTEM_ROLES,
   RBAC_GRANULAR_PERMISSIONS,
@@ -16444,6 +16445,11 @@ export async function runAutomatedTestSuite(): Promise<{
         mem2Token,
         mem2UserId,
       });
+
+      // =====================================================================
+      // V22 CURRENCY CLASSIFICATION & HISTORICAL AMOUNT PROTECTION (V22-00 .. V22-12)
+      // =====================================================================
+      await runV22MigrationTests(test);
     } finally {
       setDatabaseClient(prevDbHttp);
       if (httpServer) {

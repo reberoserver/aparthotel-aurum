@@ -104,10 +104,16 @@ UPDATE referral_campaigns rc
 LEFT JOIN (
   SELECT
     campaign_id,
-    COUNT(DISTINCT NULLIF(UPPER(TRIM(currency)), '')) AS rw_curr_cnt,
-    MIN(NULLIF(UPPER(TRIM(currency)), '')) AS rw_curr_val
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS rw_curr_cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS rw_curr_val
   FROM referral_rewards
-  WHERE NULLIF(UPPER(TRIM(currency)), '') IS NOT NULL
+  WHERE UPPER(TRIM(COALESCE(currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
   GROUP BY campaign_id
 ) rc_rw ON rc_rw.campaign_id = rc.id
 LEFT JOIN (
@@ -178,12 +184,19 @@ ALTER TABLE referrals
   ADD COLUMN IF NOT EXISTS currency_review_status VARCHAR(32) NULL DEFAULT NULL AFTER bonus_amount_usd_cents,
   ADD COLUMN IF NOT EXISTS currency_review_notes TEXT NULL AFTER currency_review_status;
 
--- 7. Classify pre-existing referrals strictly in order:
---      1. referral_rewards.currency
---      2. referral_campaigns.currency
---      3. verified historical source (task, deposit, reward_approval, marketing_tx, purchase commission fallback)
---      4. explicit UNKNOWN / REQUIRES_REVIEW (and REQUIRES_REVIEW / CONFLICT_REQUIRES_REVIEW on disagreement)
---    Never overwrite a known CDF or RWF currency, never alter bonus_amount_rwf or referral_rewards.amount here.
+-- 7a. Classify currency review status ONCE using a single shared fail-closed conflict predicate
+--     across ALL 7 normalized verified evidence sources:
+--       1. referral_rewards.currency
+--       2. referral_campaigns.currency
+--       3. tasks.currency
+--       4. client_deposits.currency
+--       5. reward_approvals.currency
+--       6. referral_marketing_transactions.currency (including multi-currency check)
+--       7. referral_purchase_commissions.commission_currency (including multi-currency check)
+--     Empty, NULL, 'UNKNOWN', and 'REQUIRES_REVIEW' values are never treated as verified evidence.
+--     If any internal multi-currency aggregate has > 1 currency OR any two verified sources disagree
+--     (detected via NULLIF(source, first_verified_source) IS NOT NULL across all 7 sources),
+--     the row is unconditionally marked 'CONFLICT_REQUIRES_REVIEW'.
 UPDATE referrals r
 LEFT JOIN referral_rewards rw ON rw.referral_id = r.id
 LEFT JOIN referral_campaigns rc ON rc.id = r.campaign_id
@@ -193,219 +206,234 @@ LEFT JOIN reward_approvals ra ON ra.id = r.qualifying_reward_approval_id
 LEFT JOIN (
   SELECT
     referral_id,
-    COUNT(DISTINCT NULLIF(UPPER(TRIM(currency)), '')) AS cnt,
-    MIN(NULLIF(UPPER(TRIM(currency)), '')) AS curr
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS curr
   FROM referral_marketing_transactions
   WHERE referral_id IS NOT NULL
+    AND UPPER(TRIM(COALESCE(currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
   GROUP BY referral_id
 ) rmt_agg ON rmt_agg.referral_id = r.id
 LEFT JOIN (
   SELECT
     referral_id,
-    COUNT(DISTINCT NULLIF(UPPER(TRIM(commission_currency)), '')) AS cnt,
-    MIN(NULLIF(UPPER(TRIM(commission_currency)), '')) AS curr
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(commission_currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(commission_currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(commission_currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(commission_currency))
+    END) AS curr
   FROM referral_purchase_commissions
+  WHERE referral_id IS NOT NULL
+    AND UPPER(TRIM(COALESCE(commission_currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+  GROUP BY referral_id
+) rpc_agg ON rpc_agg.referral_id = r.id
+SET r.currency_review_status = CASE
+      WHEN COALESCE(rmt_agg.cnt, 0) > 1
+        OR COALESCE(rpc_agg.cnt, 0) > 1
+        OR NULLIF(
+             CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+        OR NULLIF(
+             CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END,
+             COALESCE(
+               CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+               CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+               CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+               CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+             )
+           ) IS NOT NULL
+      THEN 'CONFLICT_REQUIRES_REVIEW'
+      WHEN COALESCE(
+             CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+             CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+             CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+             CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+             CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
+             CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
+             CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
+           ) IS NOT NULL
+      THEN 'VERIFIED'
+      ELSE 'REQUIRES_REVIEW'
+    END
+WHERE r.currency IS NULL OR TRIM(r.currency) = '';
+
+-- 7b. Derive r.currency and explanatory r.currency_review_notes directly from the committed
+--     r.currency_review_status so all three columns are guaranteed to agree and a conflict can
+--     never be marked VERIFIED or defaulted to USD/RWF.
+UPDATE referrals r
+LEFT JOIN referral_rewards rw ON rw.referral_id = r.id
+LEFT JOIN referral_campaigns rc ON rc.id = r.campaign_id
+LEFT JOIN tasks t ON t.id = COALESCE(r.qualifying_task_id, rw.qualifying_task_id)
+LEFT JOIN client_deposits cd ON cd.id = COALESCE(r.qualifying_deposit_id, rw.qualifying_deposit_id)
+LEFT JOIN reward_approvals ra ON ra.id = r.qualifying_reward_approval_id
+LEFT JOIN (
+  SELECT
+    referral_id,
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS curr
+  FROM referral_marketing_transactions
+  WHERE referral_id IS NOT NULL
+    AND UPPER(TRIM(COALESCE(currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+  GROUP BY referral_id
+) rmt_agg ON rmt_agg.referral_id = r.id
+LEFT JOIN (
+  SELECT
+    referral_id,
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(commission_currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(commission_currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(commission_currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(commission_currency))
+    END) AS curr
+  FROM referral_purchase_commissions
+  WHERE referral_id IS NOT NULL
+    AND UPPER(TRIM(COALESCE(commission_currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
   GROUP BY referral_id
 ) rpc_agg ON rpc_agg.referral_id = r.id
 SET r.currency = CASE
-      WHEN (
-        NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-        AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-        AND NULLIF(UPPER(TRIM(rw.currency)), '') != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-      )
-      OR COALESCE(rmt_agg.cnt, 0) > 1
-      OR (
-        NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(cd.currency)), '')
-      )
-      OR (
-        NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-      )
-      OR (
-        NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(cd.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-      )
-      OR (
-        COALESCE(rmt_agg.cnt, 0) = 1
-        AND COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), '')) IS NOT NULL
-        AND rmt_agg.curr != COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), ''))
-      )
-      OR (
-        COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) IS NOT NULL
-        AND NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-        AND COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) != NULLIF(UPPER(TRIM(rw.currency)), '')
-      )
-      OR (
-        COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) IS NOT NULL
-        AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-        AND COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-      )
+      WHEN r.currency_review_status = 'CONFLICT_REQUIRES_REVIEW'
       THEN 'REQUIRES_REVIEW'
-      ELSE COALESCE(
-        NULLIF(UPPER(TRIM(rw.currency)), ''),
-        CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END,
-        NULLIF(UPPER(TRIM(t.currency)), ''),
-        NULLIF(UPPER(TRIM(cd.currency)), ''),
-        NULLIF(UPPER(TRIM(ra.currency)), ''),
+      WHEN r.currency_review_status = 'VERIFIED'
+      THEN COALESCE(
+        CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END,
+        CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END,
+        CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+        CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+        CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
         CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
         CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END,
         'UNKNOWN'
       )
-    END,
-    r.currency_review_status = CASE
-      WHEN (
-        NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-        AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-        AND NULLIF(UPPER(TRIM(rw.currency)), '') != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-      )
-      OR COALESCE(rmt_agg.cnt, 0) > 1
-      OR (
-        NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(cd.currency)), '')
-      )
-      OR (
-        NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-      )
-      OR (
-        NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-        AND NULLIF(UPPER(TRIM(cd.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-      )
-      OR (
-        COALESCE(rmt_agg.cnt, 0) = 1
-        AND COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), '')) IS NOT NULL
-        AND rmt_agg.curr != COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), ''))
-      )
-      OR (
-        COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) IS NOT NULL
-        AND NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-        AND COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) != NULLIF(UPPER(TRIM(rw.currency)), '')
-      )
-      OR (
-        COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) IS NOT NULL
-        AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-        AND COALESCE(
-          NULLIF(UPPER(TRIM(t.currency)), ''),
-          NULLIF(UPPER(TRIM(cd.currency)), ''),
-          NULLIF(UPPER(TRIM(ra.currency)), ''),
-          CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-        ) != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-      )
-      THEN 'CONFLICT_REQUIRES_REVIEW'
-      WHEN COALESCE(
-        NULLIF(UPPER(TRIM(rw.currency)), ''),
-        CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END,
-        NULLIF(UPPER(TRIM(t.currency)), ''),
-        NULLIF(UPPER(TRIM(cd.currency)), ''),
-        NULLIF(UPPER(TRIM(ra.currency)), ''),
-        CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
-        CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
-      ) IS NOT NULL
-      THEN 'VERIFIED'
-      ELSE 'REQUIRES_REVIEW'
+      ELSE 'UNKNOWN'
     END,
     r.currency_review_notes = CASE
-      WHEN NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-        AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-        AND NULLIF(UPPER(TRIM(rw.currency)), '') != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-      THEN 'Conflicting campaign and referral_rewards currency, record preserved untouched for manual review'
-      WHEN COALESCE(rmt_agg.cnt, 0) > 1
-        OR (
-          NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL
-          AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(cd.currency)), '')
-        )
-        OR (
-          NULLIF(UPPER(TRIM(t.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-          AND NULLIF(UPPER(TRIM(t.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-        )
-        OR (
-          NULLIF(UPPER(TRIM(cd.currency)), '') IS NOT NULL AND NULLIF(UPPER(TRIM(ra.currency)), '') IS NOT NULL
-          AND NULLIF(UPPER(TRIM(cd.currency)), '') != NULLIF(UPPER(TRIM(ra.currency)), '')
-        )
-        OR (
-          COALESCE(rmt_agg.cnt, 0) = 1
-          AND COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), '')) IS NOT NULL
-          AND rmt_agg.curr != COALESCE(NULLIF(UPPER(TRIM(t.currency)), ''), NULLIF(UPPER(TRIM(cd.currency)), ''), NULLIF(UPPER(TRIM(ra.currency)), ''))
-        )
-        OR (
-          COALESCE(
-            NULLIF(UPPER(TRIM(t.currency)), ''),
-            NULLIF(UPPER(TRIM(cd.currency)), ''),
-            NULLIF(UPPER(TRIM(ra.currency)), ''),
+      WHEN r.currency_review_status = 'CONFLICT_REQUIRES_REVIEW' THEN
+        CASE
+          WHEN COALESCE(rpc_agg.cnt, 0) > 1
+          THEN 'Conflicting multiple currencies in referral_purchase_commissions, record preserved untouched for manual review'
+          WHEN COALESCE(rmt_agg.cnt, 0) > 1
+          THEN 'Conflicting multiple currencies in referral_marketing_transactions, record preserved untouched for manual review'
+          WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+            AND UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+            AND UPPER(TRIM(rw.currency)) != UPPER(TRIM(rc.currency))
+          THEN 'Conflicting campaign and referral_rewards currency, record preserved untouched for manual review'
+          WHEN COALESCE(rpc_agg.cnt, 0) = 1
+            AND (
+              NULLIF(CASE WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rw.currency)) END, rpc_agg.curr) IS NOT NULL
+              OR NULLIF(CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(rc.currency)) END, rpc_agg.curr) IS NOT NULL
+              OR NULLIF(CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END, rpc_agg.curr) IS NOT NULL
+              OR NULLIF(CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END, rpc_agg.curr) IS NOT NULL
+              OR NULLIF(CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END, rpc_agg.curr) IS NOT NULL
+              OR NULLIF(CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END, rpc_agg.curr) IS NOT NULL
+            )
+          THEN 'Conflicting referral_purchase_commissions currency against other verified referral sources, record preserved untouched for manual review'
+          ELSE 'Conflicting verified historical record source currencies, preserved untouched for manual review'
+        END
+      WHEN r.currency_review_status = 'VERIFIED' THEN
+        CASE
+          WHEN UPPER(TRIM(COALESCE(rw.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+          THEN 'Classified from authoritative referral_rewards.currency'
+          WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW')
+          THEN 'Classified from associated referral_campaigns currency'
+          WHEN COALESCE(
+            CASE WHEN UPPER(TRIM(COALESCE(t.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(t.currency)) END,
+            CASE WHEN UPPER(TRIM(COALESCE(cd.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(cd.currency)) END,
+            CASE WHEN UPPER(TRIM(COALESCE(ra.currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL ELSE UPPER(TRIM(ra.currency)) END,
             CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
           ) IS NOT NULL
-          AND NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-          AND COALESCE(
-            NULLIF(UPPER(TRIM(t.currency)), ''),
-            NULLIF(UPPER(TRIM(cd.currency)), ''),
-            NULLIF(UPPER(TRIM(ra.currency)), ''),
-            CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-          ) != NULLIF(UPPER(TRIM(rw.currency)), '')
-        )
-        OR (
-          COALESCE(
-            NULLIF(UPPER(TRIM(t.currency)), ''),
-            NULLIF(UPPER(TRIM(cd.currency)), ''),
-            NULLIF(UPPER(TRIM(ra.currency)), ''),
-            CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-          ) IS NOT NULL
-          AND CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-          AND COALESCE(
-            NULLIF(UPPER(TRIM(t.currency)), ''),
-            NULLIF(UPPER(TRIM(cd.currency)), ''),
-            NULLIF(UPPER(TRIM(ra.currency)), ''),
-            CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END
-          ) != CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END
-        )
-      THEN 'Conflicting verified historical record source currencies, preserved untouched for manual review'
-      WHEN NULLIF(UPPER(TRIM(rw.currency)), '') IS NOT NULL
-      THEN 'Classified from authoritative referral_rewards.currency'
-      WHEN CASE WHEN UPPER(TRIM(COALESCE(rc.currency, ''))) NOT IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN UPPER(TRIM(rc.currency)) ELSE NULL END IS NOT NULL
-      THEN 'Classified from associated referral_campaigns currency'
-      WHEN COALESCE(
-        NULLIF(UPPER(TRIM(t.currency)), ''),
-        NULLIF(UPPER(TRIM(cd.currency)), ''),
-        NULLIF(UPPER(TRIM(ra.currency)), ''),
-        CASE WHEN COALESCE(rmt_agg.cnt, 0) = 1 THEN rmt_agg.curr ELSE NULL END,
-        CASE WHEN COALESCE(rpc_agg.cnt, 0) = 1 THEN rpc_agg.curr ELSE NULL END
-      ) IS NOT NULL
-      THEN 'Classified from verified historical source record'
+          THEN 'Classified from verified historical source record'
+          WHEN COALESCE(rpc_agg.cnt, 0) = 1
+          THEN 'Classified from unanimous referral_purchase_commissions currency'
+          ELSE 'Historical currency could not be established from referral_rewards, referral_campaigns, or verified sources, preserved untouched without defaulting'
+        END
       ELSE 'Historical currency could not be established from referral_rewards, referral_campaigns, or verified sources, preserved untouched without defaulting'
     END
 WHERE r.currency IS NULL OR TRIM(r.currency) = '';
@@ -417,8 +445,14 @@ LEFT JOIN referral_campaigns rc ON rc.id = r.campaign_id
 LEFT JOIN (
   SELECT
     referral_id,
-    COUNT(DISTINCT NULLIF(UPPER(TRIM(currency)), '')) AS cnt,
-    MIN(NULLIF(UPPER(TRIM(currency)), '')) AS curr,
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS curr,
     MAX(amount) AS max_amount,
     MIN(amount) AS min_amount
   FROM referral_marketing_transactions
@@ -434,9 +468,15 @@ WHERE UPPER(TRIM(COALESCE(r.currency, ''))) = 'USD'
     OR (
       r.bonus_amount_usd_cents IS NULL
       AND rw.id IS NOT NULL
+      AND UPPER(TRIM(COALESCE(rw.currency, ''))) != 'USD'
+    )
+    OR (
+      r.bonus_amount_usd_cents IS NULL
+      AND rw.id IS NOT NULL
       AND UPPER(TRIM(COALESCE(rw.currency, ''))) = 'USD'
       AND (
-        (r.bonus_amount_rwf > 0 AND r.bonus_amount_rwf != rw.amount)
+        rw.amount < 0
+        OR (r.bonus_amount_rwf != 0 AND r.bonus_amount_rwf != rw.amount)
         OR (
           rw.amount > 0
           AND rw.amount < 100
@@ -447,7 +487,7 @@ WHERE UPPER(TRIM(COALESCE(r.currency, ''))) = 'USD'
     OR (
       r.bonus_amount_usd_cents IS NULL
       AND rw.id IS NULL
-      AND r.bonus_amount_rwf > 0
+      AND r.bonus_amount_rwf != 0
       AND NOT (
         COALESCE(rmt_agg.cnt, 0) = 1
         AND rmt_agg.curr = 'USD'
@@ -466,8 +506,14 @@ LEFT JOIN referral_campaigns rc ON rc.id = r.campaign_id
 LEFT JOIN (
   SELECT
     referral_id,
-    COUNT(DISTINCT NULLIF(UPPER(TRIM(currency)), '')) AS cnt,
-    MIN(NULLIF(UPPER(TRIM(currency)), '')) AS curr,
+    COUNT(DISTINCT CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS cnt,
+    MIN(CASE
+      WHEN UPPER(TRIM(COALESCE(currency, ''))) IN ('', 'UNKNOWN', 'REQUIRES_REVIEW') THEN NULL
+      ELSE UPPER(TRIM(currency))
+    END) AS curr,
     MAX(amount) AS max_amount,
     MIN(amount) AS min_amount
   FROM referral_marketing_transactions
