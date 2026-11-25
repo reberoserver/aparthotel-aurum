@@ -186,24 +186,66 @@ export function parseMariadb025Report(rawOutput, exitStatus = 0) {
       if (parsed && typeof parsed === 'object' && typeof parsed.overallStatus === 'string') {
         return {
           ...parsed,
+          status: parsed.status || parsed.overallStatus,
           exitStatus,
         };
       }
     } catch {
-      // Fall through to blocked/failed structured error below
+      // Fall through to blocked/not-executed/failed structured error below
     }
   }
+  if (exitStatus === 2) {
+    const isNotExecuted = /missing disposable mariadb test credentials|not configured|not executed|unavailable/i.test(output);
+    return {
+      overallStatus: isNotExecuted ? 'NOT_EXECUTED' : 'BLOCKED',
+      status: isNotExecuted ? 'NOT_EXECUTED' : 'BLOCKED',
+      exitStatus,
+      findings: [output.trim() || `MariaDB 025 verifier exited with status ${exitStatus}`],
+    };
+  }
   return {
-    overallStatus: exitStatus === 2 ? 'NOT_EXECUTED' : 'FAILED',
-    status: exitStatus === 2 ? 'BLOCKED' : 'FAILED',
+    overallStatus: 'FAILED',
+    status: 'FAILED',
     exitStatus,
     findings: [output.trim() || `MariaDB 025 verifier exited with status ${exitStatus}`],
   };
 }
 
-export function evaluateReleaseGate(testResult, mariadb025Result) {
+function isSyntheticOrSimulatedReport(reportObj) {
+  if (!reportObj || typeof reportObj !== 'object') return false;
+  if (
+    reportObj.synthetic === true ||
+    reportObj.isSynthetic === true ||
+    reportObj.simulated === true ||
+    reportObj.mock === true ||
+    reportObj.mocked === true ||
+    reportObj.dryRun === true
+  ) {
+    return true;
+  }
+  const source = String(reportObj.reportSource || reportObj.source || '').trim().toUpperCase();
+  if (source && (source.includes('SYNTHETIC') || source.includes('MOCK') || source.includes('SIMULATED'))) {
+    return true;
+  }
+  const ver = String(reportObj.serverVersion || '');
+  if (ver && /(mock|sqlite|synthetic|simulated|fake)/i.test(ver)) {
+    return true;
+  }
+  return false;
+}
+
+export function assessReleaseGateStatus(testResult, mariadb025Result) {
+  const failGate = (gateStatus, reason) => ({ gateStatus, reason, summary: null });
+
+  if (isSyntheticOrSimulatedReport(testResult) || isSyntheticOrSimulatedReport(mariadb025Result)) {
+    return failGate(
+      'FAILED',
+      'Release blocked: synthetic, simulated, mocked, or dry-run verification reports cannot satisfy the live MariaDB 11.4.13 release gate.'
+    );
+  }
+
   if (!testResult || typeof testResult !== 'object') {
-    throw new Error('Release blocked: missing or invalid test runner JSON report.');
+    return failGate('FAILED', 'Release blocked: missing or invalid test runner JSON report.');
   }
 
   const total = Number(testResult.total ?? 0);
@@ -213,14 +255,22 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
   const results = Array.isArray(testResult.results) ? testResult.results : [];
 
   if (!Number.isFinite(total) || total <= 0) {
-    throw new Error(`Release blocked: invalid total test count (${testResult.total}).`);
+    return failGate('FAILED', `Release blocked: invalid total test count (${testResult.total}).`);
   }
 
   const nonPassingRows = results.filter((r) => !r || r.status !== 'PASSED' || !r.passed);
   const notExecutedRows = results.filter((r) => r && r.status === 'NOT_EXECUTED');
+  const blockedRows = results.filter((r) => r && r.status === 'BLOCKED');
   if (failed !== 0 || notExecuted !== 0 || passed !== total || nonPassingRows.length > 0) {
     const sampleIds = nonPassingRows.slice(0, 8).map((r) => `${r?.id || 'UNKNOWN'}:${r?.status || 'UNKNOWN'}`);
-    throw new Error(
+    const derivedStatus =
+      failed === 0 && blockedRows.length > 0
+        ? 'BLOCKED'
+        : failed === 0 && (notExecuted > 0 || notExecutedRows.length > 0)
+          ? 'NOT_EXECUTED'
+          : 'FAILED';
+    return failGate(
+      derivedStatus,
       `Release blocked: verification incomplete or failed (${passed}/${total} passed, ${failed} failed, ${Math.max(notExecuted, notExecutedRows.length)} not executed; non-passing=${sampleIds.join(', ') || 'none'}).`
     );
   }
@@ -228,7 +278,8 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
   for (const auditId of REQUIRED_WALLET_AUDIT_IDS) {
     const found = results.find((r) => r && r.id === auditId);
     if (!found || found.status !== 'PASSED' || !found.passed) {
-      throw new Error(
+      return failGate(
+        'FAILED',
         `Release blocked: wallet security audit test ${auditId} failed, was skipped, or was not executed (status=${found?.status || 'MISSING'}).`
       );
     }
@@ -241,7 +292,8 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
     Number(walletAuditMeta.passed || 0) < REQUIRED_WALLET_AUDIT_IDS.length ||
     Number(walletAuditMeta.total || 0) < REQUIRED_WALLET_AUDIT_IDS.length
   ) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: wallet security audit suite reported failures, skips, or missing tests: ${JSON.stringify(walletAuditMeta)}`
     );
   }
@@ -253,7 +305,8 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
     Number(runtimeCfgMeta.skipped || 0) > 0 ||
     Number(runtimeCfgMeta.passed || 0) !== Number(runtimeCfgMeta.total || 0)
   ) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: runtime config security test suite failed, was skipped, or had unexpected count: ${JSON.stringify(runtimeCfgMeta)}`
     );
   }
@@ -266,35 +319,45 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
       Number(releaseGateMeta.skipped || 0) > 0 ||
       Number(releaseGateMeta.passed || 0) !== Number(releaseGateMeta.total || 0))
   ) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: release gate verification suite failed or was skipped: ${JSON.stringify(releaseGateMeta)}`
     );
   }
 
   const liveMariaDbTest = results.find((r) => r && r.id === 'TEST-163') || null;
-  const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN') : 'MISSING';
+  const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN').toUpperCase() : 'MISSING';
   const liveMariaDbName = liveMariaDbTest ? String(liveMariaDbTest.name || '') : '';
   const liveMariaDbMessage = liveMariaDbTest
     ? String(liveMariaDbTest.details || liveMariaDbTest.message || '')
     : '';
   const liveMariaDbVerified = liveMariaDbStatus === 'PASSED' && Boolean(liveMariaDbTest?.passed);
   if (!liveMariaDbVerified) {
-    throw new Error(
+    const derived =
+      liveMariaDbStatus === 'NOT_EXECUTED'
+        ? 'NOT_EXECUTED'
+        : liveMariaDbStatus === 'BLOCKED'
+          ? 'BLOCKED'
+          : 'FAILED';
+    return failGate(
+      derived,
       `Release blocked: required live MariaDB verification stage TEST-163 was not executed or failed (status=${liveMariaDbStatus}).`
     );
   }
 
   const test163CombinedText = `${liveMariaDbName} ${liveMariaDbMessage}`;
-  const covers025 = /(?:014\.\.025|014–025|\b025\b|\bV25\b)/i.test(test163CombinedText);
+  const covers025 = /(?:014\.\.025|014–025|V1[–-]V25|\b025\b|\bV25\b)/i.test(test163CombinedText);
   const onlyOlderMigrations = /(?:014\.\.0(?:15|22|23|24)|V1\.\.V22|\bV22\b)/i.test(test163CombinedText) && !covers025;
   if (onlyOlderMigrations || !covers025) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: TEST-163 result does not verify Migration 025 compatibility (${liveMariaDbMessage || liveMariaDbName}).`
     );
   }
 
   if (!isExactMariaDb11413Version(liveMariaDbMessage)) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: TEST-163 must verify MariaDB 11.4.13 (reported: '${liveMariaDbMessage || 'unknown'}').`
     );
   }
@@ -304,25 +367,38 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
 
   // Dedicated Migration 025 MariaDB 11.4.13 hardening verifier gate
   if (!mariadb025Result || typeof mariadb025Result !== 'object') {
-    throw new Error('Release blocked: missing Migration 025 MariaDB 11.4.13 verification result (scripts/verifyMariadb025Hardening.ts).');
+    return failGate(
+      'NOT_EXECUTED',
+      'Release blocked: missing Migration 025 MariaDB 11.4.13 verification result (scripts/verifyMariadb025Hardening.ts).'
+    );
   }
 
   const m25Status = String(mariadb025Result.status || '').toUpperCase();
   const m25Overall = String(mariadb025Result.overallStatus || '').toUpperCase();
-  if (m25Status === 'SKIPPED' || m25Status === 'BLOCKED' || m25Status === 'NOT_EXECUTED' || m25Overall === 'NOT_EXECUTED' || m25Overall === 'SKIPPED') {
-    throw new Error(
+  if (m25Overall === 'NOT_EXECUTED' || m25Status === 'NOT_EXECUTED') {
+    return failGate(
+      'NOT_EXECUTED',
+      `Release blocked: Migration 025 MariaDB verifier was not executed, blocked, or skipped (overallStatus=${m25Overall || 'MISSING'}, status=${m25Status || 'NONE'}).`
+    );
+  }
+
+  if (m25Status === 'SKIPPED' || m25Status === 'BLOCKED' || m25Overall === 'BLOCKED' || m25Overall === 'SKIPPED') {
+    return failGate(
+      'BLOCKED',
       `Release blocked: Migration 025 MariaDB verifier was not executed, blocked, or skipped (overallStatus=${m25Overall || 'MISSING'}, status=${m25Status || 'NONE'}).`
     );
   }
 
   if (m25Overall !== 'PASSED' || (Array.isArray(mariadb025Result.findings) && mariadb025Result.findings.length > 0)) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: Migration 025 MariaDB verifier failed (overallStatus=${m25Overall || 'MISSING'}, findings=${JSON.stringify(mariadb025Result.findings || [])}).`
     );
   }
 
   if (!isExactMariaDb11413Version(mariadb025Result.serverVersion)) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: Migration 025 verifier ran against incorrect database version '${mariadb025Result.serverVersion || 'unknown'}'; expected MariaDB 11.4.13.`
     );
   }
@@ -331,8 +407,25 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
     Number(mariadb025Result.migrationOrderVerified) !== 25 ||
     mariadb025Result.targetMigration !== '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof'
   ) {
-    throw new Error(
+    return failGate(
+      'FAILED',
       `Release blocked: Migration 025 verifier did not confirm target migration 025 (${mariadb025Result.targetMigration || 'missing'}).`
+    );
+  }
+
+  const verificationMode = String(mariadb025Result.verificationMode || '').trim();
+  if (verificationMode !== 'LOCAL_DISPOSABLE' && verificationMode !== 'PREPROVISIONED_CPANEL') {
+    return failGate(
+      'FAILED',
+      `Release blocked: Migration 025 verifier reported incorrect or missing database verificationMode '${verificationMode || 'MISSING'}'; expected LOCAL_DISPOSABLE or PREPROVISIONED_CPANEL.`
+    );
+  }
+
+  const test163ModeMatch = /verificationMode=([A-Z_]+)/.exec(liveMariaDbMessage);
+  if (test163ModeMatch && test163ModeMatch[1] !== verificationMode) {
+    return failGate(
+      'FAILED',
+      `Release blocked: verificationMode mismatch between TEST-163 (${test163ModeMatch[1]}) and Migration 025 verifier (${verificationMode}).`
     );
   }
 
@@ -348,7 +441,8 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
   for (const [key, validator] of requiredSubChecks) {
     const sub = mariadb025Result[key];
     if (!validator(sub)) {
-      throw new Error(
+      return failGate(
+        'FAILED',
         `Release blocked: Migration 025 verifier check '${key}' failed or is incomplete: ${JSON.stringify(sub ?? null)}`
       );
     }
@@ -356,39 +450,128 @@ export function evaluateReleaseGate(testResult, mariadb025Result) {
 
   const createdDbs = Array.isArray(mariadb025Result.createdDatabases) ? mariadb025Result.createdDatabases : [];
   const droppedDbs = Array.isArray(mariadb025Result.droppedDatabases) ? mariadb025Result.droppedDatabases : [];
-  if (
-    mariadb025Result.cleanupVerified !== true ||
-    createdDbs.length < 3 ||
-    droppedDbs.length !== createdDbs.length
-  ) {
-    throw new Error(
-      `Release blocked: disposable MariaDB database cleanup verification failed (cleanupVerified=${mariadb025Result.cleanupVerified}, created=${createdDbs.length}, dropped=${droppedDbs.length}).`
-    );
+  const cleanedDbs = Array.isArray(mariadb025Result.cleanedDatabases) ? mariadb025Result.cleanedDatabases : [];
+  const targetDbs = Array.isArray(mariadb025Result.targetDatabases) ? mariadb025Result.targetDatabases : [];
+
+  if (verificationMode === 'LOCAL_DISPOSABLE') {
+    const remainingAfterDrop = Array.isArray(mariadb025Result.remainingDatabasesAfterCleanup)
+      ? mariadb025Result.remainingDatabasesAfterCleanup
+      : [];
+    const distinctCreated = new Set(createdDbs);
+    const allDroppedPresent = createdDbs.every((dbName) => droppedDbs.includes(dbName));
+    if (
+      mariadb025Result.cleanupVerified !== true ||
+      createdDbs.length < 3 ||
+      distinctCreated.size !== createdDbs.length ||
+      droppedDbs.length !== createdDbs.length ||
+      !allDroppedPresent ||
+      remainingAfterDrop.length > 0
+    ) {
+      return failGate(
+        'FAILED',
+        `Release blocked: disposable MariaDB database cleanup verification failed (cleanupVerified=${mariadb025Result.cleanupVerified}, created=${createdDbs.length}, dropped=${droppedDbs.length}, remaining=${JSON.stringify(remainingAfterDrop)}).`
+      );
+    }
+  } else {
+    // Mode B — PREPROVISIONED_CPANEL: DBs must NEVER be created or dropped; only objects cleaned & verified empty
+    const remainingObjMap = mariadb025Result.remainingObjectsAfterCleanup;
+    const distinctTarget = new Set(targetDbs.map((d) => String(d).toLowerCase()));
+    const allCleanedPresent = targetDbs.every((dbName) => cleanedDbs.includes(dbName));
+    const allRemainingZero =
+      remainingObjMap &&
+      typeof remainingObjMap === 'object' &&
+      targetDbs.length === 3 &&
+      targetDbs.every((dbName) => remainingObjMap[dbName] === 0);
+
+    if (
+      mariadb025Result.cleanupVerified !== true ||
+      targetDbs.length !== 3 ||
+      distinctTarget.size !== 3 ||
+      createdDbs.length !== 0 ||
+      droppedDbs.length !== 0 ||
+      cleanedDbs.length !== 3 ||
+      !allCleanedPresent ||
+      mariadb025Result.preProvisionedDatabasesStillExist !== true ||
+      !allRemainingZero
+    ) {
+      return failGate(
+        'FAILED',
+        `Release blocked: pre-provisioned cPanel MariaDB object cleanup verification failed (cleanupVerified=${mariadb025Result.cleanupVerified}, target=${targetDbs.length}, created=${createdDbs.length}, dropped=${droppedDbs.length}, cleaned=${cleanedDbs.length}, stillExist=${mariadb025Result.preProvisionedDatabasesStillExist}, remainingObjects=${JSON.stringify(remainingObjMap ?? null)}).`
+      );
+    }
   }
 
   return {
-    total,
-    passed,
-    failed,
-    notExecuted,
-    isolationVerified: Boolean(testResult.isolationVerified),
-    walletAuditSummary: walletAuditMeta,
-    runtimeConfigSummary: runtimeCfgMeta,
-    releaseGateSummary: releaseGateMeta || null,
-    liveMariaDbStatus,
-    liveMariaDbVerified,
-    liveMariaDbVersion: mariadb025Result.serverVersion || liveMariaDbVersion,
-    liveMariaDbMessage,
-    migration025Verification: {
-      overallStatus: 'PASSED',
-      serverVersion: mariadb025Result.serverVersion,
-      targetMigration: mariadb025Result.targetMigration,
-      createdDatabases: createdDbs,
-      droppedDatabases: droppedDbs,
-      cleanupVerified: true,
+    gateStatus: 'PASSED',
+    reason: 'All release gate checks passed.',
+    summary: {
+      gateStatus: 'PASSED',
+      total,
+      passed,
+      failed,
+      notExecuted,
+      isolationVerified: Boolean(testResult.isolationVerified),
+      walletAuditSummary: walletAuditMeta,
+      runtimeConfigSummary: runtimeCfgMeta,
+      releaseGateSummary: releaseGateMeta || null,
+      liveMariaDbStatus,
+      liveMariaDbVerified,
+      liveMariaDbVersion: mariadb025Result.serverVersion || liveMariaDbVersion,
+      liveMariaDbMessage,
+      verificationMode,
+      modeLabel: mariadb025Result.modeLabel || (verificationMode === 'PREPROVISIONED_CPANEL' ? 'Mode B — Pre-provisioned cPanel test databases' : 'Mode A — Local disposable databases'),
+      migration025Verification: {
+        overallStatus: 'PASSED',
+        verificationMode,
+        serverVersion: mariadb025Result.serverVersion,
+        targetMigration: mariadb025Result.targetMigration,
+        targetDatabases: targetDbs.length > 0 ? targetDbs : createdDbs,
+        createdDatabases: createdDbs,
+        droppedDatabases: droppedDbs,
+        cleanedDatabases: cleanedDbs,
+        preProvisionedDatabasesStillExist:
+          verificationMode === 'PREPROVISIONED_CPANEL' ? Boolean(mariadb025Result.preProvisionedDatabasesStillExist) : undefined,
+        droppedObjectsCount:
+          verificationMode === 'PREPROVISIONED_CPANEL' ? Number(mariadb025Result.droppedObjectsCount || 0) : undefined,
+        remainingObjectsAfterCleanup:
+          verificationMode === 'PREPROVISIONED_CPANEL' ? mariadb025Result.remainingObjectsAfterCleanup : undefined,
+        cleanupVerified: true,
+      },
+      timestamp: testResult.timestamp,
     },
-    timestamp: testResult.timestamp,
   };
+}
+
+export function evaluateReleaseGate(testResult, mariadb025Result) {
+  const assessment = assessReleaseGateStatus(testResult, mariadb025Result);
+  if (assessment.gateStatus !== 'PASSED' || !assessment.summary) {
+    throw new Error(assessment.reason);
+  }
+  return assessment.summary;
+}
+
+function resolveMariadbCliArgs(env = process.env) {
+  const rawMode = String(env.AURUM_MARIADB_TEST_MODE || env.MARIADB_TEST_MODE || '').trim().toLowerCase();
+  const hasAnyPreProvisionedEnv = Boolean(
+    String(env.AURUM_MARIADB_TEST_DB_FRESH || env.MARIADB_TEST_DB_FRESH || '').trim() ||
+    String(env.AURUM_MARIADB_TEST_DB_UPGRADE || env.MARIADB_TEST_DB_UPGRADE || '').trim() ||
+    String(env.AURUM_MARIADB_TEST_DB_INTERRUPT || env.MARIADB_TEST_DB_INTERRUPT || '').trim()
+  );
+  const isModeB = ['preprovisioned', 'pre-provisioned', 'pre_provisioned', 'cpanel-preprovisioned', 'preprovisioned_cpanel'].includes(rawMode);
+  if (isModeB) {
+    const args = ['--mode=preprovisioned'];
+    if (String(env.AURUM_MARIADB_TEST_CONFIRM_DEDICATED || '').trim().toLowerCase() === 'true') {
+      args.push('--confirm-preprovisioned-test-dbs');
+    }
+    return args;
+  }
+  if (rawMode) {
+    return [`--mode=${rawMode}`, '--confirm-disposable'];
+  }
+  if (hasAnyPreProvisionedEnv) {
+    return [];
+  }
+  return ['--mode=local-disposable', '--confirm-disposable'];
 }
 
 function runChecksAndBuild() {
@@ -406,10 +589,11 @@ function runChecksAndBuild() {
   });
   const testResult = parseTestRunnerJsonSummary(rawTestOutput);
 
-  console.log('[AURUM-RELEASE] 3/6 Running isolated MariaDB 11.4.13 Migration 025 verifier...');
+  const mariaArgs = resolveMariadbCliArgs(process.env);
+  console.log(`[AURUM-RELEASE] 3/6 Running MariaDB 11.4.13 Migration 025 verifier (${mariaArgs.join(' ') || 'explicit-mode-check'})...`);
   const mariaProc = spawnSync(
     process.execPath,
-    [tsxCliPath, path.resolve(ROOT, 'scripts', 'verifyMariadb025Hardening.ts'), '--confirm-disposable'],
+    [tsxCliPath, path.resolve(ROOT, 'scripts', 'verifyMariadb025Hardening.ts'), ...mariaArgs],
     {
       cwd: ROOT,
       env: process.env,
@@ -423,7 +607,7 @@ function runChecksAndBuild() {
   const summary = evaluateReleaseGate(testResult, mariadb025Result);
 
   console.log(
-    `[AURUM-RELEASE] Tests verified: ${summary.passed}/${summary.total} passed, 0 failed, 0 not executed (Wallet Audit: ${REQUIRED_WALLET_AUDIT_IDS.length}/${REQUIRED_WALLET_AUDIT_IDS.length} PASSED, Runtime Config: ${summary.runtimeConfigSummary.passed}/${summary.runtimeConfigSummary.total} PASSED, Live MariaDB 11.4.13 Migration 025: PASSED).`
+    `[AURUM-RELEASE] Tests verified: ${summary.passed}/${summary.total} passed, 0 failed, 0 not executed (Wallet Audit: ${REQUIRED_WALLET_AUDIT_IDS.length}/${REQUIRED_WALLET_AUDIT_IDS.length} PASSED, Runtime Config: ${summary.runtimeConfigSummary.passed}/${summary.runtimeConfigSummary.total} PASSED, Live MariaDB 11.4.13 Migration 025 [${summary.verificationMode}]: PASSED).`
   );
 
   console.log('[AURUM-RELEASE] 4/6 Running production client + server build (npm run build)...');
@@ -456,23 +640,31 @@ function buildManifestMarkdown(ctx) {
     .map((m) => `| \`${m.file}\` | \`${m.sha256}\` |`)
     .join('\n');
 
+  const verMode = ctx.testSummary.verificationMode || ctx.testSummary.migration025Verification?.verificationMode || 'NOT_EXECUTED';
+  const cleanupSummaryText =
+    verMode === 'PREPROVISIONED_CPANEL'
+      ? `Mode B (PREPROVISIONED_CPANEL): cleaned objects in ${(ctx.testSummary.migration025Verification?.cleanedDatabases || []).length}/3 dedicated test DBs (0 remaining objects; pre-provisioned databases preserved)`
+      : `Mode A (LOCAL_DISPOSABLE): dropped ${(ctx.testSummary.migration025Verification?.droppedDatabases || []).length}/${(ctx.testSummary.migration025Verification?.createdDatabases || []).length} disposable test databases`;
+
   const mariaDbBadge = ctx.testSummary.liveMariaDbVerified
-    ? `**Live MariaDB Verification (\`TEST-163\`):** PASSED on isolated \`${ctx.testSummary.liveMariaDbVersion || 'MariaDB'}\``
-    : `**Live MariaDB Verification (\`TEST-163\`):** ${ctx.testSummary.liveMariaDbStatus || 'NOT_EXECUTED'} (not executed against a live MariaDB server in this run)`;
+    ? `**Live MariaDB 11.4.13 Verification (\`TEST-163\` & \`verify:mariadb025\`):** PASSED on \`${ctx.testSummary.liveMariaDbVersion || '11.4.13-MariaDB'}\` (Mode: \`${verMode}\`)`
+    : `**Live MariaDB 11.4.13 Verification (\`TEST-163\` & \`verify:mariadb025\`):** ${ctx.testSummary.liveMariaDbStatus || 'NOT_EXECUTED'} (not executed against a live MariaDB 11.4.13 server in this run)`;
 
   const mariaDbLimitationBullet = ctx.testSummary.liveMariaDbVerified
-    ? `- Live MariaDB verification (\`TEST-163\`) **PASSED** against an isolated test instance (\`${ctx.testSummary.liveMariaDbVersion || 'MariaDB'}\`) covering V1–V13 + Migrations 014–023, foreign-key integrity, idempotency, and partial-migration recovery${ctx.testSummary.liveMariaDbMessage ? ` (\`${ctx.testSummary.liveMariaDbMessage}\`)` : ''}. Production deployment still requires an authorized maintenance window, a verified \`mysqldump\` backup, and running \`db/pre_migration_022_report.sql\` before applying Migration 022.`
-    : `- **Live MariaDB verification (\`TEST-163\`) was NOT EXECUTED** during this build (${ctx.testSummary.liveMariaDbStatus}: \`AURUM_MARIADB_TEST_HOST\` was not configured). Only static DDL parity, plan ordering, SHA-256 checksums (\`TEST-164\`, \`TEST-165\`), and SQLite test assertions were executed here. Live execution on an isolated MariaDB 11.4+ database and running \`db/pre_migration_022_report.sql\` remain mandatory prerequisites prior to staging or production deployment.`;
+    ? `- Live MariaDB 11.4.13 verification (\`TEST-163\` and Migration 025 verifier) **PASSED** against \`${ctx.testSummary.liveMariaDbVersion || '11.4.13-MariaDB'}\` covering \`V1–V25\` (25/25 checksums), fresh install + V24 upgrade + interrupted migration recovery, wallet balance/ledger preservation, \`VARCHAR(48)\` withdrawal status/events, idempotency/concurrency/rollback, and verified cleanup (${cleanupSummaryText}). Production deployment still requires an authorized maintenance window, a verified \`mysqldump\` backup, and running \`db/pre_migration_022_report.sql\` before applying pending migrations.`
+    : `- **Live MariaDB 11.4.13 verification (\`TEST-163\` and Migration 025 verifier) was NOT EXECUTED** (${ctx.testSummary.liveMariaDbStatus}: \`AURUM_MARIADB_TEST_HOST\` was not configured). Only static DDL parity, plan ordering, SHA-256 checksums (\`TEST-164\`, \`TEST-165\`), and isolated SQLite integration assertions were executed here. Live execution on MariaDB 11.4.13 (Mode A or cPanel Mode B) and running \`db/pre_migration_022_report.sql\` remain mandatory prerequisites before staging or production deployment.`;
 
   return `# AURUM Platform — Release Manifest (v${ctx.version})
 
 - **Release Version:** \`v${ctx.version}\`
 - **Previous Version:** \`v${ctx.previousVersion}\`
 - **Release Date:** \`${ctx.releaseDate}\`
-- **Latest Schema Migration:** \`${ctx.latestMigration}\`
+- **Latest Schema Migration:** \`${ctx.latestMigration}\` (\`V1–V25\`)
+- **Required Verified Database Version:** \`MariaDB 11.4.13\`
+- **Verification Mode Used:** \`${verMode}\`
 - **Build Status:** PASSED (\`vite build\` + \`esbuild --platform=node --target=node20 --format=cjs\`)
 - **Lint Status:** PASSED (\`tsc --noEmit\`)
-- **Test Results:** ${ctx.testSummary.notExecuted ? `PARTIAL (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, ${ctx.testSummary.notExecuted} NOT EXECUTED)` : `PASSED (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, 0 not executed, isolated=${ctx.testSummary.isolationVerified})`}
+- **Test Results:** ${ctx.testSummary.notExecuted ? `PARTIAL (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, ${ctx.testSummary.notExecuted} NOT_EXECUTED)` : `PASSED (${ctx.testSummary.passed}/${ctx.testSummary.total} passed, ${ctx.testSummary.failed} failed, 0 not executed, isolated=${ctx.testSummary.isolationVerified})`}
 - ${mariaDbBadge}
 
 ## Summary of Changes
@@ -481,7 +673,7 @@ ${ctx.summary}
 ## Core Runtime & Modified Source Areas
 - Authoritative versioning & metadata: \`package.json\`, \`package-lock.json\`, \`src/version.ts\`, \`release-metadata.json\`, \`CHANGELOG.md\`
 - DRC Market Config & Trilingual i18n (FR / EN / LN): \`src/config/market.ts\`, \`src/i18n/LanguageContext.tsx\`, \`src/i18n/translations.ts\`, \`src/i18n/locales/*.ts\`, \`src/server/i18n.ts\`
-- Server, RBAC, Referrals, Wallets & Database: \`server.ts\`, \`src/server/routes.ts\`, \`src/server/referralService.ts\`, \`src/server/rbacService.ts\`, \`src/server/rbacCatalog.ts\`, \`src/server/businessDirectoryService.ts\`, \`src/server/companyFundingService.ts\`, \`src/server/walletService.ts\`, \`src/server/db.ts\`, \`src/server/dbMysql.ts\`, \`src/server/seed.ts\`, \`src/server/tests.ts\`, \`src/server/rbacTests.ts\`, \`src/server/bilingualTests.ts\`
+- Server, RBAC, Referrals, Wallets & Database: \`server.ts\`, \`src/server/routes.ts\`, \`src/server/referralService.ts\`, \`src/server/rbacService.ts\`, \`src/server/rbacCatalog.ts\`, \`src/server/businessDirectoryService.ts\`, \`src/server/companyFundingService.ts\`, \`src/server/walletService.ts\`, \`src/server/idempotency.ts\`, \`src/server/db.ts\`, \`src/server/dbMysql.ts\`, \`src/server/mariadbTestPolicy.ts\`, \`src/server/mariadb025Verifier.ts\`, \`scripts/verifyMariadb025Hardening.ts\`, \`src/server/seed.ts\`, \`src/server/tests.ts\`, \`src/server/rbacTests.ts\`, \`src/server/bilingualTests.ts\`
 - Frontend & Admin Governance: \`src/App.tsx\`, \`src/api.ts\`, \`src/types.ts\`, \`src/hooks/usePermissions.ts\`, \`src/components/rbac/PermissionGate.tsx\`, \`src/components/AdminSidebarConfig.ts\`, \`src/components/AdminRolesPermissionsTab.tsx\`, \`src/components/AdminDashboard.tsx\`, \`src/components/AdminReferralsTab.tsx\`, \`src/components/ReferralDashboardSection.tsx\`, \`src/components/AuthModal.tsx\`, \`src/components/Navbar.tsx\`, \`src/components/PublicLanding.tsx\`, \`src/components/BusinessDirectorySection.tsx\`, \`src/components/MemberDashboard.tsx\`, \`src/components/MemberWalletSection.tsx\`, \`src/components/ClientDashboard.tsx\`, \`src/components/AdminDirectoryTab.tsx\`, \`src/components/AdminWalletsTab.tsx\`
 - Database Migrations, Pre-Migration Audit & Docs: \`db/migrations/011_*.sql\` through \`db/migrations/025_*.sql\`, \`db/pre_migration_022_report.sql\`, \`db/MIGRATION_CHECKSUMS.sha256\`, \`db/MIGRATION_README.txt\`, \`DEPLOYMENT_CPANEL.md\`
 
@@ -666,7 +858,7 @@ if any(n.startswith('src/') or n == 'server.ts' for n in c_names):
     raise RuntimeError(f"Development source unexpectedly leaked into {cpanel_zip}")
 
 d_names = inspect_zip(dev_zip)
-for req in ('src/version.ts', 'src/server/runtimeConfig.ts', 'src/server/idempotency.ts', 'src/config/market.ts', 'src/i18n/translations.ts', 'src/server/referralService.ts', 'src/server/rbacService.ts', 'src/server/rbacCatalog.ts', 'src/server/rbacTests.ts', 'src/server/bilingualTests.ts', 'src/server/businessDirectoryService.ts', 'src/server/companyFundingService.ts', 'src/server/walletService.ts', 'src/components/admin/UserManagement.tsx', 'src/components/AuthModal.tsx', 'src/components/AdminRolesPermissionsTab.tsx', 'src/components/AdminSidebarConfig.ts', 'src/components/AdminReferralsTab.tsx', 'src/components/ReferralDashboardSection.tsx', 'src/components/AdminDirectoryTab.tsx', 'src/components/BusinessDirectorySection.tsx', 'src/components/MemberWalletSection.tsx', 'src/components/AdminWalletsTab.tsx', 'scripts/release.mjs', 'server.ts', 'package.json', *V11_TO_V25, 'db/pre_migration_022_report.sql', 'RELEASE_MANIFEST.md'):
+for req in ('src/version.ts', 'src/server/runtimeConfig.ts', 'src/server/idempotency.ts', 'src/server/mariadbTestPolicy.ts', 'src/server/mariadb025Verifier.ts', 'scripts/verifyMariadb025Hardening.ts', 'src/config/market.ts', 'src/i18n/translations.ts', 'src/server/referralService.ts', 'src/server/rbacService.ts', 'src/server/rbacCatalog.ts', 'src/server/rbacTests.ts', 'src/server/bilingualTests.ts', 'src/server/businessDirectoryService.ts', 'src/server/companyFundingService.ts', 'src/server/walletService.ts', 'src/components/admin/UserManagement.tsx', 'src/components/AuthModal.tsx', 'src/components/AdminRolesPermissionsTab.tsx', 'src/components/AdminSidebarConfig.ts', 'src/components/AdminReferralsTab.tsx', 'src/components/ReferralDashboardSection.tsx', 'src/components/AdminDirectoryTab.tsx', 'src/components/BusinessDirectorySection.tsx', 'src/components/MemberWalletSection.tsx', 'src/components/AdminWalletsTab.tsx', 'scripts/release.mjs', 'server.ts', 'package.json', *V11_TO_V25, 'db/pre_migration_022_report.sql', 'RELEASE_MANIFEST.md'):
     if req not in d_names:
         raise RuntimeError(f"Missing {req} in {dev_zip}")
 if any(n.startswith('dist/') or n.startswith('dist-server/') for n in d_names):
@@ -710,7 +902,7 @@ function main() {
 
   const summary =
     opts.summary ||
-    `AURUM v${nextVersion}: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V2, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.`;
+    `AURUM v${nextVersion}: MariaDB 11.4.13 Migration 025 cPanel verification compatibility, explicit Mode A (LOCAL_DISPOSABLE) and Mode B (PREPROVISIONED_CPANEL) safety policy, transactional idempotency & withdrawal reversal proof, and fail-closed release-gate enforcement.`;
 
   const trackedFiles = [
     path.join(ROOT, 'package.json'),

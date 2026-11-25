@@ -14,18 +14,19 @@ Editable React/Vite frontend and Express/TypeScript backend for AURUM. This arch
 ## Requirements
 - Node.js 20.20.x (or compatible Node 20 release)
 - npm
-- MariaDB 11.4 for isolated integration testing; do not point development at production
+- MariaDB 11.4.13 for isolated integration testing (Mode A `LOCAL_DISPOSABLE` or Mode B `PREPROVISIONED_CPANEL` on cPanel); do not point development at production
 
 ## Setup
 1. Copy `.env.example` to `.env` only for a local environment.
-2. Use disposable local/test credentials and a separate test database. Never copy production secrets.
+2. Use disposable local/test credentials and dedicated test database(s). Never copy production secrets.
 3. Install dependencies: `npm install`
 4. Start development server: `npm run dev`
 5. Run the isolated automated test suite: `npm test`
-6. Build production frontend & server bundle: `npm run build`
-7. Start production server (requires `MYSQL_*` / `DATABASE_DRIVER=mysql` in `.env`): `npm start`
+6. Run live MariaDB 11.4.13 Migration 025 verification (`npm run verify:mariadb025` for local disposable DBs, or `npm run verify:mariadb025:cpanel` for Mode B pre-provisioned cPanel test DBs)
+7. Build production frontend & server bundle: `npm run build`
+8. Start production server (requires `MYSQL_*` / `DATABASE_DRIVER=mysql` in `.env`): `npm start`
 
-The backend supports SQLite for local isolated development/testing and MariaDB 11.4 / MySQL 8 in production. Review `server.ts`, `src/server/dbMysql.ts`, and `db/migrations/` (001 through `021_usd_only_and_remove_demo.sql`) before deploying. Do not run migrations against production during development.
+The backend supports SQLite for local isolated development/testing and MariaDB 11.4.13 in production. Review `server.ts`, `src/server/dbMysql.ts`, and `db/migrations/` (`001` through `025_wallet_hardening_idempotency_and_reversal_proof.sql`) before deploying. Do not run migrations against production during development.
 
 ## Safety
 - `.env`, database files, backups, admin bootstrap credentials, and deployment archives are intentionally excluded.

@@ -38,6 +38,8 @@ import {
 } from './rbacCatalog.ts';
 import { invalidateUserPermissionsCache } from './rbacService.ts';
 import { seedInitialData } from './seed.ts';
+import { verifyMariadb025Hardening } from './mariadb025Verifier.ts';
+import { MariaDbDisposableConfigError } from './mariadbTestPolicy.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10477,375 +10479,63 @@ export async function runAutomatedTestSuite(): Promise<{
         }
       });
 
-      // TEST-163: Live MariaDB 11.4.13 Execution of V1-V13 + Migrations 014..025, V25 Hardening, Checksums, FK Verification & Idempotency
-      await test('TEST-163', 'DB_MIGRATIONS', 'Live MariaDB 11.4.13 Migrations 014–025 Execution, V25 Hardening, Checksums, Foreign Keys & Idempotency Verified', async () => {
-        const prodOrStagingDbBlock = new Set([
-          'aurum_production',
-          'aurum_prod',
-          'production',
-          'staging',
-          'aurum_staging',
-          'aurum_live',
-          'aurum',
-          'newsycpt_paid',
-          'newsycpt_paidstaged',
-          String(process.env.MYSQL_PROD_DATABASE || '').trim().toLowerCase(),
-          String(process.env.MYSQL_STAGING_DATABASE || '').trim().toLowerCase(),
-        ]);
+      // TEST-163: Unified Live MariaDB 11.4.13 V1–V25 Migration, Hardening, Checksums, Idempotency & Cleanup Verification
+      await test('TEST-163', 'DB_MIGRATIONS', 'Live MariaDB 11.4.13 V1–V25 Migrations, V25 Hardening, Checksums, Foreign Keys, Idempotency & Cleanup Verified', async () => {
+        const rawMode = String(process.env.AURUM_MARIADB_TEST_MODE || process.env.MARIADB_TEST_MODE || '').trim().toLowerCase();
+        const hasAnyPreProvisionedEnv = Boolean(
+          String(process.env.AURUM_MARIADB_TEST_DB_FRESH || process.env.MARIADB_TEST_DB_FRESH || '').trim() ||
+          String(process.env.AURUM_MARIADB_TEST_DB_UPGRADE || process.env.MARIADB_TEST_DB_UPGRADE || '').trim() ||
+          String(process.env.AURUM_MARIADB_TEST_DB_INTERRUPT || process.env.MARIADB_TEST_DB_INTERRUPT || '').trim()
+        );
+        const isModeB = ['preprovisioned', 'pre-provisioned', 'pre_provisioned', 'cpanel-preprovisioned', 'preprovisioned_cpanel'].includes(rawMode);
+        const confirmDedicated = String(process.env.AURUM_MARIADB_TEST_CONFIRM_DEDICATED || '').trim().toLowerCase() === 'true';
 
-        const explicitHost = String(process.env.AURUM_MARIADB_TEST_HOST || '').trim();
-        const fallbackHost = String(process.env.MYSQL_HOST || '').trim();
-        const fallbackDb = String(process.env.MYSQL_DATABASE || '').trim().toLowerCase();
-        const canUseFallback =
-          !explicitHost &&
-          Boolean(fallbackHost) &&
-          Boolean(process.env.MYSQL_USER) &&
-          process.env.NODE_ENV !== 'production' &&
-          process.env.AURUM_ENV !== 'production' &&
-          process.env.AURUM_ENV !== 'staging' &&
-          fallbackDb !== '' &&
-          !prodOrStagingDbBlock.has(fallbackDb) &&
-          !/(prod|staging|live|newsycpt_paid|paidstaged)/i.test(fallbackDb) &&
-          !/(prod|staging|live|aparthotel|cpanel|newsycpt)/i.test(fallbackHost);
-
-        const cfgHost = explicitHost || (canUseFallback ? fallbackHost : '');
-        const cfgPort = Number(explicitHost ? process.env.AURUM_MARIADB_TEST_PORT || 3307 : process.env.MYSQL_PORT || 3306);
-        const cfgUser = String(explicitHost ? process.env.AURUM_MARIADB_TEST_USER || '' : process.env.MYSQL_USER || '').trim();
-        const cfgPassword = explicitHost
-          ? String(process.env.AURUM_MARIADB_TEST_PASSWORD ?? '')
-          : String(process.env.MYSQL_PASSWORD ?? '');
-
-        if (!cfgHost || !cfgUser) {
-          throw new TestNotExecutedError(
-            'NOT EXECUTED: Live MariaDB 11.4.13 test target is not configured (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).'
-          );
+        const cliArgs: string[] = [];
+        if (isModeB) {
+          cliArgs.push('--mode=preprovisioned');
+          if (confirmDedicated) {
+            cliArgs.push('--confirm-preprovisioned-test-dbs');
+          }
+        } else if (rawMode) {
+          cliArgs.push(`--mode=${rawMode}`, '--confirm-disposable');
+        } else if (!hasAnyPreProvisionedEnv) {
+          cliArgs.push('--mode=local-disposable', '--confirm-disposable');
         }
 
-        const mysqlMod = await import('mysql2/promise');
-        let adminConn: any = null;
+        let report: Record<string, any>;
         try {
-          adminConn = await mysqlMod.default.createConnection({
-            host: cfgHost,
-            port: cfgPort,
-            user: cfgUser,
-            password: cfgPassword,
-            connectTimeout: 3000,
-          });
-        } catch (connErr: any) {
-          throw new TestNotExecutedError(
-            `NOT EXECUTED: MariaDB 11.4.13 unavailable at ${cfgHost}:${cfgPort} (${connErr?.code || connErr?.message || connErr}).`
+          report = await verifyMariadb025Hardening(cliArgs, process.env);
+        } catch (err: any) {
+          if (err instanceof MariaDbDisposableConfigError) {
+            if (err.verifierStatus === 'NOT_EXECUTED') {
+              throw new TestNotExecutedError(err.message);
+            }
+            throw new Error(err.message);
+          }
+          throw err;
+        }
+
+        if (report.overallStatus === 'NOT_EXECUTED') {
+          const findings = Array.isArray(report.findings) ? report.findings.join('; ') : 'MariaDB 11.4.13 unavailable';
+          throw new TestNotExecutedError(`NOT EXECUTED: ${findings}`);
+        }
+
+        if (report.overallStatus !== 'PASSED' || report.cleanupVerified !== true) {
+          const findings = Array.isArray(report.findings) ? report.findings.join('; ') : 'Unknown MariaDB verification failure';
+          throw new Error(
+            `MariaDB 11.4.13 V1–V25 verification failed (status=${report.overallStatus}, cleanupVerified=${report.cleanupVerified}): ${findings}`
           );
         }
 
-        const disposableDbName = `aurum_m25_it_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-        if (prodOrStagingDbBlock.has(disposableDbName.toLowerCase())) {
-          await adminConn.end().catch(() => {});
-          throw new Error(`Refusing unsafe test database name: ${disposableDbName}`);
-        }
+        const mode = String(report.verificationMode || 'UNKNOWN');
+        const serverVer = String(report.serverVersion || 'unknown');
+        const testA = report.testA_freshInstall || {};
+        const cleanupDesc =
+          mode === 'PREPROVISIONED_CPANEL'
+            ? `pre-provisioned cPanel DBs cleaned=${(report.cleanedDatabases || []).length}/3, remainingObjects=0, databasesStillExist=${report.preProvisionedDatabasesStillExist}`
+            : `disposable DBs dropped=${(report.droppedDatabases || []).length}/${(report.createdDatabases || []).length}`;
 
-        const runner = new MysqlDatabase({
-          host: cfgHost,
-          port: cfgPort,
-          user: cfgUser,
-          password: cfgPassword,
-          database: disposableDbName,
-          connectTimeout: 5000,
-        });
-
-        const prevDbClient163 = getDatabaseClient();
-        try {
-          const [verRows]: any = await adminConn.query('SELECT VERSION() AS ver');
-          const serverVersion = String(verRows?.[0]?.ver || '');
-          if (!/mariadb/i.test(serverVersion) || !/(?:^|[^\d])11\.4\.13(?:[^\d]|$)/.test(serverVersion)) {
-            throw new Error(`Expected MariaDB 11.4.13 server, connected to: ${serverVersion}`);
-          }
-
-          await adminConn.query(
-            `CREATE DATABASE \`${disposableDbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
-          );
-
-          const connected = await runner.connect();
-          if (!connected) {
-            throw new Error(`Failed to connect MysqlDatabase pool to disposable DB ${disposableDbName}`);
-          }
-          // Restore test harness active DB right after connecting pool; runner uses its own pool directly
-          setDatabaseClient(prevDbClient163);
-          const pool = runner.getPool()!;
-
-          // Apply baseline V1..V13 sequentially first so V14 executes against a real V13 schema
-          const plan = runner.getMigrationPlan();
-          const v1to13 = plan.filter((s) => s.order < 14);
-          const conn = await pool.getConnection();
-          try {
-            await conn.query(`
-              CREATE TABLE IF NOT EXISTS schema_migrations (
-                version VARCHAR(50) PRIMARY KEY,
-                name VARCHAR(150) NOT NULL,
-                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                checksum VARCHAR(64)
-              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-            `);
-            await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-            for (const step of v1to13) {
-              const absPath = path.resolve(process.cwd(), ...step.relativeParts);
-              const sqlRaw = fs.readFileSync(absPath, 'utf8');
-              const sha = crypto.createHash('sha256').update(sqlRaw).digest('hex');
-              const stmts = sqlRaw
-                .split(/\r?\n/)
-                .filter((line) => !line.trimStart().startsWith('--'))
-                .join('\n')
-                .split(/;\s*(?:\r?\n|$)/)
-                .map((s) => s.trim())
-                .filter((s) => s.length > 5);
-              for (const stmt of stmts) {
-                await conn.query(stmt);
-              }
-              await conn.query(
-                'INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
-                [step.version, step.name, sha]
-              );
-              await conn.query(
-                "UPDATE schema_migrations SET checksum = ? WHERE version = ? AND (checksum IS NULL OR checksum = '')",
-                [sha, step.version]
-              );
-            }
-          } finally {
-            await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
-            conn.release();
-          }
-
-          // 1. Pre-upgrade status must report 13 applied & V14..V22 pending
-          const preStatus = await runner.verifyMigrationState();
-          const expectedPending = plan.filter((s) => s.order >= 14).map((s) => s.version);
-          if (
-            preStatus.appliedCount !== 13 ||
-            preStatus.pendingVersions.length !== expectedPending.length ||
-            expectedPending.some((v, idx) => preStatus.pendingVersions[idx] !== v)
-          ) {
-            throw new Error(`Unexpected pre-014..022 status: ${JSON.stringify(preStatus)}`);
-          }
-
-          // 2. Dry-run must leave V14..V22 pending
-          const dryRun = await runner.runSchemaMigration({ dryRun: true });
-          if (
-            !dryRun.dryRun ||
-            dryRun.statementsExecuted <= 0 ||
-            dryRun.verification.pendingVersions.length !== expectedPending.length
-          ) {
-            throw new Error(`Unexpected pre-014..022 dry-run result: ${JSON.stringify(dryRun)}`);
-          }
-
-          // 3. Apply Migrations 014..022
-          const applyRes = await runner.runSchemaMigration();
-          if (
-            applyRes.alreadyApplied ||
-            applyRes.appliedVersions.length !== expectedPending.length ||
-            expectedPending.some((v, idx) => applyRes.appliedVersions[idx] !== v) ||
-            applyRes.statementsExecuted <= 0
-          ) {
-            throw new Error(`Migration 014..022 application mismatch: ${JSON.stringify(applyRes)}`);
-          }
-
-          // 4. Post-upgrade status + checksum verification across V1..V22
-          const postStatus = await runner.verifyMigrationState();
-          if (
-            !postStatus.isUpToDate ||
-            postStatus.appliedCount !== plan.length ||
-            postStatus.pendingVersions.length !== 0 ||
-            postStatus.checksumMismatches.length !== 0 ||
-            postStatus.partialMigrations.length !== 0 ||
-            !postStatus.canSafelyMigrate ||
-            postStatus.items.some((it) => it.checksumStatus !== 'MATCH')
-          ) {
-            throw new Error(`Post-022 verification failed: ${JSON.stringify(postStatus)}`);
-          }
-
-          // 5. Inspect live MariaDB columns, indexes, FK constraints & V14..V22 state
-          const [colRows]: any = await pool.query(
-            `SELECT TABLE_NAME, COLUMN_NAME, IS_NULLABLE, COLUMN_TYPE, COLUMN_DEFAULT
-             FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = ?
-               AND (
-                 (TABLE_NAME = 'users' AND COLUMN_NAME IN ('must_rotate_password', 'password_rotated_at', 'account_type', 'last_login_at', 'created_by')) OR
-                 (TABLE_NAME = 'user_profiles' AND COLUMN_NAME IN ('preferred_language', 'department_id', 'supervisor_user_id')) OR
-                 (TABLE_NAME = 'business_directory' AND COLUMN_NAME IN ('evidence_type', 'verification_notes', 'next_review_at')) OR
-                 (TABLE_NAME = 'business_directory_events' AND COLUMN_NAME IN ('evidence_type', 'source_url')) OR
-                 (TABLE_NAME = 'membership_plans' AND COLUMN_NAME = 'price_cdf') OR
-                 (TABLE_NAME = 'membership_payments' AND COLUMN_NAME IN ('wallet_id', 'wallet_transaction_id', 'idempotency_key', 'payment_method')) OR
-                 (TABLE_NAME = 'referral_campaigns' AND COLUMN_NAME IN ('currency', 'bonus_amount_usd_cents', 'min_qualifying_task_reward_usd_cents')) OR
-                 (TABLE_NAME = 'referrals' AND COLUMN_NAME IN ('currency', 'bonus_amount_usd_cents'))
-               )`,
-            [disposableDbName]
-          );
-          if (!Array.isArray(colRows) || colRows.length !== 23) {
-            throw new Error(`Expected 23 USD-only Migration 014..024 columns in INFORMATION_SCHEMA, got ${colRows?.length}: ${JSON.stringify(colRows)}`);
-          }
-          for (const tbl of ['referral_campaigns', 'referrals']) {
-            const currCol = colRows.find((r: any) => r.TABLE_NAME === tbl && r.COLUMN_NAME === 'currency');
-            if (
-              !currCol ||
-              String(currCol.COLUMN_TYPE || '').toLowerCase() !== 'varchar(32)' ||
-              currCol.IS_NULLABLE !== 'NO' ||
-              String(currCol.COLUMN_DEFAULT || '').replace(/^'+|'+$/g, '') !== 'USD'
-            ) {
-              throw new Error(`${tbl}.currency post-022 definition mismatch: ${JSON.stringify(currCol)}`);
-            }
-          }
-          const payMethodCol = colRows.find((r: any) => r.TABLE_NAME === 'membership_payments' && r.COLUMN_NAME === 'payment_method');
-          if (!payMethodCol || !String(payMethodCol.COLUMN_TYPE || '').includes("'WALLET'")) {
-            throw new Error(`membership_payments.payment_method ENUM missing WALLET: ${JSON.stringify(payMethodCol)}`);
-          }
-
-          const [fkRows]: any = await pool.query(
-            `SELECT TABLE_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_NAME
-             FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS
-             WHERE CONSTRAINT_SCHEMA = ?`,
-            [disposableDbName]
-          );
-          const [fkCheckRow]: any = await pool.query('SELECT @@FOREIGN_KEY_CHECKS AS fk_enabled');
-          const mpFkNames = new Set((fkRows || []).filter((r: any) => r.TABLE_NAME === 'membership_payments').map((r: any) => r.CONSTRAINT_NAME));
-          if (
-            !Array.isArray(fkRows) ||
-            fkRows.length < 22 ||
-            !mpFkNames.has('fk_mp_wallet') ||
-            !mpFkNames.has('fk_mp_wallet_tx') ||
-            Number(fkCheckRow?.[0]?.fk_enabled) !== 1
-          ) {
-            throw new Error(`Foreign-key verification failed: fkCount=${fkRows?.length}, mpFks=${JSON.stringify([...mpFkNames])}, fk_enabled=${fkCheckRow?.[0]?.fk_enabled}`);
-          }
-
-          // Historical ROLE_DEMO_ADMIN audit row exists from V14 AND is permanently deactivated after V21/V22
-          const [demoAdminRole]: any = await pool.query(
-            `SELECT r.id AS role_id, r.is_active AS role_active, rp.permission_id
-             FROM roles r
-             LEFT JOIN role_permissions rp ON r.id = rp.role_id AND rp.permission_id = 'perm_demo_sandbox'
-             WHERE r.id = 'ROLE_DEMO_ADMIN'`
-          );
-          if (!Array.isArray(demoAdminRole) || demoAdminRole.length !== 1 || Number(demoAdminRole[0].role_active) !== 0) {
-            throw new Error(`Migration 014/021/022 ROLE_DEMO_ADMIN retirement check failed in MariaDB: ${JSON.stringify(demoAdminRole)}`);
-          }
-
-          // Verify V24 canonical USD campaign and retired legacy referral columns.
-          const [campRows]: any = await pool.query(
-            `SELECT id, code, currency, bonus_amount_usd_cents, min_qualifying_task_reward_usd_cents, is_active
-             FROM referral_campaigns WHERE id = 'ref_camp_usd_default'`
-          );
-          const usdCampRow = campRows[0];
-          if (
-            !usdCampRow ||
-            usdCampRow.currency !== 'USD' ||
-            Number(usdCampRow.bonus_amount_usd_cents) !== 200 ||
-            Number(usdCampRow.min_qualifying_task_reward_usd_cents) !== 100
-          ) {
-            throw new Error(`V24 USD campaign configuration check failed in MariaDB: ${JSON.stringify(campRows)}`);
-          }
-          const [legacyReferralColumns]: any = await pool.query(
-            `SELECT TABLE_NAME, COLUMN_NAME
-             FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = ?
-               AND TABLE_NAME IN ('referral_campaigns', 'referrals')
-               AND COLUMN_NAME IN (
-                 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf',
-                 'currency_review_status', 'currency_review_notes'
-               )`,
-            [disposableDbName]
-          );
-          if (!Array.isArray(legacyReferralColumns) || legacyReferralColumns.length !== 0) {
-            throw new Error(`V24 legacy referral columns were not removed: ${JSON.stringify(legacyReferralColumns)}`);
-          }
-
-          // Verify Migration 025 schema, idempotency table/columns, and VARCHAR(48) status/events
-          const [idemTblRows]: any = await pool.query(
-            `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'financial_idempotency_keys'`,
-            [disposableDbName]
-          );
-          if (!Array.isArray(idemTblRows) || idemTblRows.length !== 1) {
-            throw new Error('Migration 025 financial_idempotency_keys table missing in MariaDB');
-          }
-          const [v25Cols]: any = await pool.query(
-            `SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH
-             FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = ?
-               AND (
-                 (TABLE_NAME = 'wallet_withdrawal_requests' AND COLUMN_NAME IN ('status', 'reversal_status', 'reversal_evidence_sha256')) OR
-                 (TABLE_NAME = 'wallet_withdrawal_events' AND COLUMN_NAME IN ('action', 'from_status', 'to_status'))
-               )`,
-            [disposableDbName]
-          );
-          const v25ColMap = new Map<string, any>(v25Cols.map((c: any) => [`${c.TABLE_NAME}.${c.COLUMN_NAME}`, c]));
-          for (const key of [
-            'wallet_withdrawal_requests.status',
-            'wallet_withdrawal_events.action',
-            'wallet_withdrawal_events.from_status',
-            'wallet_withdrawal_events.to_status',
-          ]) {
-            const len = Number(v25ColMap.get(key)?.CHARACTER_MAXIMUM_LENGTH || 0);
-            if (len < 48) {
-              throw new Error(`Migration 025 ${key} length (${len}) too narrow; expected >= 48`);
-            }
-          }
-          if (!v25ColMap.has('wallet_withdrawal_requests.reversal_status') || !v25ColMap.has('wallet_withdrawal_requests.reversal_evidence_sha256')) {
-            throw new Error('Migration 025 reversal columns missing on wallet_withdrawal_requests');
-          }
-
-          // 6. Repeat migration runner -> confirm strict idempotent no-op
-          const repeatRes = await runner.runSchemaMigration();
-          if (
-            !repeatRes.alreadyApplied ||
-            repeatRes.appliedVersions.length !== 0 ||
-            repeatRes.statementsExecuted !== 0 ||
-            !repeatRes.verification.isUpToDate
-          ) {
-            throw new Error(`Repeated migration runner was not idempotent: ${JSON.stringify(repeatRes)}`);
-          }
-
-          // 7. Simulate interrupted/partial V25 run in schema_migration_runs -> verify detection, HALT, and allowPartialResume recovery
-          const v25Version = '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof';
-          await pool.query(
-            `DELETE FROM schema_migrations WHERE version = ?`,
-            [v25Version]
-          );
-          await pool.query(
-            `INSERT INTO schema_migration_runs (version, name, checksum, status, statements_executed, total_statements, last_statement_index, error_message)
-             VALUES (?, 'wallet_hardening_idempotency_and_reversal_proof', '0000000000000000000000000000000000000000000000000000000000000000', 'FAILED', 4, 15, 4, 'Simulated mid-DDL interruption on V25')
-             ON DUPLICATE KEY UPDATE status = 'FAILED', statements_executed = 4, last_statement_index = 4, error_message = 'Simulated mid-DDL interruption on V25'`,
-            [v25Version]
-          );
-          const partialStatus = await runner.verifyMigrationState();
-          if (partialStatus.partialMigrations.length !== 1 || partialStatus.canSafelyMigrate !== false) {
-            throw new Error(`Partial migration state was not detected safely: ${JSON.stringify(partialStatus)}`);
-          }
-          let haltTriggered = false;
-          try {
-            await runner.runSchemaMigration();
-          } catch (haltErr: any) {
-            if (String(haltErr?.message || '').includes('AURUM-MIGRATION-HALT')) {
-              haltTriggered = true;
-            }
-          }
-          if (!haltTriggered) {
-            throw new Error('runSchemaMigration() failed to halt on partial/failed migration run in schema_migration_runs');
-          }
-          const resumeRes = await runner.runSchemaMigration({ allowPartialResume: true });
-          const finalStatus = await runner.verifyMigrationState();
-          if (
-            resumeRes.appliedVersions.length !== 1 ||
-            resumeRes.appliedVersions[0] !== v25Version ||
-            !finalStatus.isUpToDate ||
-            finalStatus.partialMigrations.length !== 0 ||
-            !finalStatus.canSafelyMigrate
-          ) {
-            throw new Error(`Partial V25 migration recovery (--resume-partial) failed: resume=${JSON.stringify(resumeRes)}, final=${JSON.stringify(finalStatus)}`);
-          }
-
-          return `Executed V1-V13 + Migrations 014..025 cleanly on live MariaDB ${serverVersion} (${disposableDbName}); ${plan.length}/${plan.length} checksums MATCH, V25 status/events VARCHAR(48) verified, ${fkRows.length} FKs verified, idempotent repeat OK, V25 partial-migration HALT & resume verified.`;
-        } finally {
-          setDatabaseClient(prevDbClient163);
-          await runner.close().catch(() => {});
-          await adminConn.query(`DROP DATABASE IF EXISTS \`${disposableDbName}\``).catch(() => {});
-          await adminConn.end().catch(() => {});
-        }
+        return `Executed V1–V25 (including Migration 025) cleanly on live MariaDB ${serverVer} [verificationMode=${mode}]; 25/25 checksums MATCH, V25 status/events VARCHAR(48) verified, ${testA.foreignKeysCount || '>=22'} FKs verified, idempotency/concurrency/rollback/V24-upgrade/partial-resume verified, cleanupVerified=true (${cleanupDesc}).`;
       });
 
       // TEST-164: Migration 015 MariaDB 11.4 Additive DDL Parity, V15 Registration & V1-V15 Checksums
@@ -10903,8 +10593,8 @@ export async function runAutomatedTestSuite(): Promise<{
         }
       });
 
-      // TEST-165: Migrations 016–022 MariaDB 11.4 Additive DDL, MysqlDatabase V1–V22 Plan & V1–V22 SHA-256 Checksums
-      await test('TEST-165', 'DB_MIGRATIONS', 'Migrations 016–022 MariaDB 11.4 Additive DDL, MysqlDatabase V1–V22 Plan & V1–V22 SHA-256 Checksums Verified', async () => {
+      // TEST-165: Migrations 016–025 MariaDB 11.4.13 Additive DDL, MysqlDatabase V1–V25 Plan & V1–V25 SHA-256 Checksums
+      await test('TEST-165', 'DB_MIGRATIONS', 'Migrations 016–025 MariaDB 11.4.13 Additive DDL, MysqlDatabase V1–V25 Plan & V1–V25 SHA-256 Checksums Verified', async () => {
         const expectedMigrations: Array<{ order: number; version: string; file: string; tokens: string[] }> = [
           {
             order: 16,

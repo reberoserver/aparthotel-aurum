@@ -1,19 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import {
   buildCombinedTestReport,
   parseTapOutput,
   REQUIRED_WALLET_AUDIT_IDS,
 } from './testRunnerHelpers.ts';
 import {
+  assessReleaseGateStatus,
   evaluateReleaseGate,
   isExactMariaDb11413Version,
   parseMariadb025Report,
   parseTestRunnerJsonSummary,
 } from '../../scripts/release.mjs';
 import {
+  assertPreProvisionedDatabaseEmpty,
+  cleanupPreProvisionedDatabaseObjects,
   MariaDbDisposableConfigError,
+  resolveMariaDbVerificationConfig,
   validateDisposableMariaDbConfig,
+  validateMariaDbTestUsername,
+  validatePreProvisionedTestDbName,
+  type SqlQueryable,
 } from '../../scripts/verifyMariadb025Hardening.ts';
 
 function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDIT_IDS): string {
@@ -35,15 +45,41 @@ function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDI
   return lines.join('\n');
 }
 
-function makePassingMariadb025Report() {
+function makePassingMariadb025Report(mode: 'LOCAL_DISPOSABLE' | 'PREPROVISIONED_CPANEL' = 'LOCAL_DISPOSABLE') {
+  const targetDbs =
+    mode === 'PREPROVISIONED_CPANEL'
+      ? ['newsycpt_test_fresh', 'newsycpt_test_upgrade', 'newsycpt_test_interrupt']
+      : ['aurum_p3_fresh_1', 'aurum_p3_upgrade_1', 'aurum_p3_interrupt_1'];
+
   return {
     overallStatus: 'PASSED',
+    status: 'PASSED',
+    synthetic: false,
+    reportSource: 'LIVE_MARIADB_EXECUTION',
+    verificationMode: mode,
+    modeLabel:
+      mode === 'PREPROVISIONED_CPANEL'
+        ? 'Mode B — Pre-provisioned cPanel test databases'
+        : 'Mode A — Local disposable databases',
     targetMigration: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
     migrationOrderVerified: 25,
     cleanupVerified: true,
     serverVersion: '11.4.13-MariaDB-ubu2404',
-    createdDatabases: ['aurum_p3_fresh_1', 'aurum_p3_upgrade_1', 'aurum_p3_interrupt_1'],
-    droppedDatabases: ['aurum_p3_fresh_1', 'aurum_p3_upgrade_1', 'aurum_p3_interrupt_1'],
+    targetDatabases: targetDbs,
+    createdDatabases: mode === 'LOCAL_DISPOSABLE' ? targetDbs : [],
+    droppedDatabases: mode === 'LOCAL_DISPOSABLE' ? targetDbs : [],
+    remainingDatabasesAfterCleanup: mode === 'LOCAL_DISPOSABLE' ? [] : undefined,
+    cleanedDatabases: mode === 'PREPROVISIONED_CPANEL' ? targetDbs : [],
+    preProvisionedDatabasesStillExist: mode === 'PREPROVISIONED_CPANEL' ? true : undefined,
+    droppedObjectsCount: mode === 'PREPROVISIONED_CPANEL' ? 105 : 0,
+    remainingObjectsAfterCleanup:
+      mode === 'PREPROVISIONED_CPANEL'
+        ? {
+            newsycpt_test_fresh: 0,
+            newsycpt_test_upgrade: 0,
+            newsycpt_test_interrupt: 0,
+          }
+        : undefined,
     findings: [] as string[],
     testA_freshInstall: {
       status: 'PASSED',
@@ -468,6 +504,340 @@ test('RELGATE-06: verifyMariadb025Hardening config guard refuses production/stag
     assert.throws(
       () => validateDisposableMariaDbConfig(['--confirm-disposable'], unsafeEnv),
       (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+    );
+  }
+});
+
+test('RELGATE-07: cPanel-prefixed test usernames are allowed ONLY for approved test-user suffixes while privileged/prod users are rejected', () => {
+  // Positive cases: legitimate cPanel-prefixed dedicated test usernames and local CI test users
+  for (const validUser of [
+    'newsycpt_test',
+    'newsycpt_test025',
+    'newsycpt_aurum_test',
+    'newsycpt_m25_test_1',
+    'newsycpt_verify_ci',
+    'newsycpt_disposable_runner',
+    'cpanelacct_test_01',
+    'aurum_test_runner',
+    'ci_test_runner',
+  ]) {
+    const res = validateMariaDbTestUsername(validUser, { AURUM_CPANEL_USER: 'newsycpt' });
+    assert.equal(res.valid, true, `Expected '${validUser}' to be accepted, got: ${res.reason}`);
+  }
+
+  // Negative cases: privileged, production, staging, or unapproved cPanel suffixes (never trust cPanel prefix blindly)
+  for (const invalidUser of [
+    '',
+    'root',
+    'admin',
+    'administrator',
+    'master',
+    'mysql',
+    'mariadb',
+    'mariadb.sys',
+    'newsycpt',
+    'newsycpt_admin',
+    'newsycpt_root',
+    'newsycpt_paid',
+    'newsycpt_paidstaged',
+    'newsycpt_prod',
+    'newsycpt_staging',
+    'newsycpt_live',
+    'newsycpt_app',
+    'newsycpt_user',
+    'newsycpt_db',
+    'newsycpt_test_prod',
+    'newsycpt_test_admin',
+    'newsycpt_staging_test',
+    'aurum_user',
+    'test_admin',
+  ]) {
+    const res = validateMariaDbTestUsername(invalidUser, {
+      AURUM_CPANEL_USER: 'newsycpt',
+      MYSQL_PROD_USER: 'newsycpt_paiduser',
+    });
+    assert.equal(res.valid, false, `Expected '${invalidUser}' to be rejected`);
+  }
+
+  // Also reject matching MYSQL_PROD_USER even if name looks test-like
+  const matchProd = validateMariaDbTestUsername('newsycpt_test_special', {
+    MYSQL_PROD_USER: 'newsycpt_test_special',
+  });
+  assert.equal(matchProd.valid, false);
+});
+
+test('RELGATE-08: Mode A vs Mode B explicit mode separation refuses silent switching, duplicates, and production-like DB names', () => {
+  const cpanelEnvBase = {
+    AURUM_ENV: 'test',
+    NODE_ENV: 'test',
+    AURUM_MARIADB_TEST_HOST: '127.0.0.1',
+    AURUM_MARIADB_TEST_PORT: '3306',
+    AURUM_MARIADB_TEST_USER: 'newsycpt_test',
+    AURUM_MARIADB_TEST_PASSWORD: 'cpanel-test-password',
+    AURUM_MARIADB_TEST_DB_FRESH: 'newsycpt_test_fresh',
+    AURUM_MARIADB_TEST_DB_UPGRADE: 'newsycpt_test_upgrade',
+    AURUM_MARIADB_TEST_DB_INTERRUPT: 'newsycpt_test_interrupt',
+  };
+
+  // Valid Mode B resolution with explicit mode + confirmation + cPanel test user + 3 distinct DBs
+  const resolvedModeB = resolveMariaDbVerificationConfig(
+    ['--mode=preprovisioned', '--confirm-preprovisioned-test-dbs'],
+    cpanelEnvBase
+  );
+  assert.equal(resolvedModeB.mode, 'PREPROVISIONED_CPANEL');
+  assert.equal(resolvedModeB.isCpanelPrefixedUser, true);
+  assert.deepEqual(resolvedModeB.databases, {
+    fresh: 'newsycpt_test_fresh',
+    upgrade: 'newsycpt_test_upgrade',
+    interrupt: 'newsycpt_test_interrupt',
+  });
+
+  // 1. Refuse silent mode switching: preprovisioned DB vars set without Mode B flags
+  assert.throws(
+    () => resolveMariaDbVerificationConfig([], cpanelEnvBase),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 2
+  );
+  assert.throws(
+    () => resolveMariaDbVerificationConfig(['--confirm-disposable'], cpanelEnvBase),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+  );
+
+  // 2. Refuse conflicting mode/confirmation flags
+  assert.throws(
+    () =>
+      resolveMariaDbVerificationConfig(
+        ['--mode=preprovisioned', '--confirm-disposable', '--confirm-preprovisioned-test-dbs'],
+        cpanelEnvBase
+      ),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+  );
+  assert.throws(
+    () =>
+      resolveMariaDbVerificationConfig(
+        ['--mode=local-disposable', '--confirm-preprovisioned-test-dbs'],
+        { ...cpanelEnvBase, AURUM_MARIADB_TEST_MODE: 'preprovisioned' }
+      ),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+  );
+
+  // 3. Refuse missing one of the 3 Mode B databases
+  assert.throws(
+    () =>
+      resolveMariaDbVerificationConfig(['--mode=preprovisioned', '--confirm-preprovisioned-test-dbs'], {
+        ...cpanelEnvBase,
+        AURUM_MARIADB_TEST_DB_INTERRUPT: '',
+      }),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 2
+  );
+
+  // 4. Refuse duplicate Mode B databases (including case-insensitive duplicates)
+  for (const dupEnv of [
+    { ...cpanelEnvBase, AURUM_MARIADB_TEST_DB_UPGRADE: 'newsycpt_test_fresh' },
+    { ...cpanelEnvBase, AURUM_MARIADB_TEST_DB_INTERRUPT: 'NEWSYCPT_TEST_UPGRADE' },
+  ]) {
+    assert.throws(
+      () => resolveMariaDbVerificationConfig(['--mode=preprovisioned', '--confirm-preprovisioned-test-dbs'], dupEnv),
+      (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+    );
+  }
+
+  // 5. Refuse production-like or non-test Mode B DB names
+  for (const badDb of [
+    'newsycpt_paid',
+    'newsycpt_paidstaged',
+    'aurum_production',
+    'aurum_staging',
+    'newsycpt_live_test',
+    'newsycpt_customer_test',
+    'newsycpt_app_db',
+    'aurum',
+  ]) {
+    const check = validatePreProvisionedTestDbName(badDb, { MYSQL_DATABASE: 'aurum_custom_live' });
+    assert.equal(check.valid, false, `Expected DB name '${badDb}' to be rejected`);
+    assert.throws(
+      () =>
+        resolveMariaDbVerificationConfig(['--mode=preprovisioned', '--confirm-preprovisioned-test-dbs'], {
+          ...cpanelEnvBase,
+          AURUM_MARIADB_TEST_DB_FRESH: badDb,
+        }),
+      (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+    );
+  }
+});
+
+test('RELGATE-09: Mode B rejects non-empty pre-provisioned databases and verifies zero-object cleanup without dropping DB', async () => {
+  // 1. Non-empty DB must block before verification starts
+  const nonEmptyConn: SqlQueryable = {
+    async query(sql: string) {
+      if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_test_fresh' }], []];
+      if (sql.includes('information_schema.TABLES')) {
+        return [[{ TABLE_NAME: 'existing_customer_rows', TABLE_TYPE: 'BASE TABLE' }], []];
+      }
+      return [[], []];
+    },
+  };
+  await assert.rejects(
+    () => assertPreProvisionedDatabaseEmpty(nonEmptyConn, 'newsycpt_test_fresh'),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'BLOCKED'
+  );
+
+  // 2. Connection database mismatch must fail closed
+  const mismatchConn: SqlQueryable = {
+    async query(sql: string) {
+      if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_paid' }], []];
+      return [[], []];
+    },
+  };
+  await assert.rejects(
+    () => assertPreProvisionedDatabaseEmpty(mismatchConn, 'newsycpt_test_fresh'),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
+  );
+
+  // 3. Successful Mode B object cleanup drops only objects inside test DB, never executes DROP DATABASE
+  const executedSql: string[] = [];
+  let objectsCleared = false;
+  const cleanupConn: SqlQueryable = {
+    async query(sql: string) {
+      executedSql.push(sql);
+      if (sql.includes('DROP TABLE IF EXISTS `newsycpt_test_fresh`')) {
+        objectsCleared = true;
+        return [[], []];
+      }
+      if (sql.includes('information_schema.TABLES')) {
+        return [objectsCleared ? [] : [{ TABLE_NAME: 'schema_migrations', TABLE_TYPE: 'BASE TABLE' }], []];
+      }
+      if (sql.includes('information_schema.TRIGGERS')) return [[], []];
+      if (sql.includes('information_schema.ROUTINES')) return [[], []];
+      if (sql.includes('information_schema.EVENTS')) return [[], []];
+      if (sql.includes('information_schema.SCHEMATA')) {
+        return [[{ SCHEMA_NAME: 'newsycpt_test_fresh' }], []];
+      }
+      return [[], []];
+    },
+  };
+  const cleanRes = await cleanupPreProvisionedDatabaseObjects(
+    cleanupConn,
+    'newsycpt_test_fresh',
+    new Set(['newsycpt_test_fresh', 'newsycpt_test_upgrade', 'newsycpt_test_interrupt'])
+  );
+  assert.equal(cleanRes.droppedTables.length, 1);
+  assert.equal(cleanRes.remainingObjectsCount, 0);
+  assert.equal(cleanRes.databaseStillExists, true);
+  assert.ok(!executedSql.some((s) => /DROP\s+DATABASE/i.test(s)), 'Mode B cleanup must NEVER run DROP DATABASE');
+});
+
+test('RELGATE-10: evaluateReleaseGate supports Mode B cleanup and blocks failed cleanup, mode mismatch, and missing 025', () => {
+  // Valid Mode B report passes without falsely claiming databases were dropped
+  const modeBCombined = makePassingCombinedReport();
+  modeBCombined.results[0].details =
+    'Executed V1–V25 cleanly on live MariaDB 11.4.13-MariaDB [verificationMode=PREPROVISIONED_CPANEL]; cleanupVerified=true.';
+  const modeBM25 = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  const gateB = evaluateReleaseGate(modeBCombined, modeBM25);
+  assert.equal(gateB.verificationMode, 'PREPROVISIONED_CPANEL');
+  assert.equal(gateB.migration025Verification.droppedDatabases.length, 0);
+  assert.equal(gateB.migration025Verification.preProvisionedDatabasesStillExist, true);
+
+  // Mode B claiming databases were dropped must fail release gate
+  const falseDropModeB = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  falseDropModeB.droppedDatabases = ['newsycpt_test_fresh'];
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, falseDropModeB),
+    /pre-provisioned cPanel MariaDB object cleanup verification failed/i
+  );
+
+  // Mode B with leftover objects blocks release
+  const leftoverObjModeB = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  leftoverObjModeB.remainingObjectsAfterCleanup!.newsycpt_test_upgrade = 2;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, leftoverObjModeB),
+    /pre-provisioned cPanel MariaDB object cleanup verification failed/i
+  );
+
+  // Mode B where database vanished blocks release
+  const missingDbModeB = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  missingDbModeB.preProvisionedDatabasesStillExist = false;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, missingDbModeB),
+    /pre-provisioned cPanel MariaDB object cleanup verification failed/i
+  );
+
+  // Mode mismatch between TEST-163 and verifier blocks release
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, makePassingMariadb025Report('LOCAL_DISPOSABLE')),
+    /verificationMode mismatch/i
+  );
+
+  // Missing Migration 025 verification (order=24 or wrong targetMigration) blocks release
+  const missing025 = makePassingMariadb025Report('LOCAL_DISPOSABLE');
+  missing025.migrationOrderVerified = 24;
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), missing025),
+    /did not confirm target migration 025/i
+  );
+});
+
+test('RELGATE-11: assessReleaseGateStatus distinguishes PASSED, FAILED, BLOCKED, NOT_EXECUTED and rejects synthetic reports', () => {
+  // PASSED
+  const passRes = assessReleaseGateStatus(makePassingCombinedReport(), makePassingMariadb025Report('LOCAL_DISPOSABLE'));
+  assert.equal(passRes.gateStatus, 'PASSED');
+
+  // NOT_EXECUTED (missing credentials / test not executed)
+  const notExecM25 = parseMariadb025Report('[MARIADB-025-BLOCKED] Missing disposable MariaDB test credentials', 2);
+  const notExecRes = assessReleaseGateStatus(makePassingCombinedReport(), notExecM25);
+  assert.equal(notExecRes.gateStatus, 'NOT_EXECUTED');
+
+  // BLOCKED (policy/privilege/non-empty DB block)
+  const blockedM25 = parseMariadb025Report(
+    '[MARIADB-025-BLOCKED] Pre-provisioned test database newsycpt_test_fresh is NOT empty before verification',
+    2
+  );
+  const blockedRes = assessReleaseGateStatus(makePassingCombinedReport(), blockedM25);
+  assert.equal(blockedRes.gateStatus, 'BLOCKED');
+
+  // FAILED (verifier error)
+  const failedM25 = makePassingMariadb025Report('LOCAL_DISPOSABLE');
+  failedM25.overallStatus = 'FAILED';
+  const failedRes = assessReleaseGateStatus(makePassingCombinedReport(), failedM25);
+  assert.equal(failedRes.gateStatus, 'FAILED');
+
+  // Reject synthetic / mocked / simulated / dry-run reports
+  for (const synthPatch of [
+    { synthetic: true },
+    { simulated: true },
+    { mock: true },
+    { dryRun: true },
+    { reportSource: 'SYNTHETIC_REPORT' },
+    { serverVersion: '11.4.13-MariaDB-mock' },
+  ]) {
+    const synthM25 = { ...makePassingMariadb025Report('LOCAL_DISPOSABLE'), ...synthPatch };
+    const synthGate = assessReleaseGateStatus(makePassingCombinedReport(), synthM25);
+    assert.equal(synthGate.gateStatus, 'FAILED');
+    assert.match(synthGate.reason, /synthetic, simulated, mocked, or dry-run/i);
+  }
+});
+
+test('RELGATE-12: Node.js 20.20.2 compatibility invariants hold across package manifests, CJS entrypoints, and production build target', () => {
+  const root = process.cwd();
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.type, 'commonjs');
+  assert.ok(String(pkg.engines?.node || '').includes('>=20.19.0'), 'Expected engines.node >=20.19.0 for Node 20.20.2');
+  assert.ok(String(pkg.scripts?.['build:server'] || '').includes('--target=node20'));
+  assert.ok(String(pkg.scripts?.['build:server'] || '').includes('--format=cjs'));
+
+  // app.js and migrate.js must be valid CJS JavaScript parseable under Node 20 without ESM imports or node:sqlite
+  for (const entryFile of ['app.js', 'migrate.js']) {
+    const src = fs.readFileSync(path.join(root, entryFile), 'utf8');
+    assert.doesNotThrow(() => new vm.Script(src, { filename: entryFile }));
+    assert.ok(!/node:sqlite/.test(src), `${entryFile} must never reference node:sqlite`);
+  }
+
+  // Runtime server modules (excluding tests) must never statically import node:sqlite
+  const runtimeServerFiles = ['server.ts', 'src/server/db.ts', 'src/server/dbMysql.ts', 'src/server/mariadb025Verifier.ts'];
+  for (const relPath of runtimeServerFiles) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8');
+    assert.ok(
+      !/^\s*import\s+[^'"]*['"]node:sqlite['"]/m.test(src),
+      `${relPath} must not statically import node:sqlite (unsupported on Node 20.20.2)`
     );
   }
 });

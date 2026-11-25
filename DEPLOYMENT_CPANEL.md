@@ -1,4 +1,4 @@
-# AURUM Platform — cPanel CloudLinux Node.js 20 Deployment & Controlled Migration Guide (Through Migration 023)
+# AURUM Platform — cPanel CloudLinux Node.js 20.20.2 Deployment & Controlled Migration Guide (Through Migration 025)
 
 ## 1. Release Packages & Contents
 
@@ -34,23 +34,25 @@ Every file listed below is included inside `aurum-cpanel-release-v<VERSION>.zip`
 | `db/migrations/020_user_management_password_reset_rbac_delegation.sql` | Stage 20 — User Management, Password Reset & Scoped Delegation (`2026.11.22_v20_user_management_password_reset_rbac_delegation`). |
 | `db/migrations/021_usd_only_and_remove_demo.sql` | Stage 21 — USD-Only Operational Enforcement & Demo Removal (`2026.11.23_v21_usd_only_and_remove_demo`). |
 | `db/migrations/022_usd_referral_accounting_and_hardening.sql` | Stage 22 — Currency-Safe USD Referral Accounting & Hardening (`2026.11.24_v22_usd_referral_accounting_and_hardening`). |
-| `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | Stage 23 — Member Manual USD Deposits (`wallet_deposit_events` `ON DELETE RESTRICT`) & Payout Reversal Tracking (`2026.11.24_v23_member_deposits_and_wallet_reconciliation`). |
-| `db/MIGRATION_CHECKSUMS.sha256` | Authoritative SHA-256 checksum manifest for `001`–`023`. |
+| 23 | `2026.11.24_v23_member_deposits_and_wallet_reconciliation` | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | Stage 23 — Member Manual USD Deposits (`wallet_deposit_events` `ON DELETE RESTRICT`) & Payout Reversal Tracking (`2026.11.24_v23_member_deposits_and_wallet_reconciliation`). |
+| `db/migrations/024_clean_usd_referral_schema.sql` | Stage 24 — Clean USD Referral Schema & Legacy RWF Column Retirement (`2026.11.24_v24_clean_usd_referral_schema`). |
+| `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | Stage 25 — Central `financial_idempotency_keys`, Payload Hashes, `VARCHAR(48)` Withdrawal Status/Events & Reversal Evidence Proof (`2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof`). |
+| `db/MIGRATION_CHECKSUMS.sha256` | Authoritative SHA-256 checksum manifest for `001`–`025` (`V1–V25`). |
 | `db/MIGRATION_README.txt` | Controlled migration guide & SQL checksum verification notes. |
 | `db/verify_migrations_006_009_phpmyadmin.sql` | Read-only SQL verification helper for phpMyAdmin / MariaDB CLI. |
 | `package.json` | CommonJS (`"type": "commonjs"`), Node `>=20.19.0`, production `start` (`NODE_ENV=production node app.js`), controlled migration scripts (`migrate:status`, `migrate:dry-run`, `migrate:up`), and production-only runtime `dependencies`. |
 | `package-lock.json` | Synchronized npm lockfile (`lockfileVersion: 3`) matching `package.json` (`npm ci --omit=dev` compatible with Node.js `20.20.2`). |
 | `release-metadata.json`, `RELEASE_MANIFEST.md`, `CHANGELOG.md` | Authoritative semantic version metadata, release manifest, and changelog. |
 | `.env.example` | Reference template for required environment variables including `AUTO_MIGRATE_ON_STARTUP="false"` and `AURUM_ENV="production"` (never overwrite an existing production `.env`). |
-| `DEPLOYMENT_CPANEL.md` | This deployment, controlled migration, verification, partial-DDL recovery, and rollback guide. |
+| `DEPLOYMENT_CPANEL.md` | This deployment, controlled migration, Mode A/Mode B MariaDB 11.4.13 verification, partial-DDL recovery, and rollback guide. |
 
 ### B. Standalone SQL Migration Package (`aurum-db-migrations-v<VERSION>.zip`)
 
 A separate SQL-only archive is also packaged for DBA review and phpMyAdmin / staging execution containing:
 - `db/mysql_migration.sql`
-- `db/migrations/002_*.sql` through `023_*.sql`
+- `db/migrations/002_*.sql` through `025_*.sql`
 - `db/verify_migrations_006_009_phpmyadmin.sql`
-- `db/MIGRATION_CHECKSUMS.sha256` (authoritative SHA-256 manifest for `001`–`023`)
+- `db/MIGRATION_CHECKSUMS.sha256` (authoritative SHA-256 manifest for `001`–`025`)
 - `db/MIGRATION_README.txt`
 - `RELEASE_MANIFEST.md` & `release-metadata.json`
 
@@ -96,13 +98,13 @@ Required variable names:
 
 ---
 
-## 4. Safe Controlled Upgrade Procedure (`V1`–`023`)
+## 4. Safe Controlled Upgrade Procedure (`V1`–`025`)
 
 > **CRITICAL SAFETY RULES**
 > - **DO NOT** click **Destroy** or delete your existing cPanel Node.js application.
 > - **DO NOT** delete your existing `.env` file, overwrite PesaPal configuration, or delete `uploads/deposit-evidence/`.
 > - **DO NOT** drop tables, truncate tables, or reset the database.
-> - **DO NOT** run unverified DDL directly against live `newsycpt_paid` without validating `006–009` and `023` on an isolated MariaDB 11.4.13 staging clone first.
+> - **DO NOT** run unverified DDL directly against live `newsycpt_paid` without validating `001–025` on MariaDB 11.4.13 first (`Mode A: LOCAL_DISPOSABLE` or `Mode B: PREPROVISIONED_CPANEL` against dedicated empty `<cpanel>_test_*` schemas).
 
 ### Step 1: Mandatory Backups First
 
@@ -177,16 +179,16 @@ AURUM separates schema migrations from HTTP boot using `migrate.js`:
    ```
    - Validates all checksums and reports exact pending versions and SQL statement counts without altering the database.
 
-3. **Apply pending migrations (`006–023`) inside your maintenance window:**
+3. **Apply pending migrations (`006–025`) inside your maintenance window:**
    ```bash
    node migrate.js --apply
    ```
-   - Applies only unapplied migrations in strict order up through `023`.
+   - Applies only unapplied migrations in strict order up through `025`.
    - Wraps each file with `SET FOREIGN_KEY_CHECKS = 0` and guarantees `SET FOREIGN_KEY_CHECKS = 1` in a `finally` block.
    - Records progress inside `schema_migration_runs` (`IN_PROGRESS`, `COMPLETED`, `FAILED`) and inserts the version + SHA-256 checksum into `schema_migrations` **ONLY after every statement in that migration file succeeds**.
    - On any SQL error or pre-existing partial/failed run (`[AURUM-MIGRATION-HALT]`), halts immediately with a structured JSON `MigrationExecutionError` report and **never** records the failed version in `schema_migrations`.
 
-*(Alternative for cPanel environments without SSH)*: Apply `006`–`023` in strict sequence via phpMyAdmin on a verified staging clone first, record the exact SHA-256 checksums from `db/MIGRATION_CHECKSUMS.sha256` only after all statements in each file complete cleanly, and run `db/verify_migrations_006_009_phpmyadmin.sql`.
+*(Alternative for cPanel environments without SSH)*: Apply `006`–`025` in strict sequence via phpMyAdmin on a verified staging clone first, record the exact SHA-256 checksums from `db/MIGRATION_CHECKSUMS.sha256` only after all statements in each file complete cleanly, and run `db/verify_migrations_006_009_phpmyadmin.sql`.
 
 | Order | Version in `schema_migrations` | SQL File | Scope |
 | --- | --- | --- | --- |
@@ -213,6 +215,8 @@ AURUM separates schema migrations from HTTP boot using `migrate.js`:
 | 21 | `2026.11.23_v21_usd_only_and_remove_demo` | `db/migrations/021_usd_only_and_remove_demo.sql` | USD-only operational currency enforcement (`DEFAULT_CURRENCY='USD'`, `ref_camp_usd_default`), permanent demo disablement, and read-only preservation of historical CDF/RWF & `ref_camp_default` records |
 | 22 | `2026.11.24_v22_usd_referral_accounting_and_hardening` | `db/migrations/022_usd_referral_accounting_and_hardening.sql` | Explicit currency-safe USD referral accounting (`currency`, `bonus_amount_usd_cents`, `min_qualifying_task_reward_usd_cents`), clean backfill of `ref_camp_usd_default`, read-only preservation of `ref_camp_default`, and idempotent demo deactivation |
 | 23 | `2026.11.24_v23_member_deposits_and_wallet_reconciliation` | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | Member manual USD deposits (`wallet_deposit_requests`, `wallet_deposit_events`), duplicate normalized payment reference constraint, and post-settlement withdrawal reversal columns (`REVERSED`, `reversed_payout_tx_id`, `reversal_reason`, `reversed_by`, `reversed_at`, `reversal_external_reference`) |
+| 24 | `2026.11.24_v24_clean_usd_referral_schema` | `db/migrations/024_clean_usd_referral_schema.sql` | Retires legacy RWF/review columns (`bonus_amount_rwf`, `min_qualifying_task_reward_rwf`, `currency_review_status`, `currency_review_notes`) from `referral_campaigns` & `referrals` after canonical USD hardening |
+| 25 | `2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof` | `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | Central `financial_idempotency_keys` table, `idempotency_payload_hash` on 8 financial tables, `VARCHAR(48)` widening on `wallet_withdrawal_requests.status` & `wallet_withdrawal_events` for `REVERSAL_RECONCILIATION_REQUIRED`, and full administrator reversal evidence/audit columns |
 
 ### Step 6: Start the Application & Verify
 
@@ -222,8 +226,34 @@ Click **Start** (or **Restart**) in cPanel **Setup Node.js App** and inspect the
 [AURUM] Configured Database Driver: MYSQL
 [AURUM-MYSQL] Connected successfully to MySQL/MariaDB on ...
 [AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production Guard)...
-[AURUM] Schema Verification Passed: 23/23 migrations verified (Version: 2026.11.24_v23_member_deposits_and_wallet_reconciliation)
+[AURUM] Schema Verification Passed: 25/25 migrations verified (Version: 2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof)
 ```
+
+---
+
+## 4B. Executing MariaDB 11.4.13 Migration 025 Verification on cPanel (`Mode B`)
+
+cPanel shared hosting database users typically do **not** have global `CREATE DATABASE` or `DROP DATABASE` privileges and require cPanel-prefixed usernames/databases (`<cpanel_user>_*`). Use explicit **Mode B (`PREPROVISIONED_CPANEL`)** rather than Mode A (`LOCAL_DISPOSABLE`):
+
+1. In cPanel **MySQL Databases**, create:
+   - One dedicated test database user matching an approved test-only suffix, e.g. `newsycpt_test` (with privileges **ONLY** on the 3 test databases below — **never** grant access to `newsycpt_paid` or `newsycpt_paidstaged`).
+   - Three separate, **empty** dedicated test databases matching the strict test naming convention:
+     - `newsycpt_test_fresh` (fresh V1–V25 install, strict-mode `VARCHAR(48)`, concurrency, idempotency, rollback)
+     - `newsycpt_test_upgrade` (V24 -> V25 upgrade with wallet & ledger record preservation)
+     - `newsycpt_test_interrupt` (interrupted V25 DDL + `--resume-partial` recovery)
+2. Run the unified verifier (never against `AURUM_ENV=production` or `NODE_ENV=production`):
+   ```bash
+   AURUM_ENV=test NODE_ENV=test \
+   AURUM_MARIADB_TEST_HOST=127.0.0.1 AURUM_MARIADB_TEST_PORT=3306 \
+   AURUM_MARIADB_TEST_USER=newsycpt_test AURUM_MARIADB_TEST_PASSWORD='<test_only_password>' \
+   AURUM_MARIADB_TEST_MODE=preprovisioned \
+   AURUM_MARIADB_TEST_CONFIRM_DEDICATED=true \
+   AURUM_MARIADB_TEST_DB_FRESH=newsycpt_test_fresh \
+   AURUM_MARIADB_TEST_DB_UPGRADE=newsycpt_test_upgrade \
+   AURUM_MARIADB_TEST_DB_INTERRUPT=newsycpt_test_interrupt \
+   npm run verify:mariadb025:cpanel
+   ```
+   Mode B verifies all 3 databases are empty before starting, never runs `DROP DATABASE`, drops only verifier-created objects, and confirms `0` objects remain afterward while preserving the 3 pre-provisioned databases.
 
 ---
 
@@ -291,6 +321,6 @@ If `node migrate.js --status` reports a checksum mismatch on an earlier baseline
 ## 7. Known Operational & Collation Prerequisites for `newsycpt_paid`
 
 1. **InnoDB & `utf8mb4_unicode_ci` Foreign Key Alignment:** Migrations `007`, `008`, `010`, `011`, and `023` create new `InnoDB` tables with `utf8mb4_unicode_ci` referencing `users(id)`, `wallets(id)`, `tasks(id)`, `company_funds(id)`, `wallet_transactions(id)`, and `wallet_deposit_requests(id)`. Confirm on staging that referenced PK columns are `VARCHAR(64)` `InnoDB` `utf8mb4_unicode_ci` before applying (otherwise MariaDB throws `errno 150 / 3780` incompatible FK column error).
-2. **MariaDB 11.4.13 Dialect Requirement:** `ADD COLUMN IF NOT EXISTS` and `ADD INDEX IF NOT EXISTS` require MariaDB (`11.4.13-cll-lve` target), not Oracle MySQL 8.0. Migrations `012`–`023` use `ADD COLUMN IF NOT EXISTS` and `ADD INDEX IF NOT EXISTS` matching MariaDB 11.4 (and `023` must be executed on an isolated MariaDB 11.4.13 staging clone prior to production deployment whenever `TEST-163` was `NOT_EXECUTED` in the build container).
+2. **MariaDB 11.4.13 Dialect Requirement:** `ADD COLUMN IF NOT EXISTS` and `ADD INDEX IF NOT EXISTS` require MariaDB (`11.4.13-cll-lve` target), not Oracle MySQL 8.0. Migrations `012`–`025` use MariaDB 11.4.13 DDL (`MODIFY COLUMN`, `ADD COLUMN IF NOT EXISTS`, `ADD INDEX IF NOT EXISTS`), and Migration `025` must pass live verification on MariaDB `11.4.13` (Mode A `LOCAL_DISPOSABLE` or cPanel Mode B `PREPROVISIONED_CPANEL`) prior to production deployment whenever live MariaDB tests were `NOT_EXECUTED` in the build container.
 3. **Dual-Control Withdrawal & 3-Way Company Funding Separation of Duties:** `008` enables dual-control withdrawals (`2+` admins), and `011` enforces 3-way separation of duties (`creator/submitter !== verifier`, `approver !== creator/submitter/verifier`). Ensure at least **three** distinct active `ROLE_FINANCE_ADMIN` / `ROLE_SUPER_ADMIN` user accounts exist in production.
 4. **USD Operational Currency, Historical Segregation & Gateway Honesty:** **USD** is the sole operational currency across all new memberships, tasks, rewards, commissions, deposits, withdrawals, and treasury funding. Historical `CDF` (`FC`) and `RWF` records (as well as `ref_camp_default`) remain strictly preserved read-only without automatic currency conversion. `Pesapal v3 USD` distinguishes sandbox from live mode (`PENDING_LIVE_USD_VERIFICATION` until a real live settlement succeeds); `Vodacom M-Pesa DRC (USD)`, `Orange Money DRC (USD)`, and `Airtel Money DRC (USD)` remain `PENDING_GATEWAY_APPROVAL`, while demo marketplace accounts and `ROLE_DEMO_ADMIN` are permanently disabled (`DEMO_MARKETPLACE_ENABLED='false'`, `ENABLE_DEMO_SWITCHER='false'`).
