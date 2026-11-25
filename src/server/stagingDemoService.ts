@@ -49,9 +49,9 @@ export interface StagingFixturesReport {
     realMarketplaceExcludesDemo: boolean | null;
     publicDirectoryExcludesDemo: boolean | null;
     demoAccountsBlockedFromFinancialOps: boolean | null;
-    demoTasksInRealFeedCount: number;
+    demoTasksInRealFeedCount: number | null;
     demoBusinessesInPublicFeedCount: number | null;
-    demoWalletTransactionsCount: number;
+    demoWalletTransactionsCount: number | null;
   };
 }
 
@@ -83,10 +83,22 @@ export async function loadStagingFixturesReport(
   executor: IDatabaseExecutor = db,
   compatibility = evaluateStagingDemoCompatibility(process.env)
 ): Promise<StagingFixturesReport> {
-  const [taskCols, dirCols] = await Promise.all([
-    getTableColumns(executor, 'tasks'),
-    getTableColumns(executor, 'business_directory'),
-  ]);
+  const tableNames = [
+    'tasks', 'business_directory', 'users', 'wallet_transactions',
+    'wallet_withdrawal_requests', 'wallet_deposit_requests', 'payout_items',
+    'external_clients', 'client_deposits', 'client_funding_accounts', 'referral_purchase_commissions',
+  ];
+  const columnEntries = await Promise.all(
+    tableNames.map(async (name) => [name, await getTableColumns(executor, name)] as const)
+  );
+  const columns = new Map(columnEntries);
+  const taskCols = columns.get('tasks') || new Set<string>();
+  const dirCols = columns.get('business_directory') || new Set<string>();
+  const usersCols = columns.get('users') || new Set<string>();
+  const externalClientCols = columns.get('external_clients') || new Set<string>();
+  const hasTasksTable = taskCols.size > 0;
+  const hasDirectoryTable = dirCols.size > 0;
+  const hasUsersTable = usersCols.size > 0;
 
   const hasTaskIsDemo = taskCols.has('is_demo');
   const hasTaskIsDemoEnabled = taskCols.has('is_demo_enabled');
@@ -281,11 +293,11 @@ export async function loadStagingFixturesReport(
     taskListTruncated: demoTasksTotal > tasks.length,
     businessListTruncated: businessTotalCount > businesses.length,
     isolation: {
-      realMarketplaceExcludesDemo: leakedDemoTaskCount === 0,
-      publicDirectoryExcludesDemo: true,
-      demoAccountsBlockedFromFinancialOps: true,
+      realMarketplaceExcludesDemo: leakedDemoTaskCount === null ? null : leakedDemoTaskCount === 0,
+      publicDirectoryExcludesDemo: publicDirectoryLeakCount === null ? null : publicDirectoryLeakCount === 0,
+      demoAccountsBlockedFromFinancialOps,
       demoTasksInRealFeedCount: leakedDemoTaskCount,
-      demoBusinessesInPublicFeedCount: 0,
+      demoBusinessesInPublicFeedCount: publicDirectoryLeakCount,
       demoWalletTransactionsCount,
     },
   };
