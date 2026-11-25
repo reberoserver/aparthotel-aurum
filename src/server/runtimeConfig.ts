@@ -332,6 +332,7 @@ function computeEnvFingerprint(env: Record<string, string | undefined>): string 
     env.MYSQL_HOST ?? '',
     env.MYSQL_PORT ?? '',
     env.MYSQL_USER ?? '',
+    env.MYSQL_PASSWORD ?? '',
     env.MYSQL_DATABASE ?? '',
     env.MYSQL_PROD_DATABASE ?? '',
     env.AURUM_STAGING_DB_ALLOWLIST ?? '',
@@ -441,10 +442,13 @@ export function validateViteEnvironment(
     );
   }
   const rawAurumEnv = normalizeToken(env.AURUM_ENV);
-  if (rawAurumEnv && !VALID_AURUM_ENVS.has(rawAurumEnv)) {
-    throw new Error(
-      `[AURUM-ENV-FATAL] Invalid AURUM_ENV '${rawAurumEnv}' during Vite build.`
-    );
+  if (rawAurumEnv) {
+    if (!VALID_AURUM_ENVS.has(rawAurumEnv)) {
+      throw new Error(
+        `[AURUM-ENV-FATAL] Invalid AURUM_ENV '${rawAurumEnv}' during Vite build.`
+      );
+    }
+    validateRuntimeEnvironmentMatrix(env);
   }
 }
 

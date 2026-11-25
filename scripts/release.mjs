@@ -171,8 +171,34 @@ function runChecksAndBuild() {
       `Test suite failed: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed.`
     );
   }
+
+  const requiredWalletAuditIds = ['AUDIT-01', 'AUDIT-02', 'AUDIT-03', 'AUDIT-04', 'AUDIT-05'];
+  for (const auditId of requiredWalletAuditIds) {
+    const found = Array.isArray(testResult.results)
+      ? testResult.results.find((r) => r && r.id === auditId)
+      : null;
+    if (!found || found.status !== 'PASSED' || !found.passed) {
+      throw new Error(
+        `Wallet security audit test ${auditId} failed, was skipped, or was not executed (status=${found?.status || 'MISSING'}).`
+      );
+    }
+  }
+  const walletAuditMeta = testResult.walletAuditSummary || {};
+  if (Number(walletAuditMeta.failed || 0) > 0 || Number(walletAuditMeta.skipped || 0) > 0) {
+    throw new Error(
+      `Wallet security audit suite reported failures or unexpected skips: ${JSON.stringify(walletAuditMeta)}`
+    );
+  }
+
+  const runtimeCfgMeta = testResult.runtimeConfigSummary || {};
+  if (Number(runtimeCfgMeta.total || 0) < 16 || Number(runtimeCfgMeta.failed || 0) > 0 || Number(runtimeCfgMeta.skipped || 0) > 0) {
+    throw new Error(
+      `Runtime config security test suite failed or was skipped: ${JSON.stringify(runtimeCfgMeta)}`
+    );
+  }
+
   console.log(
-    `[AURUM-RELEASE] Tests verified: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed.`
+    `[AURUM-RELEASE] Tests verified: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed (Wallet Audit: ${requiredWalletAuditIds.length}/5 PASSED, Runtime Config: ${runtimeCfgMeta.passed}/${runtimeCfgMeta.total} PASSED).`
   );
 
   console.log('[AURUM-RELEASE] 3/5 Running production client + server build (npm run build)...');
@@ -201,6 +227,8 @@ function runChecksAndBuild() {
     failed: testResult.failed,
     notExecuted,
     isolationVerified: Boolean(testResult.isolationVerified),
+    walletAuditSummary: walletAuditMeta,
+    runtimeConfigSummary: runtimeCfgMeta,
     liveMariaDbStatus,
     liveMariaDbVerified,
     liveMariaDbVersion,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   clearCachedRuntimeConfigForTests,
   getFailClosedSecurityFlags,
+  getValidatedRuntimeConfig,
   initializeRuntimeConfig,
   isStagingOrProductionEnv,
   resolveAllowedHosts,
@@ -333,11 +334,124 @@ test('Shared runtime flags fail closed on inconsistent env and Vite validates mo
       }),
     /Invalid AURUM_ENV/i
   );
+  assert.throws(
+    () =>
+      validateViteEnvironment('build', {
+        AURUM_ENV: 'development',
+        NODE_ENV: 'production',
+      }),
+    /Inconsistent environment combination/i
+  );
   assert.doesNotThrow(() =>
-    validateViteEnvironment('build', { AURUM_ENV: 'development', NODE_ENV: 'production' })
+    validateViteEnvironment('build', { AURUM_ENV: 'production', NODE_ENV: 'production' })
+  );
+  assert.doesNotThrow(() =>
+    validateViteEnvironment('build', { AURUM_ENV: 'staging', NODE_ENV: 'production' })
   );
   assert.doesNotThrow(() => validateViteEnvironment('build', { NODE_ENV: 'production' }));
   clearCachedRuntimeConfigForTests();
+});
+
+test('Environment matrix: all 4 valid and 8 invalid (AURUM_ENV, NODE_ENV) combinations across runtimeConfig and Vite build/serve', () => {
+  const aurumEnvs = ['production', 'staging', 'development', 'test'] as const;
+  const nodeEnvs = ['production', 'development', 'test'] as const;
+  const expectedValid = new Set([
+    'production:production',
+    'staging:production',
+    'development:development',
+    'test:test',
+  ]);
+
+  const buildBaseEnv = (aurumEnv: string, nodeEnv: string): Record<string, string> => {
+    if (aurumEnv === 'production') {
+      return { ...VALID_PROD_ENV, AURUM_ENV: aurumEnv, NODE_ENV: nodeEnv };
+    }
+    if (aurumEnv === 'staging') {
+      return { ...VALID_STAGING_ENV, AURUM_ENV: aurumEnv, NODE_ENV: nodeEnv };
+    }
+    return {
+      AURUM_ENV: aurumEnv,
+      NODE_ENV: nodeEnv,
+      DATABASE_DRIVER: 'sqlite',
+    };
+  };
+
+  for (const aurumEnv of aurumEnvs) {
+    for (const nodeEnv of nodeEnvs) {
+      const pairKey = `${aurumEnv}:${nodeEnv}`;
+      const env = buildBaseEnv(aurumEnv, nodeEnv);
+
+      if (expectedValid.has(pairKey)) {
+        const cfg = validateRuntimeConfig(env);
+        assert.equal(cfg.aurumEnv, aurumEnv);
+        assert.equal(cfg.nodeEnv, nodeEnv);
+        assert.doesNotThrow(() => validateViteEnvironment('build', env));
+        assert.doesNotThrow(() => validateViteEnvironment('serve', env));
+      } else {
+        assert.throws(
+          () => validateRuntimeConfig(env),
+          /Inconsistent environment combination/i,
+          `Expected validateRuntimeConfig to reject ${pairKey}`
+        );
+        assert.throws(
+          () => validateViteEnvironment('build', env),
+          /Inconsistent environment combination/i,
+          `Expected validateViteEnvironment('build') to reject ${pairKey}`
+        );
+        assert.throws(
+          () => validateViteEnvironment('serve', env),
+          /Inconsistent environment combination/i,
+          `Expected validateViteEnvironment('serve') to reject ${pairKey}`
+        );
+      }
+    }
+  }
+
+  for (const nodeEnv of nodeEnvs) {
+    assert.doesNotThrow(() => validateViteEnvironment('build', { NODE_ENV: nodeEnv }));
+  }
+  assert.throws(() => validateViteEnvironment('build', {}), /Invalid or missing NODE_ENV/i);
+  assert.throws(() => validateViteEnvironment('build', { NODE_ENV: 'staging' }), /Invalid or missing NODE_ENV/i);
+});
+
+test('Cache invalidation: mutating MYSQL_PASSWORD or other runtime inputs never returns stale configuration', () => {
+  clearCachedRuntimeConfigForTests();
+  try {
+    const mutableEnv: Record<string, string | undefined> = {
+      ...VALID_PROD_ENV,
+      MYSQL_PASSWORD: 'initial-prod-secret-v1',
+      MYSQL_POOL_SIZE: '10',
+      MYSQL_CONNECT_TIMEOUT_MS: '8000',
+    };
+
+    const initialCfg = initializeRuntimeConfig(mutableEnv);
+    assert.equal(initialCfg.mysql.password, 'initial-prod-secret-v1');
+    assert.equal(getValidatedRuntimeConfig(mutableEnv).mysql.password, 'initial-prod-secret-v1');
+
+    // Mutate only MYSQL_PASSWORD in place -> must invalidate cache and return updated password
+    mutableEnv.MYSQL_PASSWORD = 'rotated-prod-secret-v2';
+    const rotatedCfg = getValidatedRuntimeConfig(mutableEnv);
+    assert.equal(rotatedCfg.mysql.password, 'rotated-prod-secret-v2');
+    assert.notEqual(rotatedCfg, initialCfg);
+
+    // Clear MYSQL_PASSWORD -> must invalidate cache and reflect empty password
+    delete mutableEnv.MYSQL_PASSWORD;
+    const clearedCfg = getValidatedRuntimeConfig(mutableEnv);
+    assert.equal(clearedCfg.mysql.password, '');
+
+    // Mutate other fields -> must also invalidate cache and re-validate fail-closed rules
+    mutableEnv.MYSQL_PASSWORD = 'rotated-prod-secret-v2';
+    mutableEnv.MYSQL_POOL_SIZE = '24';
+    assert.equal(getValidatedRuntimeConfig(mutableEnv).mysql.poolSize, 24);
+
+    mutableEnv.MYSQL_DATABASE = 'newsycpt_paidstaged';
+    assert.throws(
+      () => getValidatedRuntimeConfig(mutableEnv),
+      /Staging database target .* prohibited in production/i
+    );
+  } finally {
+    clearCachedRuntimeConfigForTests();
+  }
 });
 
 test('resolveAllowedHosts preserves safe defaults, parses APP_URL & ALLOWED_HOSTS, and excludes wildcards', () => {

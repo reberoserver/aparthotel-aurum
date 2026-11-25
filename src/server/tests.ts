@@ -10993,6 +10993,7 @@ export async function runAutomatedTestSuite(): Promise<{
             file: 'db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql',
             tokens: [
               'CREATE TABLE IF NOT EXISTS financial_idempotency_keys',
+              'MODIFY COLUMN status VARCHAR(48)',
               'ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64)',
               'ADD COLUMN IF NOT EXISTS reversal_submitted_by VARCHAR(64)',
               'ADD COLUMN IF NOT EXISTS reversal_verified_by VARCHAR(64)',

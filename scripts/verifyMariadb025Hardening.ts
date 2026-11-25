@@ -205,12 +205,18 @@ async function verifyMigration025Schema(pool: mysql.Pool, dbName: string) {
   }
 
   const [wdrCols]: any = await pool.query(
-    `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+    `SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE, COLUMN_DEFAULT
      FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'wallet_withdrawal_requests'`,
     [dbName]
   );
   const wdrColMap = new Map<string, any>(wdrCols.map((c: any) => [String(c.COLUMN_NAME), c]));
+  const statusCol = wdrColMap.get('status');
+  const statusMaxLen = Number(statusCol?.CHARACTER_MAXIMUM_LENGTH || 0);
+  assert(
+    statusMaxLen >= 32,
+    `wallet_withdrawal_requests.status length (${statusMaxLen}) is too narrow for REVERSAL_RECONCILIATION_REQUIRED (32 chars); expected >= 32`
+  );
   const expectedReversalCols = [
     'reversal_status',
     'reversal_submitted_by',
@@ -243,7 +249,7 @@ async function verifyMigration025Schema(pool: mysql.Pool, dbName: string) {
   assert(idxNames.has('idx_wwdr_reversal_status'), 'Missing index idx_wwdr_reversal_status');
   assert(idxNames.has('idx_wwdr_reversal_ext_ref'), 'Missing index idx_wwdr_reversal_ext_ref');
 
-  return { wdrStatusCol: wdrColMap.get('status') };
+  return { wdrStatusCol: statusCol };
 }
 
 function loadManifestChecksums(): Map<string, string> {
@@ -257,6 +263,24 @@ function loadManifestChecksums(): Map<string, string> {
   return map;
 }
 
+function verifyAllMigrationChecksums(
+  items: Array<{ version: string; file: string; checksumStatus: string; currentChecksum: string | null }>,
+  manifest: Map<string, string>,
+  contextLabel: string
+) {
+  assert(items.length === 25, `${contextLabel}: expected 25 migration items, got ${items.length}`);
+  for (const item of items) {
+    assert(
+      item.checksumStatus === 'MATCH',
+      `${contextLabel}: checksum status mismatch for ${item.version}: ${item.checksumStatus}`
+    );
+    assert(
+      manifest.get(item.file) === item.currentChecksum,
+      `${contextLabel}: manifest SHA-256 mismatch for ${item.file} (manifest=${manifest.get(item.file)}, actual=${item.currentChecksum})`
+    );
+  }
+}
+
 async function main() {
   const cfg = parseDisposableConfig(process.argv.slice(2));
   const ts = Date.now();
@@ -264,6 +288,7 @@ async function main() {
   const dbUpgrade = `aurum_p3_upgrade_${ts}`;
   const dbInterrupt = `aurum_p3_interrupt_${ts}`;
   const createdDatabases: string[] = [];
+  const disposablePattern = /^aurum_p3_(fresh|upgrade|interrupt)_\d+$/;
 
   const adminConn = await mysql.createConnection({
     host: cfg.host,
@@ -275,7 +300,10 @@ async function main() {
 
   const prevDbClient = getDatabaseClient();
   const report: Record<string, unknown> = {
+    overallStatus: 'FAILED',
     startedAt: new Date().toISOString(),
+    createdDatabases: [] as string[],
+    droppedDatabases: [] as string[],
     findings: [] as string[],
   };
 
@@ -288,9 +316,13 @@ async function main() {
     );
     report.serverVersion = serverVersion;
 
+    const manifest = loadManifestChecksums();
+
     for (const name of [dbFresh, dbUpgrade, dbInterrupt]) {
-      await adminConn.query(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+      assert(disposablePattern.test(name), `Refusing non-disposable database name '${name}'`);
       createdDatabases.push(name);
+      (report.createdDatabases as string[]).push(name);
+      await adminConn.query(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
     }
 
     // ------------------------------------------------------------------------
@@ -303,11 +335,7 @@ async function main() {
       assert(freshApply.success && freshApply.appliedVersions.length === 25, `Expected 25 applied migrations, got ${freshApply.appliedVersions.length}`);
       assert(freshApply.appliedVersions[24] === '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof', 'Migration 025 not at step 25');
 
-      const manifest = loadManifestChecksums();
-      for (const item of freshApply.verification.items) {
-        assert(item.checksumStatus === 'MATCH', `Checksum status mismatch for ${item.version}: ${item.checksumStatus}`);
-        assert(manifest.get(item.file) === item.currentChecksum, `Manifest SHA-256 mismatch for ${item.file}`);
-      }
+      verifyAllMigrationChecksums(freshApply.verification.items, manifest, 'TestA_FreshInstall');
 
       const freshPool = freshRunner.getPool()!;
       const freshSchemaInfo = await verifyMigration025Schema(freshPool, dbFresh);
@@ -316,6 +344,7 @@ async function main() {
         appliedCount: freshApply.appliedVersions.length,
         statementsExecuted: freshApply.statementsExecuted,
         wdrStatusColumnType: freshSchemaInfo.wdrStatusCol?.COLUMN_TYPE,
+        checksumVerified: true,
       };
 
       // TEST D: Repeated run & checksum mismatch halt
@@ -333,6 +362,8 @@ async function main() {
       } catch (err: any) {
         if (String(err?.message || '').includes('AURUM-MIGRATION-HALT')) {
           mismatchHalted = true;
+        } else {
+          throw err;
         }
       }
       await freshPool.query('UPDATE schema_migrations SET checksum = ? WHERE version = ?', [origSha, v25Ver]);
@@ -466,7 +497,21 @@ async function main() {
       const rbKeyRow = await adapter.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [rbKey]);
       assert(rolledBack && !rbKeyRow, 'Expected rollback to remove uncommitted financial_idempotency_keys row');
 
-      // Explicit MariaDB 11.4.13 strict-mode check for wallet_withdrawal_requests.status VARCHAR(24) vs REVERSAL_RECONCILIATION_REQUIRED (32 chars)
+      // Explicit MariaDB 11.4.13 strict-mode check for wallet_withdrawal_requests.status and REVERSAL_RECONCILIATION_REQUIRED (32 chars)
+      // Must fail hard on errno 1406 (ER_DATA_TOO_LONG), truncation, or any unexpected SQL error.
+      const sqlModeRow = await adapter.queryOne<any>('SELECT @@SESSION.sql_mode AS sql_mode');
+      let sessionSqlMode = String(sqlModeRow?.sql_mode || '');
+      if (!/STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode)) {
+        const strictMode = sessionSqlMode ? `${sessionSqlMode},STRICT_TRANS_TABLES` : 'STRICT_TRANS_TABLES';
+        await adapter.execute(`SET SESSION sql_mode = ?`, [strictMode]);
+        const verifiedModeRow = await adapter.queryOne<any>('SELECT @@SESSION.sql_mode AS sql_mode');
+        sessionSqlMode = String(verifiedModeRow?.sql_mode || '');
+      }
+      assert(
+        /STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode),
+        `Expected MariaDB strict SQL mode to be active, got '${sessionSqlMode}'`
+      );
+
       const wdrId = generateId('wdr_p3');
       await adapter.execute(
         `INSERT INTO wallet_withdrawal_requests (
@@ -474,30 +519,44 @@ async function main() {
          ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
         [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
       );
-      let statusOverflowErrno: number | null = null;
-      try {
-        await adapter.execute(
-          `UPDATE wallet_withdrawal_requests SET status = 'REVERSAL_RECONCILIATION_REQUIRED', reversal_status = 'RECONCILIATION_REQUIRED' WHERE id = ?`,
-          [wdrId]
-        );
-      } catch (err: any) {
-        statusOverflowErrno = Number(err?.errno || 0);
-      }
-      if (statusOverflowErrno === 1406) {
-        (report.findings as string[]).push(
-          'DEFECT CONFIRMED ON MARIADB 11.4.13 STRICT MODE: wallet_withdrawal_requests.status is VARCHAR(24) (from migration 007) and rejects REVERSAL_RECONCILIATION_REQUIRED (32 chars) with SQL errno 1406 (ER_DATA_TOO_LONG).'
-        );
-      }
-      // Restore COMPLETED before invariant check if strict check ran
-      await adapter.execute(`UPDATE wallet_withdrawal_requests SET status = 'COMPLETED' WHERE id = ?`, [wdrId]);
+
+      // Do NOT catch or swallow SQL errors here: overflow (errno 1406) or any SQL error must fail the verifier.
+      await adapter.execute(
+        `UPDATE wallet_withdrawal_requests SET status = 'REVERSAL_RECONCILIATION_REQUIRED', reversal_status = 'RECONCILIATION_REQUIRED' WHERE id = ?`,
+        [wdrId]
+      );
+      const updatedWdr = await adapter.queryOne<any>(
+        'SELECT status, reversal_status FROM wallet_withdrawal_requests WHERE id = ?',
+        [wdrId]
+      );
+      assert(
+        updatedWdr?.status === 'REVERSAL_RECONCILIATION_REQUIRED' &&
+          updatedWdr?.reversal_status === 'RECONCILIATION_REQUIRED',
+        `Expected exact non-truncated REVERSAL_RECONCILIATION_REQUIRED readback, got ${JSON.stringify(updatedWdr)}`
+      );
+
+      const wdrEventId = generateId('wwe_p3');
+      await adapter.execute(
+        `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
+         VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
+        [wdrEventId, wdrId, u1, u1]
+      );
+
+      // Restore COMPLETED before invariant check
+      await adapter.execute(
+        `UPDATE wallet_withdrawal_requests SET status = 'COMPLETED', reversal_status = 'NONE' WHERE id = ?`,
+        [wdrId]
+      );
 
       const recon = await verifyWalletLedgerInvariants(u1);
       assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
 
       report.testE_mariadbBehavior = {
-        status: statusOverflowErrno === 1406 ? 'DEFECT_DETECTED' : 'PASSED',
+        status: 'PASSED',
+        strictSqlMode: sessionSqlMode,
         concurrentForUpdate: '4/5 debits succeeded, 1 rejected',
-        wdrStatusReversalReconciliationErrno: statusOverflowErrno,
+        reversalReconciliationStatusSupported: true,
+        wdrStatusColumnType: freshSchemaInfo.wdrStatusCol?.COLUMN_TYPE,
       };
       report.testF_dataIntegrity = {
         status: 'PASSED',
@@ -564,6 +623,7 @@ async function main() {
           apply025.appliedVersions[0] === '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
         `Expected only 025 applied on V24 schema, got ${JSON.stringify(apply025.appliedVersions)}`
       );
+      verifyAllMigrationChecksums(apply025.verification.items, manifest, 'TestB_UpgradeFromV24');
       await verifyMigration025Schema(upgPool, dbUpgrade);
 
       const walletAfter = await upgAdapter.queryOne<any>('SELECT available_balance, total_paid_earnings FROM wallets WHERE id = ?', [w2]);
@@ -573,7 +633,7 @@ async function main() {
       assert(Number(txAfter?.amount) === 4200 && txAfter?.idempotency_payload_hash === null, 'Pre-025 ledger record unexpectedly modified');
       assert(wdrAfter?.status === 'COMPLETED' && wdrAfter?.reversal_status === 'NONE', `Unexpected post-025 withdrawal defaults: ${JSON.stringify(wdrAfter)}`);
 
-      report.testB_existingUpgrade = { status: 'PASSED', pre025RecordsPreserved: true };
+      report.testB_existingUpgrade = { status: 'PASSED', pre025RecordsPreserved: true, checksumVerified: true };
     } finally {
       await upgradeRunner.close().catch(() => {});
     }
@@ -636,6 +696,8 @@ async function main() {
       } catch (err: any) {
         if (String(err?.message || '').includes('Partial/failed migration run detected')) {
           blockedWithoutFlag = true;
+        } else {
+          throw err;
         }
       }
       assert(blockedWithoutFlag, 'Runner must halt without --resume-partial when partial run exists');
@@ -648,6 +710,7 @@ async function main() {
           recovered.appliedVersions.includes('2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof'),
         `Partial resume recovery failed: ${JSON.stringify(recovered)}`
       );
+      verifyAllMigrationChecksums(recovered.verification.items, manifest, 'TestC_InterruptedRecovery');
       await verifyMigration025Schema(rawPool, dbInterrupt);
 
       report.testC_interruptedRecovery = {
@@ -655,20 +718,36 @@ async function main() {
         failedAtStatement: caughtInterruption.details.statementIndex,
         haltedWithoutResumeFlag: blockedWithoutFlag,
         recoveredWithAllowPartialResume: true,
+        checksumVerified: true,
       };
     } finally {
       await interruptRunner.close().catch(() => {});
     }
 
+    assert((report.findings as string[]).length === 0, `Critical findings detected: ${(report.findings as string[]).join('; ')}`);
+    report.overallStatus = 'PASSED';
     report.completedAt = new Date().toISOString();
     console.log(JSON.stringify(report, null, 2));
-  } catch (err) {
-    console.error('[MARIADB-025-VERIFY-FAILED]', sanitizeMessage(err, cfg.password));
+  } catch (err: any) {
+    report.overallStatus = 'FAILED';
+    report.completedAt = new Date().toISOString();
+    const cleanErr = sanitizeMessage(err, cfg.password);
+    const errno = Number(err?.errno || 0) || undefined;
+    (report.findings as string[]).push(errno ? `${cleanErr} (errno=${errno})` : cleanErr);
+    console.error('[MARIADB-025-VERIFY-FAILED]', cleanErr);
+    console.log(JSON.stringify(report, null, 2));
     process.exitCode = 1;
   } finally {
     setDatabaseClient(prevDbClient);
     for (const dbName of createdDatabases) {
-      await adminConn.query(`DROP DATABASE IF EXISTS \`${dbName}\``).catch(() => {});
+      if (!disposablePattern.test(dbName)) continue;
+      try {
+        await adminConn.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
+        (report.droppedDatabases as string[]).push(dbName);
+      } catch (dropErr) {
+        console.error(`[MARIADB-025-CLEANUP-FAILED] Failed dropping disposable database ${dbName}:`, sanitizeMessage(dropErr, cfg.password));
+        process.exitCode = 1;
+      }
     }
     await adminConn.end().catch(() => {});
   }

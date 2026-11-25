@@ -33,6 +33,7 @@ ALTER TABLE wallet_transactions
   ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64) NULL AFTER idempotency_key;
 
 ALTER TABLE wallet_withdrawal_requests
+  MODIFY COLUMN status VARCHAR(48) NOT NULL DEFAULT 'PENDING',
   ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64) NULL AFTER idempotency_key,
   ADD COLUMN IF NOT EXISTS reversal_status VARCHAR(40) NOT NULL DEFAULT 'NONE' AFTER reversal_external_reference,
   ADD COLUMN IF NOT EXISTS reversal_submitted_by VARCHAR(64) NULL AFTER reversal_status,
