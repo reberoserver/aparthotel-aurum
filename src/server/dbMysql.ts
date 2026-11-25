@@ -17,7 +17,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { MysqlAdapter, setDatabaseClient } from './db.ts';
-import { isStagingOrProductionEnv } from './runtimeConfig.ts';
+import {
+  getValidatedRuntimeConfig,
+  validateRuntimeConfig,
+  type ValidatedRuntimeConfig,
+} from './runtimeConfig.ts';
 
 export interface MysqlConfig {
   host: string;
@@ -124,96 +128,100 @@ export class MigrationExecutionError extends Error {
   }
 }
 
+export interface MysqlDatabaseOptions {
+  env?: Record<string, string | undefined>;
+  poolFactory?: (options: mysql.PoolOptions) => Pool;
+}
+
 export class MysqlDatabase {
   private pool: Pool | null = null;
   private overrides?: Partial<MysqlConfig>;
+  private options?: MysqlDatabaseOptions;
   private isConnected = false;
   private adapter: MysqlAdapter | null = null;
 
-  constructor(config?: Partial<MysqlConfig>) {
+  constructor(config?: Partial<MysqlConfig>, options?: MysqlDatabaseOptions) {
     this.overrides = config;
+    this.options = options;
   }
 
-  private getConfig(): MysqlConfig {
+  private getEffectiveEnv(): Record<string, string | undefined> {
+    const baseEnv = this.options?.env || process.env;
+    if (!this.overrides) {
+      return baseEnv;
+    }
+
+    const effective: Record<string, string | undefined> = { ...baseEnv };
+    if (this.overrides.host !== undefined) effective.MYSQL_HOST = this.overrides.host;
+    if (this.overrides.port !== undefined) effective.MYSQL_PORT = String(this.overrides.port);
+    if (this.overrides.user !== undefined) effective.MYSQL_USER = this.overrides.user;
+    if (this.overrides.password !== undefined) effective.MYSQL_PASSWORD = this.overrides.password;
+    if (this.overrides.database !== undefined) effective.MYSQL_DATABASE = this.overrides.database;
+    if (this.overrides.connectionLimit !== undefined) {
+      effective.MYSQL_POOL_SIZE = String(this.overrides.connectionLimit);
+    }
+    if (this.overrides.connectTimeout !== undefined) {
+      effective.MYSQL_CONNECT_TIMEOUT_MS = String(this.overrides.connectTimeout);
+    }
+
+    // Disposable CLI/integration verifiers construct MysqlDatabase with an explicit non-prod
+    // database target when DATABASE_DRIVER/AURUM_ENV are unset in a standalone test shell.
+    const rawAurum = String(effective.AURUM_ENV ?? '').trim().toLowerCase();
+    const rawNode = String(effective.NODE_ENV ?? '').trim().toLowerCase();
+    const isProtectedExplicit =
+      rawAurum === 'production' ||
+      rawAurum === 'staging' ||
+      rawNode === 'production';
+
+    if (this.overrides.database && !isProtectedExplicit) {
+      if (!rawAurum) {
+        effective.AURUM_ENV = 'test';
+      }
+      if (!rawNode || (rawNode === 'development' && effective.AURUM_ENV === 'test')) {
+        effective.NODE_ENV = 'test';
+      }
+      if (effective.AURUM_ENV === 'test' || effective.AURUM_ENV === 'development') {
+        effective.DATABASE_DRIVER = 'mysql';
+      }
+    }
+
+    return effective;
+  }
+
+  public validateBeforeConnect(): ValidatedRuntimeConfig {
+    const effectiveEnv = this.getEffectiveEnv();
+    const validated = this.options?.env
+      ? validateRuntimeConfig(effectiveEnv)
+      : getValidatedRuntimeConfig(effectiveEnv);
+
+    if (validated.databaseDriver !== 'mysql') {
+      throw new Error(
+        `[AURUM-DB-GUARD] Refusing MySQL/MariaDB connection: resolved DATABASE_DRIVER is '${validated.databaseDriver}', expected 'mysql'.`
+      );
+    }
+    return validated;
+  }
+
+  private getConfigFromValidated(validated: ValidatedRuntimeConfig): MysqlConfig {
     return {
-      host: this.overrides?.host || process.env.MYSQL_HOST || '127.0.0.1',
-      port: this.overrides?.port || Number(process.env.MYSQL_PORT) || 3306,
-      user: this.overrides?.user || process.env.MYSQL_USER || '',
-      password: this.overrides?.password ?? process.env.MYSQL_PASSWORD ?? '',
-      database: this.overrides?.database || process.env.MYSQL_DATABASE || '',
-      connectionLimit: this.overrides?.connectionLimit || Number(process.env.MYSQL_POOL_SIZE) || 10,
-      connectTimeout: this.overrides?.connectTimeout || Number(process.env.MYSQL_CONNECT_TIMEOUT_MS) || 8000,
+      host: validated.mysql.host,
+      port: validated.mysql.port,
+      user: validated.mysql.user,
+      password: validated.mysql.password,
+      database: validated.mysql.database,
+      connectionLimit: validated.mysql.poolSize,
+      connectTimeout: validated.mysql.connectTimeoutMs,
     };
   }
 
-  public validateProductionConfig(): { valid: boolean; missing: string[] } {
-    const cfg = this.getConfig();
-    const missing: string[] = [];
-    if (!cfg.host) missing.push('MYSQL_HOST');
-    if (!cfg.user) missing.push('MYSQL_USER');
-    if (!cfg.database) missing.push('MYSQL_DATABASE');
-    return { valid: missing.length === 0, missing };
-  }
-
-  private validateDeploymentDatabaseTarget(): void {
-    const cfg = this.getConfig();
-    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
-    const aurumEnv = String(process.env.AURUM_ENV || '').trim().toLowerCase();
-    const database = String(cfg.database || '').trim().toLowerCase();
-    const prodDatabase = String(process.env.MYSQL_PROD_DATABASE || '').trim().toLowerCase();
-    const stagingAllowlist = String(process.env.AURUM_STAGING_DB_ALLOWLIST || '')
-      .split(/[;,]/).map((v) => v.trim().toLowerCase()).filter(Boolean);
-    const knownProductionDatabases = new Set([
-      'aurum_production', 'aurum_prod', 'production', 'aurum_live', 'aurum', 'newsycpt_paid',
-    ]);
-
-    if (nodeEnv === 'production' && aurumEnv !== 'staging' && aurumEnv !== 'production') {
-      throw new Error('[AURUM-DB-GUARD] NODE_ENV=production requires AURUM_ENV=staging or AURUM_ENV=production.');
-    }
-
-    if (aurumEnv === 'staging') {
-      if (!database) throw new Error('[AURUM-DB-GUARD] Staging requires MYSQL_DATABASE.');
-      if (stagingAllowlist.length === 0) {
-        throw new Error('[AURUM-DB-GUARD] Staging requires AURUM_STAGING_DB_ALLOWLIST.');
-      }
-      if (!stagingAllowlist.includes(database)) {
-        throw new Error(`[AURUM-DB-GUARD] Refusing unapproved staging database target: ${database}.`);
-      }
-      if (knownProductionDatabases.has(database) || (prodDatabase && database === prodDatabase)) {
-        throw new Error('[AURUM-DB-GUARD] Refusing to connect staging to a production database.');
-      }
-    } else if (aurumEnv === 'production') {
-      if (!prodDatabase) {
-        throw new Error('[AURUM-DB-GUARD] Production requires MYSQL_PROD_DATABASE to identify the approved database.');
-      }
-      if (!database || database !== prodDatabase) {
-        throw new Error('[AURUM-DB-GUARD] MYSQL_DATABASE does not match MYSQL_PROD_DATABASE.');
-      }
-      if (stagingAllowlist.includes(database)) {
-        throw new Error('[AURUM-DB-GUARD] Production database must not appear in AURUM_STAGING_DB_ALLOWLIST.');
-      }
-    }
-  }
-
   public async connect(): Promise<boolean> {
-    const cfg = this.getConfig();
-    const isProdOrStaging = isStagingOrProductionEnv(process.env);
-    this.validateDeploymentDatabaseTarget();
-    if (isProdOrStaging) {
-      const check = this.validateProductionConfig();
-      if (!check.valid) {
-        throw new Error(
-          `[AURUM-FATAL-PROD] Production/staging refused to start: Missing required MySQL environment variables: ${check.missing.join(', ')}`
-        );
-      }
-    }
-
-    if (!cfg.user || !cfg.database) {
-      return false;
-    }
+    // Authoritative environment and database-target guard MUST execute before any pool/socket opens.
+    const validated = this.validateBeforeConnect();
+    const cfg = this.getConfigFromValidated(validated);
+    const createPoolFn = this.options?.poolFactory || mysql.createPool;
 
     try {
-      this.pool = mysql.createPool({
+      this.pool = createPoolFn({
         host: cfg.host,
         port: cfg.port,
         user: cfg.user,
@@ -239,7 +247,9 @@ export class MysqlDatabase {
       // Register global async database adapter
       setDatabaseClient(this.adapter);
 
-      console.log(`[AURUM-MYSQL] Connected successfully to MySQL/MariaDB on ${cfg.host}:${cfg.port}/${cfg.database}`);
+      console.log(
+        `[AURUM-MYSQL] Connected successfully to MySQL/MariaDB (${validated.aurumEnv.toUpperCase()}) on ${cfg.host}:${cfg.port}/${cfg.database}`
+      );
       return true;
     } catch (err: any) {
       this.isConnected = false;
@@ -248,12 +258,10 @@ export class MysqlDatabase {
         this.pool = null;
       }
       const msg = `MySQL connection failed on ${cfg.host}:${cfg.port}/${cfg.database}: ${err.message}`;
-      if (isProdOrStaging) {
-        console.error(`[AURUM-FATAL-PROD] ${msg}`);
-        throw new Error(`[AURUM-FATAL-PROD] Production/staging refused to start: MySQL/MariaDB database is required and unreachable. ${err.message}`);
-      }
-      console.log(`[AURUM-MYSQL-DEV] ${msg}`);
-      return false;
+      console.error(`[AURUM-FATAL] ${msg}`);
+      throw new Error(
+        `[AURUM-FATAL] Refused to fall back to SQLite: MySQL/MariaDB database is required (${validated.aurumEnv}) and unreachable. ${err.message}`
+      );
     }
   }
 

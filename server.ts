@@ -8,9 +8,9 @@ import { seedInitialData } from './src/server/seed.ts';
 import { apiRouter } from './src/server/routes.ts';
 import { APP_VERSION, APP_RELEASE_DATE, LATEST_MIGRATION_VERSION } from './src/version.ts';
 import {
-  isStagingOrProductionEnv,
+  initializeRuntimeConfig,
   resolveAllowedHosts,
-  resolveDatabaseDriverOrThrow,
+  type ValidatedRuntimeConfig,
 } from './src/server/runtimeConfig.ts';
 
 function resolveAppPath(...segments: string[]): string {
@@ -53,15 +53,17 @@ function resolveMigrationCliAction(): MigrationCliAction | null {
   return null;
 }
 
-async function runControlledMigrationCli(action: MigrationCliAction): Promise<void> {
-  const explicitDriver = (process.env.DATABASE_DRIVER || '').trim().toLowerCase();
-  if (explicitDriver === 'sqlite') {
+async function runControlledMigrationCli(
+  action: MigrationCliAction,
+  runtimeConfig: ValidatedRuntimeConfig
+): Promise<void> {
+  if (runtimeConfig.databaseDriver !== 'mysql') {
     console.error(
       JSON.stringify(
         {
           success: false,
           mode: action,
-          error: 'Controlled SQL migrations apply to MySQL/MariaDB only (DATABASE_DRIVER is set to sqlite).',
+          error: `Controlled SQL migrations apply to MySQL/MariaDB only (resolved DATABASE_DRIVER='${runtimeConfig.databaseDriver}').`,
         },
         null,
         2
@@ -156,18 +158,21 @@ async function runControlledMigrationCli(action: MigrationCliAction): Promise<vo
 }
 
 async function startServer() {
+  // Authoritative fail-closed environment & database protection validation MUST succeed
+  // before any migration CLI, database connection, seeding, background worker, or HTTP listener starts.
+  const runtimeConfig = initializeRuntimeConfig(process.env);
+
   const migrationCliAction = resolveMigrationCliAction();
   if (migrationCliAction) {
-    await runControlledMigrationCli(migrationCliAction);
+    await runControlledMigrationCli(migrationCliAction, runtimeConfig);
     return;
   }
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const isProdOrStaging = isStagingOrProductionEnv(process.env);
-  const driver = resolveDatabaseDriverOrThrow(process.env);
+  const isProdLike = runtimeConfig.isProductionLike;
+  const driver = runtimeConfig.databaseDriver;
 
   console.log(
-    `[AURUM] Starting Platform Server (Environment: ${isProd ? 'PRODUCTION' : isProdOrStaging ? 'STAGING' : 'DEVELOPMENT'})...`
+    `[AURUM] Starting Platform Server (Environment: ${runtimeConfig.aurumEnv.toUpperCase()}, NODE_ENV: ${runtimeConfig.nodeEnv.toUpperCase()})...`
   );
   console.log(`[AURUM] Configured Database Driver: ${driver.toUpperCase()}`);
 
@@ -175,73 +180,70 @@ async function startServer() {
     console.log('[AURUM] Initializing MySQL/MariaDB Database Connection...');
     const connected = await mysqlDb.connect();
 
-    if (!connected && isProdOrStaging) {
+    if (!connected) {
       console.error('[AURUM-FATAL] REFUSED TO START: MySQL/MariaDB database is required and cannot be reached.');
-      console.error('[AURUM-FATAL] In production or staging, AURUM strictly prohibits fallback to SQLite.');
+      console.error('[AURUM-FATAL] Silent fallback to SQLite is strictly prohibited.');
       process.exit(1);
     }
 
-    if (connected) {
-      const autoMigrateOnStartup = process.env.AUTO_MIGRATE_ON_STARTUP === 'true';
-      if (isProdOrStaging && !autoMigrateOnStartup) {
-        console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production Guard)...');
-        const verification = await mysqlDb.verifyMigrationState();
-        if (verification.checksumMismatches.length > 0) {
-          console.error(
-            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`
-          );
-          await mysqlDb.close();
-          process.exit(1);
-        }
-        if (verification.missingFiles.length > 0) {
-          console.error(
-            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Required migration files missing: ${verification.missingFiles.join(', ')}`
-          );
-          await mysqlDb.close();
-          process.exit(1);
-        }
-        if (verification.partialMigrations.length > 0) {
-          console.error(
-            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Incomplete or failed migration run(s) detected: ${JSON.stringify(verification.partialMigrations)}. ` +
-              'Inspect database schema state with "node migrate.js --status" and recover or restore backup before restarting.'
-          );
-          await mysqlDb.close();
-          process.exit(1);
-        }
-        if (!verification.schemaMigrationsTableExists || verification.pendingVersions.length > 0) {
-          console.error(
-            `[AURUM-FATAL] PRODUCTION REFUSED TO START: Database schema is not at target version (${verification.latestTargetVersion}). ` +
-              `Pending migrations: ${verification.pendingVersions.join(', ') || 'schema_migrations table missing'}. ` +
-              'Production startup never runs unexpected DDL automatically unless AUTO_MIGRATE_ON_STARTUP=true. ' +
-              'Execute "node migrate.js --status" followed by "node migrate.js --apply" during your controlled maintenance window.'
-          );
-          await mysqlDb.close();
-          process.exit(1);
-        }
-        console.log(
-          `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
+    const autoMigrateOnStartup = process.env.AUTO_MIGRATE_ON_STARTUP === 'true';
+    if (isProdLike && !autoMigrateOnStartup) {
+      console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production/Staging Guard)...');
+      const verification = await mysqlDb.verifyMigrationState();
+      if (verification.checksumMismatches.length > 0) {
+        console.error(
+          `[AURUM-FATAL] STARTUP REFUSED: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`
         );
-      } else {
-        if (isProdOrStaging && autoMigrateOnStartup) {
-          console.warn('[AURUM-WARN] AUTO_MIGRATE_ON_STARTUP=true enabled; executing controlled schema migration during startup...');
-        } else {
-          console.log('[AURUM] Executing MySQL/MariaDB Schema Migration & Version Check...');
-        }
-        const migrationRes = await mysqlDb.runSchemaMigration();
-        console.log(
-          `[AURUM] Schema Migration Status: ${migrationRes.alreadyApplied ? 'Up to date' : 'Applied'} (Version: ${migrationRes.version})`
-        );
+        await mysqlDb.close();
+        process.exit(1);
       }
+      if (verification.missingFiles.length > 0) {
+        console.error(
+          `[AURUM-FATAL] STARTUP REFUSED: Required migration files missing: ${verification.missingFiles.join(', ')}`
+        );
+        await mysqlDb.close();
+        process.exit(1);
+      }
+      if (verification.partialMigrations.length > 0) {
+        console.error(
+          `[AURUM-FATAL] STARTUP REFUSED: Incomplete or failed migration run(s) detected: ${JSON.stringify(verification.partialMigrations)}. ` +
+            'Inspect database schema state with "node migrate.js --status" and recover or restore backup before restarting.'
+        );
+        await mysqlDb.close();
+        process.exit(1);
+      }
+      if (!verification.schemaMigrationsTableExists || verification.pendingVersions.length > 0) {
+        console.error(
+          `[AURUM-FATAL] STARTUP REFUSED: Database schema is not at target version (${verification.latestTargetVersion}). ` +
+            `Pending migrations: ${verification.pendingVersions.join(', ') || 'schema_migrations table missing'}. ` +
+            'Startup never runs unexpected DDL automatically unless AUTO_MIGRATE_ON_STARTUP=true. ' +
+            'Execute "node migrate.js --status" followed by "node migrate.js --apply" during your controlled maintenance window.'
+        );
+        await mysqlDb.close();
+        process.exit(1);
+      }
+      console.log(
+        `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
+      );
     } else {
-      console.log('[AURUM-DEV] MySQL is unreachable in development. Using local SQLite developer database.');
-      await initSqliteDevDatabase();
+      if (isProdLike && autoMigrateOnStartup) {
+        console.warn('[AURUM-WARN] AUTO_MIGRATE_ON_STARTUP=true enabled; executing controlled schema migration during startup...');
+      } else {
+        console.log('[AURUM] Executing MySQL/MariaDB Schema Migration & Version Check...');
+      }
+      const migrationRes = await mysqlDb.runSchemaMigration();
+      console.log(
+        `[AURUM] Schema Migration Status: ${migrationRes.alreadyApplied ? 'Up to date' : 'Applied'} (Version: ${migrationRes.version})`
+      );
     }
   } else {
-    if (isProdOrStaging) {
-      throw new Error('[AURUM-FATAL] SQLite driver is strictly prohibited in staging or production.');
+    if (!runtimeConfig.sqlitePermitted) {
+      throw new Error(
+        `[AURUM-FATAL] SQLite driver is strictly prohibited in ${runtimeConfig.aurumEnv} mode.`
+      );
     }
-    console.log('[AURUM] Initializing Embedded SQLite Database (Developer)...');
-    await initSqliteDevDatabase(undefined, true);
+    console.log(`[AURUM] Initializing Embedded SQLite Database (${runtimeConfig.aurumEnv.toUpperCase()})...`);
+    await initSqliteDevDatabase();
   }
 
   // Seed baseline administrative roles and operational configurations
@@ -251,7 +253,7 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  if (isProd) {
+  if (isProdLike) {
     app.set('trust proxy', 1);
   }
 
@@ -291,7 +293,7 @@ async function startServer() {
     }
 
     if (
-      isProd &&
+      isProdLike &&
       (reqPath.startsWith('/.') ||
         reqPath.startsWith('/src') ||
         reqPath.startsWith('/dist-server') ||
@@ -377,8 +379,8 @@ async function startServer() {
     return null;
   };
 
-  if (!isProd) {
-    // Development-only release metadata & archive download helpers (disabled in production)
+  if (!isProdLike) {
+    // Development-only release metadata & archive download helpers (disabled in staging/production)
     app.get('/api/dev/release-info', (_req: Request, res: Response) => {
       return res.json(loadReleaseMetadata());
     });
@@ -397,7 +399,7 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found' });
   });
 
-  if (!isProd) {
+  if (!isProdLike) {
     // Development-only direct release archive download helper (blocked in production)
     app.get('/download/:fileName', (req: Request, res: Response) => {
       const resolved = resolveReleaseZipDownload(String(req.params.fileName || ''));
@@ -448,7 +450,7 @@ async function startServer() {
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     console.error('[AURUM-HTTP-ERR]', err?.message || err);
     if (res.headersSent) return;
-    res.status(err?.status || 500).json({ error: isProd ? 'Internal server error' : (err?.message || 'Internal server error') });
+    res.status(err?.status || 500).json({ error: isProdLike ? 'Internal server error' : (err?.message || 'Internal server error') });
   });
 
   const server = app.listen(PORT, '0.0.0.0', () => {

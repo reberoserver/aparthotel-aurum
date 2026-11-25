@@ -17,6 +17,7 @@
 
 import crypto from 'node:crypto';
 import { MARKET_CONFIG } from '../config/market.ts';
+import { getFailClosedSecurityFlags } from './runtimeConfig.ts';
 
 export type PesapalEnvironment = 'TEST' | 'SANDBOX' | 'PRODUCTION';
 
@@ -101,18 +102,24 @@ export class PesapalAdapter {
   }
 
   private getConfig(): PesapalConfig {
-    const isProdRuntime = process.env.NODE_ENV === 'production';
-    const allowLiveInDev = process.env.PESAPAL_ALLOW_LIVE_IN_DEV === 'true';
+    const envFlags = getFailClosedSecurityFlags(process.env);
+    const isProdRuntime = envFlags.isProductionLike;
+    const allowLiveInDev = !isProdRuntime && process.env.PESAPAL_ALLOW_LIVE_IN_DEV === 'true';
 
     let environment: PesapalEnvironment = 'TEST';
     if (this.forcedEnvironment) {
       environment = this.forcedEnvironment;
     } else if (isProdRuntime || allowLiveInDev) {
       const rawEnv = (process.env.PESAPAL_ENV || process.env.PAYMENT_PROVIDER_ENV || 'SANDBOX').toUpperCase();
-      if (rawEnv === 'PRODUCTION' || rawEnv === 'PROD' || rawEnv === 'LIVE') environment = 'PRODUCTION';
-      else if (rawEnv === 'SANDBOX') environment = 'SANDBOX';
-      else if (!isProdRuntime && rawEnv === 'TEST') environment = 'TEST';
-      else environment = 'SANDBOX';
+      if (!envFlags.isStaging && (rawEnv === 'PRODUCTION' || rawEnv === 'PROD' || rawEnv === 'LIVE')) {
+        environment = 'PRODUCTION';
+      } else if (rawEnv === 'SANDBOX') {
+        environment = 'SANDBOX';
+      } else if (!isProdRuntime && rawEnv === 'TEST') {
+        environment = 'TEST';
+      } else {
+        environment = 'SANDBOX';
+      }
     }
 
     const baseUrl =

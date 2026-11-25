@@ -11,6 +11,7 @@ import {
   toSqlDateTime,
 } from './db.ts';
 import { pesapalAdapter } from './pesapalAdapter.ts';
+import { getFailClosedSecurityFlags } from './runtimeConfig.ts';
 import { runAutomatedTestSuite } from './tests.ts';
 import {
   createClientRouter,
@@ -849,7 +850,7 @@ apiRouter.use(
 
 apiRouter.get('/system/features', async (req: Request, res: Response) => {
   try {
-    const isProd = process.env.NODE_ENV === 'production' || String(process.env.AURUM_ENV || '').trim().toLowerCase() === 'production';
+    const envFlags = getFailClosedSecurityFlags(process.env);
     const googleConfig = getGoogleOAuthConfig(resolveRequestOrigin(req));
     const pesapalStatus = pesapalAdapter.getStatusInfo();
 
@@ -857,11 +858,13 @@ apiRouter.get('/system/features', async (req: Request, res: Response) => {
       version: APP_VERSION,
       releaseDate: APP_RELEASE_DATE,
       latestMigration: LATEST_MIGRATION_VERSION,
-      isProduction: isProd,
+      isProduction: envFlags.isProduction,
+      isStaging: envFlags.isStaging,
+      environment: envFlags.aurumEnv,
       googleAuthEnabled: googleConfig.configured,
       database: {
         engine: db.engine,
-        targetDriver: process.env.DATABASE_DRIVER || (isProd ? 'mysql' : 'sqlite'),
+        targetDriver: db.engine,
         isMysql: db.engine === 'mysql',
       },
       pesapalGateway: pesapalStatus,
@@ -1014,7 +1017,7 @@ apiRouter.post('/auth/register', authRateLimiter, async (req: Request, res: Resp
 
     res.cookie('aurum_session', sessionToken, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: getFailClosedSecurityFlags(process.env).isProductionLike,
       sameSite: 'lax',
       maxAge: 7 * 86400000,
     });
@@ -1141,7 +1144,7 @@ apiRouter.post('/auth/login', authRateLimiter, async (req: Request, res: Respons
 
     res.cookie('aurum_session', sessionToken, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: getFailClosedSecurityFlags(process.env).isProductionLike,
       sameSite: 'lax',
       ...(rememberMe ? { maxAge: sessionTtlMs } : {}),
     });
@@ -1599,7 +1602,7 @@ async function handleGoogleOAuthCallback(req: Request, res: Response) {
     });
 
     const isHttps =
-      origin.startsWith('https://') || req.secure || process.env.NODE_ENV === 'production';
+      origin.startsWith('https://') || req.secure || getFailClosedSecurityFlags(process.env).isProductionLike;
     res.cookie('aurum_session', authResult.sessionToken, {
       httpOnly: true,
       secure: isHttps,
@@ -4851,7 +4854,7 @@ apiRouter.get('/admin/fraud-flags', requirePermission('fraud.view'), async (_req
 // ----------------------------------------------------------------------------
 
 apiRouter.get('/tests/run', async (req: AuthRequest, res: Response) => {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = getFailClosedSecurityFlags(process.env).isProductionLike;
   const rawTestAuthHeader = req.headers['x-test-authorization'];
   const testAuthHeader = typeof rawTestAuthHeader === 'string' ? rawTestAuthHeader : '';
   const configuredSecret = (process.env.TEST_OPERATOR_SECRET || '').trim();

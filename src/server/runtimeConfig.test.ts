@@ -1,79 +1,343 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clearCachedRuntimeConfigForTests,
+  getFailClosedSecurityFlags,
+  initializeRuntimeConfig,
   isStagingOrProductionEnv,
   resolveAllowedHosts,
   resolveDatabaseDriverOrThrow,
+  validateRuntimeConfig,
+  validateViteEnvironment,
 } from './runtimeConfig.ts';
+import { MysqlDatabase } from './dbMysql.ts';
+import { initSqliteDevDatabase } from './db.ts';
 
-test('resolveDatabaseDriverOrThrow refuses sqlite in production mode', () => {
-  assert.throws(
-    () =>
-      resolveDatabaseDriverOrThrow({
-        NODE_ENV: 'production',
-        AURUM_ENV: 'production',
-        DATABASE_DRIVER: 'sqlite',
-        MYSQL_DATABASE: 'aurum_prod',
-        MYSQL_USER: 'aurum_user',
-      }),
-    /prohibited/i
+const VALID_PROD_ENV = {
+  AURUM_ENV: 'production',
+  NODE_ENV: 'production',
+  DATABASE_DRIVER: 'mysql',
+  MYSQL_HOST: '127.0.0.1',
+  MYSQL_USER: 'aurum_prod_user',
+  MYSQL_DATABASE: 'newsycpt_paid',
+  MYSQL_PROD_DATABASE: 'newsycpt_paid',
+};
+
+const VALID_STAGING_ENV = {
+  AURUM_ENV: 'staging',
+  NODE_ENV: 'production',
+  DATABASE_DRIVER: 'mysql',
+  MYSQL_HOST: '127.0.0.1',
+  MYSQL_USER: 'aurum_stage_user',
+  MYSQL_DATABASE: 'newsycpt_paidstaged',
+  AURUM_STAGING_DB_ALLOWLIST: 'newsycpt_paidstaged',
+};
+
+async function assertMysqlConnectFailsBeforePool(
+  env: Record<string, string | undefined>,
+  expectedPattern: RegExp
+) {
+  let poolFactoryCalls = 0;
+  const db = new MysqlDatabase(undefined, {
+    env,
+    poolFactory: (() => {
+      poolFactoryCalls++;
+      throw new Error('poolFactory MUST NOT be invoked for invalid runtime config');
+    }) as any,
+  });
+
+  await assert.rejects(() => db.connect(), expectedPattern);
+  assert.equal(poolFactoryCalls, 0, 'Expected zero poolFactory/database calls on rejected config');
+}
+
+test('1. Valid combination: AURUM_ENV=production and NODE_ENV=production resolves mysql production config', () => {
+  const cfg = validateRuntimeConfig(VALID_PROD_ENV);
+  assert.equal(cfg.aurumEnv, 'production');
+  assert.equal(cfg.nodeEnv, 'production');
+  assert.equal(cfg.isProduction, true);
+  assert.equal(cfg.isStaging, false);
+  assert.equal(cfg.isProductionLike, true);
+  assert.equal(cfg.databaseDriver, 'mysql');
+  assert.equal(cfg.sqlitePermitted, false);
+  assert.equal(cfg.mysql.database, 'newsycpt_paid');
+  assert.equal(isStagingOrProductionEnv(VALID_PROD_ENV), true);
+  assert.equal(resolveDatabaseDriverOrThrow(VALID_PROD_ENV), 'mysql');
+});
+
+test('2. Rejected combination: AURUM_ENV=production and NODE_ENV=development fails before database access', async () => {
+  const env = { ...VALID_PROD_ENV, NODE_ENV: 'development' };
+  assert.throws(() => validateRuntimeConfig(env), /Inconsistent environment combination/i);
+  await assertMysqlConnectFailsBeforePool(env, /Inconsistent environment combination/i);
+});
+
+test('3. Valid combination: AURUM_ENV=staging and NODE_ENV=production resolves mysql staging config', () => {
+  const cfg = validateRuntimeConfig(VALID_STAGING_ENV);
+  assert.equal(cfg.aurumEnv, 'staging');
+  assert.equal(cfg.nodeEnv, 'production');
+  assert.equal(cfg.isProduction, false);
+  assert.equal(cfg.isStaging, true);
+  assert.equal(cfg.isProductionLike, true);
+  assert.equal(cfg.databaseDriver, 'mysql');
+  assert.equal(cfg.sqlitePermitted, false);
+  assert.equal(cfg.mysql.database, 'newsycpt_paidstaged');
+  assert.equal(isStagingOrProductionEnv(VALID_STAGING_ENV), true);
+  assert.equal(resolveDatabaseDriverOrThrow(VALID_STAGING_ENV), 'mysql');
+});
+
+test('4. Rejected combination: AURUM_ENV=staging and NODE_ENV=development fails before database access', async () => {
+  const env = { ...VALID_STAGING_ENV, NODE_ENV: 'development' };
+  assert.throws(() => validateRuntimeConfig(env), /Inconsistent environment combination/i);
+  await assertMysqlConnectFailsBeforePool(env, /Inconsistent environment combination/i);
+});
+
+test('5. Rejected combination: AURUM_ENV=development and NODE_ENV=production fails before database access', async () => {
+  const env = {
+    AURUM_ENV: 'development',
+    NODE_ENV: 'production',
+    DATABASE_DRIVER: 'sqlite',
+  };
+  assert.throws(() => validateRuntimeConfig(env), /Inconsistent environment combination/i);
+  await assertMysqlConnectFailsBeforePool(env, /Inconsistent environment combination/i);
+});
+
+test('6. Valid combination: AURUM_ENV=development and NODE_ENV=development permits explicit sqlite or non-protected mysql only', async () => {
+  const sqliteDev = validateRuntimeConfig({
+    AURUM_ENV: 'development',
+    NODE_ENV: 'development',
+    DATABASE_DRIVER: 'sqlite',
+  });
+  assert.equal(sqliteDev.aurumEnv, 'development');
+  assert.equal(sqliteDev.nodeEnv, 'development');
+  assert.equal(sqliteDev.isDevelopment, true);
+  assert.equal(sqliteDev.isProductionLike, false);
+  assert.equal(sqliteDev.databaseDriver, 'sqlite');
+  assert.equal(sqliteDev.sqlitePermitted, true);
+
+  const mysqlDev = validateRuntimeConfig({
+    AURUM_ENV: 'development',
+    NODE_ENV: 'development',
+    DATABASE_DRIVER: 'mysql',
+    MYSQL_HOST: '127.0.0.1',
+    MYSQL_USER: 'dev_user',
+    MYSQL_DATABASE: 'aurum_local_dev',
+  });
+  assert.equal(mysqlDev.databaseDriver, 'mysql');
+  assert.equal(mysqlDev.sqlitePermitted, false);
+
+  // Development cannot bypass production or staging database protections
+  await assertMysqlConnectFailsBeforePool(
+    {
+      AURUM_ENV: 'development',
+      NODE_ENV: 'development',
+      DATABASE_DRIVER: 'mysql',
+      MYSQL_HOST: '127.0.0.1',
+      MYSQL_USER: 'dev_user',
+      MYSQL_DATABASE: 'newsycpt_paid',
+    },
+    /cannot connect to protected production\/staging database/i
+  );
+  await assertMysqlConnectFailsBeforePool(
+    {
+      AURUM_ENV: 'development',
+      NODE_ENV: 'development',
+      DATABASE_DRIVER: 'mysql',
+      MYSQL_HOST: '127.0.0.1',
+      MYSQL_USER: 'dev_user',
+      MYSQL_DATABASE: 'newsycpt_paidstaged',
+    },
+    /cannot connect to protected production\/staging database/i
   );
 });
 
-test('resolveDatabaseDriverOrThrow refuses missing MySQL config in production or staging', () => {
-  assert.throws(
-    () =>
-      resolveDatabaseDriverOrThrow({
-        NODE_ENV: 'production',
-        AURUM_ENV: 'production',
-      }),
-    /SQLite fallback is prohibited/i
-  );
+test('7. Missing environment variables fail closed before database access', async () => {
+  const cases = [
+    { NODE_ENV: 'production', DATABASE_DRIVER: 'mysql' }, // missing AURUM_ENV
+    { AURUM_ENV: 'production', DATABASE_DRIVER: 'mysql' }, // missing NODE_ENV
+    { AURUM_ENV: 'development', NODE_ENV: 'development' }, // missing DATABASE_DRIVER (no silent sqlite default)
+    {}, // all missing
+  ];
 
-  assert.throws(
-    () =>
-      resolveDatabaseDriverOrThrow({
-        NODE_ENV: 'development',
-        AURUM_ENV: 'staging',
-        MYSQL_DATABASE: 'aurum_staged',
-      }),
-    /SQLite fallback is prohibited/i
-  );
+  for (const env of cases) {
+    assert.throws(() => validateRuntimeConfig(env), /Missing required/i);
+    await assertMysqlConnectFailsBeforePool(env, /Missing required/i);
+  }
 });
 
-test('resolveDatabaseDriverOrThrow resolves mysql when valid production/staging config exists', () => {
-  assert.equal(
-    resolveDatabaseDriverOrThrow({
-      NODE_ENV: 'production',
+test('8. Invalid environment values fail closed before database access', async () => {
+  const cases = [
+    { ...VALID_PROD_ENV, AURUM_ENV: 'prod' },
+    { ...VALID_PROD_ENV, NODE_ENV: 'staging' },
+    { AURUM_ENV: 'development', NODE_ENV: 'development', DATABASE_DRIVER: 'postgres' },
+    { ...VALID_PROD_ENV, MYSQL_PORT: 'not-a-port' },
+    { ...VALID_PROD_ENV, MYSQL_PORT: '70000' },
+  ];
+
+  for (const env of cases) {
+    assert.throws(() => validateRuntimeConfig(env), /Invalid /i);
+    await assertMysqlConnectFailsBeforePool(env, /Invalid /i);
+  }
+});
+
+test('9. Missing or invalid production database configuration fails before database access', async () => {
+  const missingHost = { ...VALID_PROD_ENV, MYSQL_HOST: '' };
+  const missingUser = { ...VALID_PROD_ENV, MYSQL_USER: '' };
+  const missingDb = { ...VALID_PROD_ENV, MYSQL_DATABASE: '' };
+  const missingProdTarget = { ...VALID_PROD_ENV, MYSQL_PROD_DATABASE: '' };
+  const mismatchedProdDb = { ...VALID_PROD_ENV, MYSQL_DATABASE: 'other_db' };
+  const sqliteInProd = { ...VALID_PROD_ENV, DATABASE_DRIVER: 'sqlite' };
+
+  for (const env of [missingHost, missingUser, missingDb, missingProdTarget]) {
+    assert.throws(() => validateRuntimeConfig(env), /Missing required production database configuration/i);
+    await assertMysqlConnectFailsBeforePool(env, /Missing required production database configuration/i);
+  }
+
+  assert.throws(() => validateRuntimeConfig(mismatchedProdDb), /does not match MYSQL_PROD_DATABASE/i);
+  await assertMysqlConnectFailsBeforePool(mismatchedProdDb, /does not match MYSQL_PROD_DATABASE/i);
+
+  assert.throws(() => validateRuntimeConfig(sqliteInProd), /sqlite is strictly prohibited/i);
+  await assertMysqlConnectFailsBeforePool(sqliteInProd, /sqlite is strictly prohibited/i);
+});
+
+test('10. Missing or unmatched staging database allowlist fails before database access', async () => {
+  const missingAllowlist = {
+    ...VALID_STAGING_ENV,
+    AURUM_STAGING_DB_ALLOWLIST: '',
+  };
+  const unapprovedTarget = {
+    ...VALID_STAGING_ENV,
+    MYSQL_DATABASE: 'aurum_other_db',
+  };
+  const sqliteInStaging = {
+    ...VALID_STAGING_ENV,
+    DATABASE_DRIVER: 'sqlite',
+  };
+
+  assert.throws(() => validateRuntimeConfig(missingAllowlist), /AURUM_STAGING_DB_ALLOWLIST/i);
+  await assertMysqlConnectFailsBeforePool(missingAllowlist, /AURUM_STAGING_DB_ALLOWLIST/i);
+
+  assert.throws(() => validateRuntimeConfig(unapprovedTarget), /unapproved staging database target/i);
+  await assertMysqlConnectFailsBeforePool(unapprovedTarget, /unapproved staging database target/i);
+
+  assert.throws(() => validateRuntimeConfig(sqliteInStaging), /sqlite is strictly prohibited/i);
+  await assertMysqlConnectFailsBeforePool(sqliteInStaging, /sqlite is strictly prohibited/i);
+});
+
+test('11. Production database selected in staging fails before database access', async () => {
+  const prodDbInStaging = {
+    ...VALID_STAGING_ENV,
+    MYSQL_DATABASE: 'newsycpt_paid',
+  };
+  const poisonedAllowlist = {
+    ...VALID_STAGING_ENV,
+    MYSQL_DATABASE: 'newsycpt_paid',
+    AURUM_STAGING_DB_ALLOWLIST: 'newsycpt_paidstaged,newsycpt_paid',
+  };
+  const matchingProdEnvVar = {
+    ...VALID_STAGING_ENV,
+    MYSQL_DATABASE: 'custom_prod_db',
+    MYSQL_PROD_DATABASE: 'custom_prod_db',
+    AURUM_STAGING_DB_ALLOWLIST: 'newsycpt_paidstaged,custom_prod_db',
+  };
+
+  for (const env of [prodDbInStaging, poisonedAllowlist, matchingProdEnvVar]) {
+    assert.throws(() => validateRuntimeConfig(env), /production database/i);
+    await assertMysqlConnectFailsBeforePool(env, /production database/i);
+  }
+});
+
+test('12. Staging database selected in production fails before database access', async () => {
+  const stagingDbInProd = {
+    ...VALID_PROD_ENV,
+    MYSQL_DATABASE: 'newsycpt_paidstaged',
+  };
+  const misconfiguredProdTarget = {
+    ...VALID_PROD_ENV,
+    MYSQL_DATABASE: 'newsycpt_paidstaged',
+    MYSQL_PROD_DATABASE: 'newsycpt_paidstaged',
+  };
+  const allowlistedStagingDbInProd = {
+    ...VALID_PROD_ENV,
+    MYSQL_DATABASE: 'sandbox_clone_a',
+    MYSQL_PROD_DATABASE: 'sandbox_clone_a',
+    AURUM_STAGING_DB_ALLOWLIST: 'sandbox_clone_a',
+  };
+
+  for (const env of [stagingDbInProd, misconfiguredProdTarget, allowlistedStagingDbInProd]) {
+    assert.throws(() => validateRuntimeConfig(env), /Staging database target .* prohibited in production/i);
+    await assertMysqlConnectFailsBeforePool(env, /Staging database target .* prohibited in production/i);
+  }
+});
+
+test('SQLite initializer and MysqlDatabase refuse cross-driver execution without touching files or sockets', async () => {
+  const prevEnv = { ...process.env };
+  try {
+    clearCachedRuntimeConfigForTests();
+    Object.assign(process.env, {
       AURUM_ENV: 'production',
-      MYSQL_DATABASE: 'aurum_prod',
-      MYSQL_USER: 'aurum_user',
-    }),
-    'mysql'
-  );
-  assert.equal(
-    resolveDatabaseDriverOrThrow({
-      AURUM_ENV: 'staging',
-      MYSQL_DATABASE: 'aurum_staged',
-      MYSQL_USER: 'aurum_user',
-    }),
-    'mysql'
-  );
+      NODE_ENV: 'production',
+      DATABASE_DRIVER: 'mysql',
+      MYSQL_HOST: '127.0.0.1',
+      MYSQL_USER: 'aurum_prod_user',
+      MYSQL_DATABASE: 'newsycpt_paid',
+      MYSQL_PROD_DATABASE: 'newsycpt_paid',
+    });
+    await assert.rejects(() => initSqliteDevDatabase(':memory:'), /SQLite initialization is strictly forbidden/i);
+
+    Object.assign(process.env, {
+      AURUM_ENV: 'development',
+      NODE_ENV: 'development',
+      DATABASE_DRIVER: 'sqlite',
+    });
+    await assertMysqlConnectFailsBeforePool(
+      {
+        AURUM_ENV: 'development',
+        NODE_ENV: 'development',
+        DATABASE_DRIVER: 'sqlite',
+      },
+      /Refusing MySQL\/MariaDB connection/i
+    );
+  } finally {
+    clearCachedRuntimeConfigForTests();
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, prevEnv);
+  }
 });
 
-test('resolveDatabaseDriverOrThrow defaults to sqlite in local dev and honors explicit driver', () => {
-  assert.equal(resolveDatabaseDriverOrThrow({ NODE_ENV: 'development' }), 'sqlite');
-  assert.equal(resolveDatabaseDriverOrThrow({ NODE_ENV: 'development', DATABASE_DRIVER: 'mysql' }), 'mysql');
+test('Shared runtime flags fail closed on inconsistent env and Vite validates mode policy', () => {
+  const validProd = initializeRuntimeConfig(VALID_PROD_ENV);
+  assert.equal(validProd.isProductionLike, true);
+
+  const mismatchedFlags = getFailClosedSecurityFlags({
+    AURUM_ENV: 'production',
+    NODE_ENV: 'development',
+  });
+  assert.equal(mismatchedFlags.isValid, false);
+  assert.equal(mismatchedFlags.isProductionLike, true);
+
   assert.throws(
-    () => resolveDatabaseDriverOrThrow({ NODE_ENV: 'development', DATABASE_DRIVER: 'postgres' }),
-    /Invalid DATABASE_DRIVER/i
+    () =>
+      validateViteEnvironment('serve', {
+        AURUM_ENV: 'production',
+        NODE_ENV: 'development',
+        DATABASE_DRIVER: 'mysql',
+      }),
+    /Inconsistent environment combination/i
   );
-});
-
-test('isStagingOrProductionEnv detects NODE_ENV=production or AURUM_ENV=staging|production', () => {
-  assert.equal(isStagingOrProductionEnv({ NODE_ENV: 'production' }), true);
-  assert.equal(isStagingOrProductionEnv({ NODE_ENV: 'development', AURUM_ENV: 'staging' }), true);
-  assert.equal(isStagingOrProductionEnv({ NODE_ENV: 'development', AURUM_ENV: 'development' }), false);
+  assert.throws(
+    () =>
+      validateViteEnvironment('build', {
+        AURUM_ENV: 'bogus',
+        NODE_ENV: 'production',
+      }),
+    /Invalid AURUM_ENV/i
+  );
+  assert.doesNotThrow(() =>
+    validateViteEnvironment('build', { AURUM_ENV: 'development', NODE_ENV: 'production' })
+  );
+  assert.doesNotThrow(() => validateViteEnvironment('build', { NODE_ENV: 'production' }));
+  clearCachedRuntimeConfigForTests();
 });
 
 test('resolveAllowedHosts preserves safe defaults, parses APP_URL & ALLOWED_HOSTS, and excludes wildcards', () => {

@@ -23,6 +23,7 @@ import {
   toSqlDateTime,
 } from './db.ts';
 import { pesapalAdapter } from './pesapalAdapter.ts';
+import { getFailClosedSecurityFlags } from './runtimeConfig.ts';
 import { MARKET_CONFIG, resolveCountryIso2, assertOperationalCurrency, formatCurrency, isOperationalCurrency } from '../config/market.ts';
 import {
   attributeReferralOnRegistrationInTrx,
@@ -1212,7 +1213,7 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
 
       res.cookie('aurum_session', sessionToken, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
+        secure: getFailClosedSecurityFlags(process.env).isProductionLike,
         sameSite: 'lax',
         maxAge: 7 * 86400000,
       });
@@ -1340,7 +1341,7 @@ export function createClientRouter(deps: ClientRouterDeps): express.Router {
 
       res.cookie('aurum_session', sessionToken, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
+        secure: getFailClosedSecurityFlags(process.env).isProductionLike,
         sameSite: 'lax',
         ...(rememberMe ? { maxAge: sessionTtlMs } : {}),
       });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { seedBusinessDirectory } from './businessDirectoryService.ts';
+import { getFailClosedSecurityFlags } from './runtimeConfig.ts';
 import {
   RBAC_SYSTEM_ROLES,
   RBAC_GRANULAR_PERMISSIONS,
@@ -11,7 +12,7 @@ import {
 } from './rbacCatalog.ts';
 
 export async function seedInitialData() {
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isProduction = getFailClosedSecurityFlags(process.env).isProductionLike;
 
   // 1. Canonical System Roles (idempotent, preserves existing customizations & active flags)
   for (const r of RBAC_SYSTEM_ROLES) {

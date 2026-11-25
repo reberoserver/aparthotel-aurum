@@ -22,6 +22,7 @@ import { db, IDatabaseExecutor, generateId, logAudit, toSqlDateTime } from './db
 import { applyClientFundingTransactionInTrx, AuthRequest } from './clientService.ts';
 import { evaluateClientReferralQualificationOnTaskApprovalInTrx } from './referralService.ts';
 import { requireAnyPermission, requirePermission, resolveUserRbacContext } from './rbacService.ts';
+import { getFailClosedSecurityFlags } from './runtimeConfig.ts';
 import {
   MARKET_CONFIG,
   MIN_TASK_REWARD_USD_CENTS,
@@ -194,7 +195,8 @@ export function validateAttachments(rawAttachments: unknown): PermittedAttachmen
     }
     const isSafeHttps = /^https:\/\/[^\s<>"']+$/i.test(url);
     const isSafeLocalDev =
-      process.env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s<>"']*$/i.test(url);
+      !getFailClosedSecurityFlags(process.env).isProductionLike &&
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s<>"']*$/i.test(url);
     const isSafeRelativeUpload = /^\/uploads\/[a-zA-Z0-9._/-]+$/.test(url) && !url.includes('..');
 
     if (!isSafeHttps && !isSafeLocalDev && !isSafeRelativeUpload) {

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
-import { resolveAllowedHosts } from './src/server/runtimeConfig.ts';
+import { resolveAllowedHosts, validateViteEnvironment } from './src/server/runtimeConfig.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20,7 +20,8 @@ function excludeAiStudioAssets(): Plugin {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  validateViteEnvironment(command, process.env);
   return {
     plugins: [react(), tailwindcss(), excludeAiStudioAssets()],
     resolve: {

@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { validateRuntimeConfig } from './runtimeConfig.ts';
 
 export type DatabaseEngine = 'mysql' | 'sqlite';
 
@@ -416,9 +417,12 @@ export async function getActiveDatabaseIdentity(
  * Dynamically initializes local SQLite database via computed module specifier so
  * Node.js 20.x cPanel production bundles never statically require `node:sqlite`.
  */
-export async function initSqliteDevDatabase(customPath?: string, allowProduction: boolean = false): Promise<IDatabaseClient> {
-  if (process.env.NODE_ENV === 'production' && !allowProduction) {
-    throw new Error('[AURUM-FATAL] SQLite initialization is strictly forbidden unless DATABASE_DRIVER=sqlite.');
+export async function initSqliteDevDatabase(customPath?: string): Promise<IDatabaseClient> {
+  const cfg = validateRuntimeConfig(process.env);
+  if (!cfg.sqlitePermitted) {
+    throw new Error(
+      `[AURUM-FATAL] SQLite initialization is strictly forbidden in ${cfg.aurumEnv} mode (DATABASE_DRIVER=${cfg.databaseDriver}).`
+    );
   }
 
   const sqliteModuleName = 'node:' + 'sqlite';
