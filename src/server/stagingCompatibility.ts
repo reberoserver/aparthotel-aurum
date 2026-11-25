@@ -267,17 +267,17 @@ export function assertReadOnlySql(sql: string): void {
     const current = statement[index]?.value;
     const next = statement[index + 1]?.value;
     const after = statement[index + 2]?.value;
-    if (current === 'INTO' && ['OUTFILE', 'DUMPFILE'].includes(next || '')) {
-      throw new Error('[AURUM-READONLY-GUARD] File-writing SELECT clauses are forbidden.');
-    }
-    if (current === 'INTO' && next === '<quoted>') {
-      throw new Error('[AURUM-READONLY-GUARD] SELECT INTO is forbidden.');
+    if (current === 'INTO') {
+      throw new Error('[AURUM-READONLY-GUARD] SELECT INTO and file-writing clauses are forbidden.');
     }
     if (current === '@') throw new Error('[AURUM-READONLY-GUARD] SQL user/system variables are forbidden.');
     if (current === 'FOR' && ['UPDATE', 'SHARE'].includes(next || '')) {
       throw new Error('[AURUM-READONLY-GUARD] Row-locking SELECT clauses are forbidden.');
     }
     if (current === 'LOCK' && next === 'IN' && after === 'SHARE') {
+      throw new Error('[AURUM-READONLY-GUARD] Row-locking SELECT clauses are forbidden.');
+    }
+    if (current === 'NOWAIT' || (current === 'SKIP' && next === 'LOCKED')) {
       throw new Error('[AURUM-READONLY-GUARD] Row-locking SELECT clauses are forbidden.');
     }
     if (['SLEEP', 'BENCHMARK', 'GET_LOCK', 'RELEASE_LOCK', 'LOAD_FILE'].includes(current) && next === '(') {
