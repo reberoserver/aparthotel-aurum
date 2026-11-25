@@ -344,6 +344,42 @@ export function normalizeHistoricalReferralRow<T extends Record<string, any>>(ro
   };
 }
 
+async function attachArchivedReferralHistory(
+  executor: IDatabaseExecutor,
+  referral: Record<string, any>
+): Promise<Record<string, any>> {
+  if (!referral?.id) return referral;
+  try {
+    const archived = await executor.queryOne<any>(
+      `SELECT currency, currency_review_status, currency_review_notes, bonus_amount_rwf
+       FROM referral_legacy_history_archive
+       WHERE source_table = 'referrals' AND source_id = ?
+       LIMIT 1`,
+      [String(referral.id)]
+    );
+    if (!archived) return referral;
+    return {
+      ...referral,
+      currency: referral.currency || archived.currency,
+      currency_review_status: referral.currency_review_status || archived.currency_review_status,
+      currency_review_notes: referral.currency_review_notes || archived.currency_review_notes,
+      bonus_amount_rwf: referral.bonus_amount_rwf ?? archived.bonus_amount_rwf,
+      legacy_history_archived: true,
+    };
+  } catch (err: any) {
+    // Older schemas still expose the original fields directly. If V24 removed them
+    // and no archive exists, stop payout decisions rather than silently assume USD.
+    if (
+      Object.prototype.hasOwnProperty.call(referral, 'currency_review_status') ||
+      Object.prototype.hasOwnProperty.call(referral, 'bonus_amount_rwf')
+    ) return referral;
+    throw Object.assign(
+      new Error('Referral historical currency-review archive is unavailable. Verify a pre-V24 backup before making payout decisions.'),
+      { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_UNAVAILABLE' }
+    );
+  }
+}
+
 export function assertReferralUsdDecisionAllowed(referral: any, reward: any): void {
   const normalized = normalizeHistoricalReferralRow({
     ...referral,
@@ -4283,13 +4319,14 @@ export function createReferralRouter(deps: {
             'SELECT * FROM referral_marketing_accounts WHERE id = ? FOR UPDATE',
             [MARKETING_ACCOUNT_ID]
           );
-          const referral = await trx.queryOne<any>(
+          let referral = await trx.queryOne<any>(
             'SELECT * FROM referrals WHERE id = ? FOR UPDATE',
             [referralId]
           );
           if (!referral) {
             throw Object.assign(new Error('Referral record not found.'), { statusCode: 404 });
           }
+          referral = await attachArchivedReferralHistory(trx, referral);
 
           const reward = await trx.queryOne<any>(
             'SELECT * FROM referral_rewards WHERE referral_id = ? FOR UPDATE',
