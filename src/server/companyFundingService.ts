@@ -969,7 +969,7 @@ export async function verifyCompanyFundReconciliation(fundId: string) {
        COALESCE(SUM(b.released_amount), 0) AS tasks_released
      FROM tasks t
      LEFT JOIN task_budgets b ON t.id = b.task_id
-     WHERE t.funding_source_id = ? AND COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY'`,
+     WHERE t.funding_source_id = ? AND COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY' AND COALESCE(t.is_demo, 0) = 0`,
     [fundId]
   );
 
@@ -1017,7 +1017,7 @@ async function getEnrichedFundById(fundId: string) {
             ur.email AS rejected_by_email,
             usp.email AS suspended_by_email,
             ucl.email AS closed_by_email,
-            (SELECT COUNT(*) FROM tasks t WHERE t.funding_source_id = cf.id) AS linked_tasks_count
+            (SELECT COUNT(*) FROM tasks t WHERE t.funding_source_id = cf.id AND COALESCE(t.is_demo, 0) = 0) AS linked_tasks_count
      FROM company_funds cf
      LEFT JOIN users uc ON cf.created_by = uc.id
      LEFT JOIN users us ON cf.submitted_by = us.id
@@ -1060,7 +1060,7 @@ export function createCompanyFundingRouter(deps: {
                ur.email AS rejected_by_email,
                usp.email AS suspended_by_email,
                ucl.email AS closed_by_email,
-               (SELECT COUNT(*) FROM tasks t WHERE t.funding_source_id = cf.id) AS linked_tasks_count
+               (SELECT COUNT(*) FROM tasks t WHERE t.funding_source_id = cf.id AND COALESCE(t.is_demo, 0) = 0) AS linked_tasks_count
         FROM company_funds cf
         LEFT JOIN users uc ON cf.created_by = uc.id
         LEFT JOIN users us ON cf.submitted_by = us.id
@@ -1232,7 +1232,7 @@ export function createCompanyFundingRouter(deps: {
                   b.total_allocated, b.reserved_amount, b.disbursed_amount, b.released_amount
            FROM tasks t
            LEFT JOIN task_budgets b ON t.id = b.task_id
-           WHERE t.funding_source_id = ? AND COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY'
+           WHERE t.funding_source_id = ? AND COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY' AND COALESCE(t.is_demo, 0) = 0
            ORDER BY t.created_at DESC`,
           [fundId]
         ),
