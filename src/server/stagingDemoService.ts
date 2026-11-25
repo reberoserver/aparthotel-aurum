@@ -1,5 +1,5 @@
 import express, { RequestHandler, Response } from 'express';
-import { db, IDatabaseExecutor } from './db.ts';
+import { db, IDatabaseExecutor, toSqlDateTime } from './db.ts';
 import { requirePermission } from './rbacService.ts';
 import { evaluateStagingDemoCompatibility } from './stagingCompatibility.ts';
 
@@ -56,6 +56,9 @@ export interface StagingFixturesReport {
     demoClientDepositsCount: number | null;
     demoClientFundingAccountsCount: number | null;
     demoReferralPurchaseCommissionsCount: number | null;
+    demoWalletWithdrawalRequestsCount: number | null;
+    demoWalletDepositRequestsCount: number | null;
+    demoPayoutItemsCount: number | null;
   };
 }
 
@@ -289,20 +292,84 @@ export async function loadStagingFixturesReport(
   const demoClientDepositsCount = demoClientDepositsRow ? Number(demoClientDepositsRow.cnt || 0) : null;
   const demoClientFundingAccountsCount = demoClientFundingAccountsRow ? Number(demoClientFundingAccountsRow.cnt || 0) : null;
   const demoReferralPurchaseCommissionsCount = demoReferralCommissionsRow ? Number(demoReferralCommissionsRow.cnt || 0) : null;
+  const withdrawalCols = columns.get('wallet_withdrawal_requests') || new Set<string>();
+  const demoWalletWithdrawalsRow = hasUsersTable && usersCols.has('is_demo') && withdrawalCols.has('user_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM wallet_withdrawal_requests wr
+         JOIN users u ON wr.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
+      )
+    : null;
+  const depositRequestCols = columns.get('wallet_deposit_requests') || new Set<string>();
+  const demoWalletDepositsRow = hasUsersTable && usersCols.has('is_demo') && depositRequestCols.has('user_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM wallet_deposit_requests dr
+         JOIN users u ON dr.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
+      )
+    : null;
+  const payoutItemCols = columns.get('payout_items') || new Set<string>();
+  const demoPayoutItemsRow = hasUsersTable && usersCols.has('is_demo') && payoutItemCols.has('user_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM payout_items pi
+         JOIN users u ON pi.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
+      )
+    : null;
+  const demoWalletWithdrawalRequestsCount = demoWalletWithdrawalsRow ? Number(demoWalletWithdrawalsRow.cnt || 0) : null;
+  const demoWalletDepositRequestsCount = demoWalletDepositsRow ? Number(demoWalletDepositsRow.cnt || 0) : null;
+  const demoPayoutItemsCount = demoPayoutItemsRow ? Number(demoPayoutItemsRow.cnt || 0) : null;
   const financialCounts = [
     demoWalletTransactionsCount,
     demoClientDepositsCount,
     demoClientFundingAccountsCount,
     demoReferralPurchaseCommissionsCount,
+    demoWalletWithdrawalRequestsCount,
+    demoWalletDepositRequestsCount,
+    demoPayoutItemsCount,
   ];
   const demoFinancialRecordsCount = financialCounts.every((value) => value !== null)
     ? financialCounts.reduce((sum, value) => sum + Number(value || 0), 0)
     : null;
 
-  // Do not infer marketplace leakage from fixture status alone. The public feed has
-  // additional eligibility/visibility rules; until those exact rules are shared here,
-  // report unknown rather than counting all published demo fixtures as leaked.
-  const leakedDemoTaskCount: number | null = null;
+  // Mirror the public /tasks base eligibility predicate, but select demo rows
+  // instead of excluding them. Request-specific filters (category/search/sort/page)
+  // are intentionally omitted because this count measures all otherwise eligible
+  // demo rows that would enter the public feed.
+  const nowSql = toSqlDateTime();
+  const leakedDemoTaskRow = hasTasksTable && hasTaskIsDemo && hasTaskCurrency &&
+      taskCols.has('funding_source_type') && taskCols.has('client_id') &&
+      taskCols.has('approval_status') && taskCols.has('funding_status') &&
+      taskCols.has('submission_deadline') && taskCols.has('expires_at') &&
+      externalClientCols.has('id') && externalClientCols.has('account_status') &&
+      externalClientCols.has('verification_status')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM tasks t
+         JOIN task_categories c ON t.category_id = c.id
+         LEFT JOIN company_funds cf ON t.funding_source_id = cf.id
+         LEFT JOIN external_clients ec ON t.client_id = ec.id
+         WHERE t.status IN ('PUBLISHED', 'IN_PROGRESS')
+           AND COALESCE(t.is_demo, 0) = 1
+           AND UPPER(COALESCE(t.currency, 'USD')) = 'USD'
+           AND (
+             COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY'
+             OR (
+               ec.account_status = 'ACTIVE'
+               AND ec.verification_status = 'VERIFIED'
+               AND t.approval_status = 'APPROVED'
+               AND t.funding_status IN ('RESERVED', 'PARTIALLY_SPENT')
+             )
+           )
+           AND (t.submission_deadline IS NULL OR t.submission_deadline > ?)
+           AND (t.expires_at IS NULL OR t.expires_at > ?)`,
+        [nowSql, nowSql]
+      )
+    : null;
+  const leakedDemoTaskCount = leakedDemoTaskRow ? Number(leakedDemoTaskRow.cnt || 0) : null;
 
   // Count demo-marked rows that otherwise qualify for the public verified directory.
   // This tests the leak condition rather than applying the exclusion being tested.
@@ -373,6 +440,9 @@ export async function loadStagingFixturesReport(
       demoClientDepositsCount,
       demoClientFundingAccountsCount,
       demoReferralPurchaseCommissionsCount,
+      demoWalletWithdrawalRequestsCount,
+      demoWalletDepositRequestsCount,
+      demoPayoutItemsCount,
     },
   };
 }
