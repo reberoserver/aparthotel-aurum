@@ -3338,6 +3338,15 @@ export function createReferralRouter(deps: {
 
       const safeReferrals = await Promise.all(
         referrals.map(async (r) => {
+          try {
+            r = await attachArchivedReferralHistory(db, r);
+          } catch {
+            r = {
+              ...r,
+              currency_review_status: 'REQUIRES_REVIEW',
+              currency_review_notes: 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.',
+            };
+          }
           const emailParts = String(r.referred_email || '').split('@');
           const maskedEmail =
             emailParts.length === 2
