@@ -387,14 +387,22 @@ async function attachArchivedReferralHistory(
       legacy_history_archived: Boolean(archived || archivedCampaign),
     };
   } catch {
-    // Older schemas still expose the original fields directly. If V24 removed them
-    // and no archive exists, stop payout decisions rather than silently assume USD.
+    // Only fall back to row fields when the archive table itself does not exist.
+    // An existing but uncertified archive must never be bypassed.
+    let archiveTableExists = false;
+    try {
+      await executor.queryOne<any>('SELECT source_id FROM referral_legacy_history_archive LIMIT 1');
+      archiveTableExists = true;
+    } catch {
+      archiveTableExists = false;
+    }
     if (
+      !archiveTableExists &&
       ['currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf']
         .every((field) => Object.prototype.hasOwnProperty.call(referral, field))
     ) return referral;
     throw Object.assign(
-      new Error('Referral historical currency-review archive is unavailable. Verify a pre-V24 backup before making payout decisions.'),
+      new Error('Referral historical currency-review archive is unavailable or incomplete. Verify a pre-V24 backup before making payout decisions.'),
       { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_UNAVAILABLE' }
     );
   }
