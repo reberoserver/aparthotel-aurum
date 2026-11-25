@@ -134,6 +134,10 @@ test('2. assertSafeStagingTarget & assertReadOnlySql enforce strict read-only st
   assert.throws(() => assertReadOnlySql('SELECT 1 /*!50000 ; DROP TABLE users */'), /executable comments/i);
   assert.throws(() => assertReadOnlySql("SELECT * FROM users INTO OUTFILE '/tmp/users.csv'"), /File-writing/i);
   assert.throws(() => assertReadOnlySql('SELECT * FROM wallets FOR SHARE'), /Row-locking/i);
+  assert.throws(() => assertReadOnlySql('SELECT id FROM users INTO local_user_id'), /SELECT INTO/i);
+  assert.throws(() => assertReadOnlySql('SELECT id FROM wallets FOR UPDATE NOWAIT'), /Row-locking/i);
+  assert.throws(() => assertReadOnlySql('SELECT id FROM wallets FOR UPDATE SKIP LOCKED'), /Row-locking/i);
+
   assert.throws(() => assertReadOnlySql('SELECT SLEEP(5)'), /Side-effect/i);
   assert.throws(() => assertReadOnlySql('SELECT @secret := 1'), /variables/i);
   assert.throws(() => assertReadOnlySql('EXPLAIN DELETE FROM users'), /EXPLAIN is allowed/i);
