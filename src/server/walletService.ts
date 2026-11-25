@@ -5211,7 +5211,8 @@ export function createWalletRouter(deps: {
                   SUM(CASE WHEN status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
            FROM client_deposits cd
            JOIN external_clients ec ON cd.client_id = ec.id
-           WHERE COALESCE(ec.is_demo, 0) = 0 AND COALESCE(cd.currency, 'USD') = 'USD'`
+           JOIN users client_user ON ec.user_id = client_user.id
+           WHERE COALESCE(client_user.is_demo, 0) = 0 AND COALESCE(cd.currency, 'USD') = 'USD'`
         ),
         db.queryOne<any>(
           `SELECT COALESCE(SUM(total_verified_deposits), 0) AS total_verified_deposits,
@@ -5221,7 +5222,8 @@ export function createWalletRouter(deps: {
                   COALESCE(SUM(refunded_funds), 0) AS refunded_funds
            FROM client_funding_accounts cfa
            JOIN external_clients ec ON cfa.client_id = ec.id
-           WHERE COALESCE(ec.is_demo, 0) = 0 AND COALESCE(cfa.currency, 'USD') = 'USD'`
+           JOIN users client_user ON ec.user_id = client_user.id
+           WHERE COALESCE(client_user.is_demo, 0) = 0 AND COALESCE(cfa.currency, 'USD') = 'USD'`
         ),
         db.queryAll<any>(
           `SELECT id, fund_reference, source_name, allocated_amount, remaining_amount, reserved_amount,
