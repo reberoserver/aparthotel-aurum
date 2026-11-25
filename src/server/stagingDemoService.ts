@@ -299,26 +299,20 @@ export async function loadStagingFixturesReport(
     ? financialCounts.reduce((sum, value) => sum + Number(value || 0), 0)
     : null;
 
-  // Match the actual public task feed predicate; report unknown if required schema is absent.
-  const leakedDemoTaskCount = hasTasksTable && hasTaskIsDemo
-    ? Number((await executor.queryOne<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM tasks
-         WHERE COALESCE(is_demo, 0) = 1
-           AND ${hasTaskIsDemoEnabled ? 'COALESCE(is_demo_enabled, 0) = 0 AND ' : ''}
-           status = 'PUBLISHED'`
-      ))?.cnt || 0)
-    : null;
+  // Do not infer marketplace leakage from fixture status alone. The public feed has
+  // additional eligibility/visibility rules; until those exact rules are shared here,
+  // report unknown rather than counting all published demo fixtures as leaked.
+  const leakedDemoTaskCount: number | null = null;
 
-  // Mirror the public directory's verified-public predicate, then explicitly count demo-marked rows.
+  // Count demo-marked rows that otherwise qualify for the public verified directory.
+  // This tests the leak condition rather than applying the exclusion being tested.
   const publicDirectoryLeakCount = hasDirectoryTable && dirCols.has('is_demo') &&
       dirCols.has('record_type') && dirCols.has('verification_status')
     ? Number((await executor.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM business_directory
-         WHERE COALESCE(is_demo, 0) = 0
-           AND record_type != 'DEMO_BUSINESS'
+         WHERE COALESCE(is_demo, 0) = 1
            AND verification_status = 'VERIFIED'
-           AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')
-           AND (COALESCE(is_demo, 0) = 1 OR record_type = 'DEMO_BUSINESS')`
+           AND record_type IN ('VERIFIED_PUBLIC_INSTITUTION', 'VERIFIED_PUBLIC_BUSINESS')`
       ))?.cnt || 0)
     : null;
 
@@ -355,7 +349,7 @@ export async function loadStagingFixturesReport(
   return {
     stagingOnly: true,
     readOnly: true,
-    isolatedFromLiveLedger: leakedDemoTaskCount === 0 && publicDirectoryLeakCount === 0 && demoFinancialRecordsCount === 0 ? true : (leakedDemoTaskCount === null || publicDirectoryLeakCount === null || demoFinancialRecordsCount === null ? null : false),
+    isolatedFromLiveLedger: leakedDemoTaskCount === 0 && publicDirectoryLeakCount === 0 && demoFinancialRecordsCount === 0 && demoAccountsBlockedFromFinancialOps === true ? true : (leakedDemoTaskCount === null || publicDirectoryLeakCount === null || demoFinancialRecordsCount === null || demoAccountsBlockedFromFinancialOps === null ? null : false),
     environment: compatibility.aurumEnv,
     database: compatibility.database,
     compatibilityReason: compatibility.reason,
