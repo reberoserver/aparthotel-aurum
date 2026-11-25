@@ -207,6 +207,16 @@ test('3. Historical referral compatibility preserves V22 & post-024 RWF/CDF with
     (err: any) => err?.statusCode === 409 && err?.code === 'CURRENCY_REVIEW_REQUIRED'
   );
 
+  // Archived legacy review markers must still block payouts even if a row's current currency label says USD.
+  assert.throws(
+    () =>
+      assertReferralUsdDecisionAllowed(
+        { id: 'ref-legacy-read-only', currency: 'USD', bonus_amount_usd_cents: 200, currency_review_status: 'LEGACY_READ_ONLY' },
+        { id: 'rew-legacy-read-only', currency: 'USD', amount: 200 }
+      ),
+    (err: any) => err?.statusCode === 409 && err?.code === 'CURRENCY_REVIEW_REQUIRED'
+  );
+
   // Case E: Non-USD referral blocked from USD approval/payout
   assert.throws(
     () =>
