@@ -337,6 +337,7 @@ export async function loadStagingFixturesReport(
     businessTotalCount,
     businessStatusCounts,
     demoUsersCount,
+    demoFinancialRecordsCount,
     taskListTruncated: demoTasksTotal > tasks.length,
     businessListTruncated: businessTotalCount > businesses.length,
     isolation: {
@@ -346,6 +347,9 @@ export async function loadStagingFixturesReport(
       demoTasksInRealFeedCount: leakedDemoTaskCount,
       demoBusinessesInPublicFeedCount: publicDirectoryLeakCount,
       demoWalletTransactionsCount,
+      demoClientDepositsCount,
+      demoClientFundingAccountsCount,
+      demoReferralPurchaseCommissionsCount,
     },
   };
 }
