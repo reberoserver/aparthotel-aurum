@@ -42,3 +42,9 @@ jobs:
 
       - name: Release gate tests
         run: npm run test:release-gate
+
+      - name: Staging compatibility tests (ephemeral CI database only)
+        run: npm run test:staging-compat
+
+      - name: Production build
+        run: npm run build
