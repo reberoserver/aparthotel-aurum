@@ -30,6 +30,7 @@ import {
 } from './referralService.ts';
 import { createWalletRouter, applyWalletTransactionInTrx } from './walletService.ts';
 import { createAnalyticsRouter } from './analyticsService.ts';
+import { createStagingFixturesRouter } from './stagingDemoService.ts';
 import {
   createCompanyFundingRouter,
   reserveCompanyTaskBudgetInTrx,
@@ -841,6 +842,12 @@ apiRouter.use(
   createCompanyFundingRouter({
     requireAuth,
     requireRole,
+  })
+);
+
+apiRouter.use(
+  createStagingFixturesRouter({
+    requireAuth,
   })
 );
 

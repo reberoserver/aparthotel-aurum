@@ -510,7 +510,8 @@ export async function seedInitialData() {
     return;
   }
 
-  console.log(`[AURUM-SEED] Bootstrapping initial empty database (Environment: ${isProduction ? 'PRODUCTION' : 'DEVELOPMENT'})...`);
+  const envLabel = getFailClosedSecurityFlags(process.env).aurumEnv.toUpperCase();
+  console.log(`[AURUM-SEED] Bootstrapping initial empty database (Environment: ${envLabel})...`);
 
   // 7. Initial Super Administrator Bootstrap (empty database only)
   const adminId = 'usr_admin_01';

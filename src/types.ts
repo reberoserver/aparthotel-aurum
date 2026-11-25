@@ -628,9 +628,13 @@ export interface ReferralRecord {
   qualifying_tasks_completed: number;
   currency?: string;
   bonus_amount_usd_cents?: number | null;
-  bonus_amount_rwf?: number;
+  bonus_amount_rwf?: number | null;
   currency_review_status?: string | null;
   currency_review_notes?: string | null;
+  is_legacy_non_usd?: boolean;
+  legacy_display_amount?: number | null;
+  legacy_display_currency?: string | null;
+  payout_eligible_usd?: boolean;
   is_suspicious: number;
   suspicion_reason?: string | null;
   qualified_at?: string | null;
@@ -644,6 +648,7 @@ export interface ReferralRecord {
   reward_id?: string | null;
   reward_status?: string | null;
   reward_amount?: number | null;
+  reward_currency?: string | null;
   milestone_summary?: {
     verifiedActive: boolean;
     depositConfirmed: boolean;
@@ -1942,4 +1947,50 @@ export interface AdminRbacAuditLog {
   ip_address?: string | null;
   user_agent?: string | null;
   created_at: string;
+}
+
+export interface StagingFixturesReport {
+  stagingOnly: true;
+  readOnly: true;
+  isolatedFromLiveLedger: true;
+  environment: string;
+  database: string;
+  compatibilityReason: string;
+  tasks: Array<{
+    id: string;
+    title: string;
+    category_id: string | null;
+    status: string;
+    approval_status: string | null;
+    reward_amount: number;
+    currency: string;
+    max_assignments: number;
+    current_assignments: number;
+    is_demo: number;
+    is_demo_enabled: number;
+    created_at: string | null;
+  }>;
+  taskTotalCount: number;
+  taskStatusCounts: Array<{ status: string; count: number }>;
+  businesses: Array<{
+    id: string;
+    business_name: string;
+    category_code: string | null;
+    record_type: string | null;
+    verification_status: string | null;
+    location_commune: string | null;
+    is_demo: number;
+    created_at: string | null;
+  }>;
+  businessTotalCount: number;
+  businessStatusCounts: Array<{ recordType: string; verificationStatus: string; count: number }>;
+  demoUsersCount: number;
+  isolation: {
+    realMarketplaceExcludesDemo: boolean;
+    publicDirectoryExcludesDemo: boolean;
+    demoAccountsBlockedFromFinancialOps: boolean;
+    demoTasksInRealFeedCount: number;
+    demoBusinessesInPublicFeedCount: number;
+    demoWalletTransactionsCount: number;
+  };
 }

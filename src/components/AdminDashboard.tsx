@@ -9,6 +9,7 @@ import {
   TaskSubmission,
   CompanyFundingAllocation,
   AdminModuleKey,
+  StagingFixturesReport,
 } from '../types.ts';
 import { api } from '../api.ts';
 import { AdminClientsTab } from './AdminClientsTab.tsx';
@@ -149,6 +150,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onRefresh 
   const [disputes, setDisputes] = useState<Dispute[]>([]);
   const [categories, setCategories] = useState<TaskCategory[]>([]);
   const [testResults, setTestResults] = useState<any>(null);
+  const [stagingFixtures, setStagingFixtures] = useState<StagingFixturesReport | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
@@ -243,7 +245,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onRefresh 
   const loadAdminData = async () => {
     setLoading(true);
     try {
-      const [oRes, rRes, bRes, mRes, aRes, fRes, dRes, cRes, ctRes, cfRes] = await Promise.all([
+      const [oRes, rRes, bRes, mRes, aRes, fRes, dRes, cRes, ctRes, cfRes, sysFeat] = await Promise.all([
         canLoadOverview ? api.getAdminOverview().catch(() => null) : Promise.resolve(null),
         canLoadReviews ? api.getPendingReviews().catch(() => ({ pending: [] })) : Promise.resolve({ pending: [] }),
         canLoadPayouts ? api.getPayoutBatches().catch(() => ({ batches: [] })) : Promise.resolve({ batches: [] }),
@@ -260,9 +262,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onRefresh 
         canLoadCompanyFunds
           ? api.getAdminCompanyFunds().catch(() => ({ allocations: [], summary: null } as any))
           : Promise.resolve({ allocations: [], summary: null }),
+        canLoadOverview ? api.getSystemFeatures().catch(() => null) : Promise.resolve(null),
       ]);
 
       setOverview(oRes);
+      if (canLoadOverview && (sysFeat as any)?.isStaging === true) {
+        const fixturesRes = await api.getAdminStagingFixtures().catch(() => null);
+        setStagingFixtures(fixturesRes);
+      } else {
+        setStagingFixtures(null);
+      }
       setPendingReviews(rRes.pending || []);
       setPayoutBatches(bRes.batches || []);
       setMembers(mRes.members || []);
@@ -909,6 +918,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onRefresh 
                             </div>
                           </div>
                         </div>
+                      </div>
+                    )}
+
+                    {stagingFixtures && (
+                      <div className="p-6 rounded-2xl bg-[#101827] border border-sky-500/30 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                          <div>
+                            <h3 className="text-sm font-bold text-white font-display flex items-center gap-2">
+                              <Database className="w-4 h-4 text-sky-400" />
+                              <span>{t('admin.stagingFixtures.title')}</span>
+                            </h3>
+                            <p className="text-xs text-slate-400 mt-0.5">{t('admin.stagingFixtures.subtitle')}</p>
+                          </div>
+                          <span className="self-start text-[10px] font-mono font-bold px-2.5 py-1 rounded bg-sky-950/60 text-sky-300 border border-sky-700/60">
+                            {t('admin.stagingFixtures.badge')}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
+                          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-slate-200">
+                            {t('admin.stagingFixtures.tasksCount', { count: stagingFixtures.taskTotalCount })}
+                          </div>
+                          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-slate-200">
+                            {t('admin.stagingFixtures.businessesCount', { count: stagingFixtures.businessTotalCount })}
+                          </div>
+                          <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-700/40 text-emerald-300">
+                            {t('admin.stagingFixtures.isolationOk')}
+                          </div>
+                        </div>
+
+                        {(stagingFixtures.tasks.length > 0 || stagingFixtures.businesses.length > 0) && (
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                            <div className="p-3 rounded-xl bg-slate-900/50 border border-slate-800/80 space-y-1.5">
+                              {stagingFixtures.tasks.slice(0, 5).map((taskItem) => (
+                                <div key={taskItem.id} className="flex items-center justify-between gap-2 text-slate-300">
+                                  <span className="truncate">{taskItem.title}</span>
+                                  <span className="font-mono text-[10px] text-amber-300 shrink-0">
+                                    {tStatus(taskItem.status)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                            <div className="p-3 rounded-xl bg-slate-900/50 border border-slate-800/80 space-y-1.5">
+                              {stagingFixtures.businesses.slice(0, 5).map((bizItem) => (
+                                <div key={bizItem.id} className="flex items-center justify-between gap-2 text-slate-300">
+                                  <span className="truncate">{bizItem.business_name}</span>
+                                  <span className="font-mono text-[10px] text-sky-300 shrink-0">
+                                    {tStatus(bizItem.verification_status || bizItem.record_type || 'VERIFIED')}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

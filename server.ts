@@ -12,6 +12,7 @@ import {
   resolveAllowedHosts,
   type ValidatedRuntimeConfig,
 } from './src/server/runtimeConfig.ts';
+import { runLiveMysqlReadOnlyStagingInspection } from './src/server/stagingInspector.ts';
 
 function resolveAppPath(...segments: string[]): string {
   const candidates = [
@@ -38,16 +39,22 @@ if (fs.existsSync(envPath)) {
   dotenv.config();
 }
 
-type MigrationCliAction = 'status' | 'dry-run' | 'apply';
+type MigrationCliAction = 'status' | 'dry-run' | 'apply' | 'inspect-staging';
 
 function resolveMigrationCliAction(): MigrationCliAction | null {
   const args = new Set(process.argv.slice(2));
+  if (args.has('--inspect-staging')) return 'inspect-staging';
   if (args.has('--migrate-status')) return 'status';
   if (args.has('--migrate-dry-run')) return 'dry-run';
   if (args.has('--migrate')) return 'apply';
 
   const envAction = (process.env.AURUM_MIGRATE_ACTION || '').trim().toLowerCase();
-  if (envAction === 'status' || envAction === 'dry-run' || envAction === 'apply') {
+  if (
+    envAction === 'status' ||
+    envAction === 'dry-run' ||
+    envAction === 'apply' ||
+    envAction === 'inspect-staging'
+  ) {
     return envAction;
   }
   return null;
@@ -57,6 +64,27 @@ async function runControlledMigrationCli(
   action: MigrationCliAction,
   runtimeConfig: ValidatedRuntimeConfig
 ): Promise<void> {
+  if (action === 'inspect-staging') {
+    try {
+      const report = await runLiveMysqlReadOnlyStagingInspection(process.env, process.cwd());
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    } catch (err: any) {
+      console.error(
+        JSON.stringify(
+          {
+            success: false,
+            mode: 'inspect-staging',
+            error: err?.message || String(err),
+          },
+          null,
+          2
+        )
+      );
+      process.exit(1);
+    }
+  }
+
   if (runtimeConfig.databaseDriver !== 'mysql') {
     console.error(
       JSON.stringify(

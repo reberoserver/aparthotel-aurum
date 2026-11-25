@@ -685,6 +685,7 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                     {(() => {
                       const rowCurr = String(r.currency || '').trim().toUpperCase();
                       const revStatus = String(r.currency_review_status || '').trim().toUpperCase();
+                      const legacyAmt = Number(r.legacy_display_amount ?? r.bonus_amount_rwf ?? r.reward_amount ?? 0);
                       const isReviewReq =
                         !rowCurr ||
                         ['UNKNOWN', 'REQUIRES_REVIEW'].includes(rowCurr) ||
@@ -695,16 +696,16 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                             <span className="inline-block px-2 py-0.5 rounded border border-amber-500/40 bg-amber-950/40 text-[10px] font-semibold text-amber-300">
                               {t('adminReferrals.reviewRequiredCurrency', { currency: tStatus(revStatus === 'CONFLICT_REQUIRES_REVIEW' ? 'CONFLICT_REQUIRES_REVIEW' : rowCurr || 'UNKNOWN') })}
                             </span>
-                            {Number(r.bonus_amount_rwf || 0) > 0 && (
+                            {legacyAmt > 0 && (
                               <div className="text-[10px] text-slate-400">
-                                {t('adminReferrals.unclassifiedLegacyAmt', { amount: Number(r.bonus_amount_rwf).toLocaleString() })}
+                                {t('adminReferrals.unclassifiedLegacyAmt', { amount: legacyAmt.toLocaleString() })}
                               </div>
                             )}
                           </div>
                         );
                       }
                       if (rowCurr === 'RWF' || rowCurr === 'CDF') {
-                        return <div className="text-amber-300 font-bold">{formatMoney(Number(r.bonus_amount_rwf || 0), rowCurr)}</div>;
+                        return <div className="text-amber-300 font-bold">{formatMoney(legacyAmt, rowCurr)}</div>;
                       }
                       return (
                         <div className="text-amber-300 font-bold">
@@ -791,6 +792,8 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                       )}
                       {['PENDING_ADMIN_REVIEW', 'PENDING_BUDGET', 'QUALIFYING_TASK_COMPLETED'].includes(r.status) &&
                         Number(r.is_suspicious) === 0 &&
+                        !r.is_legacy_non_usd &&
+                        r.payout_eligible_usd !== false &&
                         String(r.currency || '').trim().toUpperCase() === 'USD' &&
                         !['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW'].includes(String(r.currency_review_status || '').trim().toUpperCase()) && (
                           <button
@@ -808,6 +811,8 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                           </button>
                         )}
                       {r.status === 'APPROVED' &&
+                        !r.is_legacy_non_usd &&
+                        r.payout_eligible_usd !== false &&
                         String(r.currency || '').trim().toUpperCase() === 'USD' &&
                         !['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW'].includes(String(r.currency_review_status || '').trim().toUpperCase()) && (
                           <button
@@ -1152,6 +1157,80 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
         </div>
       </div>
 
+      {/* Preserved Historical Legacy Campaigns & Currency Evidence (Read-Only) */}
+      {((data?.legacyCampaigns && data.legacyCampaigns.length > 0) ||
+        (data?.legacyMarketingAccounts && data.legacyMarketingAccounts.length > 0)) && (
+        <div className="p-6 rounded-2xl bg-[#101827] border border-amber-500/30 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-white font-display flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400" />
+                <span>{t('adminReferrals.legacyCampaignsTitle')}</span>
+              </h3>
+              <p className="text-[11px] text-slate-400">{t('adminReferrals.legacyCampaignsSub')}</p>
+            </div>
+            <span className="self-start px-2.5 py-1 rounded border border-amber-500/40 bg-amber-950/40 text-[10px] font-mono font-bold text-amber-300">
+              {t('adminReferrals.legacyReadOnlyBadge')}
+            </span>
+          </div>
+
+          {data?.legacyCampaigns && data.legacyCampaigns.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs font-mono">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400 text-[11px] font-sans">
+                    <th className="py-2 pr-3">ID</th>
+                    <th className="py-2 pr-3">Currency</th>
+                    <th className="py-2 pr-3">Bonus</th>
+                    <th className="py-2 pr-3">Review Status</th>
+                    <th className="py-2">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {data.legacyCampaigns.map((lc: any) => {
+                    const lcCur = String(lc.currency || 'UNKNOWN').toUpperCase();
+                    const lcBonus =
+                      lcCur === 'USD'
+                        ? formatMoney(Number(lc.bonusAmountUsdCents ?? 0), 'USD')
+                        : lc.bonusAmountRwf !== null && lc.bonusAmountRwf !== undefined
+                        ? `${Number(lc.bonusAmountRwf).toLocaleString()} ${lcCur}`
+                        : '-';
+                    return (
+                      <tr key={lc.id}>
+                        <td className="py-2 pr-3 text-slate-200">{lc.id}</td>
+                        <td className="py-2 pr-3 text-amber-300 font-semibold">{lcCur}</td>
+                        <td className="py-2 pr-3 text-slate-200 tabular-nums">{lcBonus}</td>
+                        <td className="py-2 pr-3 text-slate-300">{lc.currencyReviewStatus || '-'}</td>
+                        <td className="py-2 font-sans text-slate-400">{lc.currencyReviewNotes || lc.title || '-'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {data?.legacyMarketingAccounts && data.legacyMarketingAccounts.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              {data.legacyMarketingAccounts.map((lma: any) => (
+                <div
+                  key={lma.id}
+                  className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-xs font-mono flex items-center justify-between"
+                >
+                  <div>
+                    <div className="text-slate-200 font-semibold">{lma.id}</div>
+                    <div className="text-[11px] text-slate-400">{String(lma.currency || 'LEGACY').toUpperCase()}</div>
+                  </div>
+                  <div className="text-right text-amber-300 tabular-nums">
+                    {Number(lma.total_allocated_rwf || 0).toLocaleString()} {String(lma.currency || 'RWF').toUpperCase()}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Inline Decision Confirmation Dialog */}
       {decisionTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
@@ -1183,6 +1262,12 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                     {(() => {
                       const dCurr = String(decisionTarget.referral.currency || '').trim().toUpperCase();
                       const dRev = String(decisionTarget.referral.currency_review_status || '').trim().toUpperCase();
+                      const dLegacyAmt = Number(
+                        decisionTarget.referral.legacy_display_amount ??
+                          decisionTarget.referral.bonus_amount_rwf ??
+                          decisionTarget.referral.reward_amount ??
+                          0
+                      );
                       if (
                         !dCurr ||
                         ['UNKNOWN', 'REQUIRES_REVIEW'].includes(dCurr) ||
@@ -1193,7 +1278,7 @@ export const AdminReferralsTab: React.FC<AdminReferralsTabProps> = ({ onBanner }
                         });
                       }
                       if (dCurr === 'RWF' || dCurr === 'CDF') {
-                        return formatMoney(Number(decisionTarget.referral.bonus_amount_rwf || 0), dCurr);
+                        return formatMoney(dLegacyAmt, dCurr);
                       }
                       return formatMoney(Number(decisionTarget.referral.bonus_amount_usd_cents ?? 0), dCurr || campaignCurrency);
                     })()}

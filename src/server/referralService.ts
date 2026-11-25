@@ -204,6 +204,209 @@ function parseSqlDateMs(val: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export interface ReferralSchemaCapabilities {
+  hasLegacyReferralColumns: boolean;
+  hasLegacyCampaignColumns: boolean;
+}
+
+export async function getReferralSchemaCapabilities(
+  executor: IDatabaseExecutor = db
+): Promise<ReferralSchemaCapabilities> {
+  try {
+    const readCols = async (tableName: string): Promise<Set<string>> => {
+      if (db.engine === 'mysql') {
+        const rows = await executor.queryAll<{ column_name?: string; COLUMN_NAME?: string }>(
+          `SELECT COLUMN_NAME AS column_name
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+          [tableName]
+        );
+        return new Set(
+          rows.map((r) => String(r.column_name || r.COLUMN_NAME || '').toLowerCase()).filter(Boolean)
+        );
+      }
+      const rows = await executor.queryAll<{ name: string }>(`PRAGMA table_info(${tableName})`);
+      return new Set(rows.map((r) => String(r.name || '').toLowerCase()).filter(Boolean));
+    };
+
+    const [refCols, campCols] = await Promise.all([
+      readCols('referrals'),
+      readCols('referral_campaigns'),
+    ]);
+
+    return {
+      hasLegacyReferralColumns:
+        refCols.has('bonus_amount_rwf') && refCols.has('currency_review_status'),
+      hasLegacyCampaignColumns:
+        campCols.has('bonus_amount_rwf') &&
+        campCols.has('min_qualifying_task_reward_rwf') &&
+        campCols.has('currency_review_status'),
+    };
+  } catch {
+    return {
+      hasLegacyReferralColumns: false,
+      hasLegacyCampaignColumns: false,
+    };
+  }
+}
+
+export function normalizeHistoricalReferralRow<T extends Record<string, any>>(row: T): T & {
+  currency: string;
+  currency_review_status: string | null;
+  currency_review_notes: string | null;
+  bonus_amount_rwf: number | null;
+  is_legacy_non_usd: boolean;
+  legacy_display_amount: number | null;
+  legacy_display_currency: string | null;
+  payout_eligible_usd: boolean;
+} {
+  const rowCurr = String(row.currency || '').trim().toUpperCase();
+  const rewardCurr = String(row.reward_currency || '').trim().toUpperCase();
+  const effectiveCurrency = rowCurr || rewardCurr || 'UNKNOWN';
+  const dbReviewStatus = String(row.currency_review_status || '').trim().toUpperCase();
+  const dbReviewNotes = row.currency_review_notes ? String(row.currency_review_notes) : null;
+
+  const explicitRwfRaw =
+    row.bonus_amount_rwf !== undefined && row.bonus_amount_rwf !== null
+      ? Number(row.bonus_amount_rwf)
+      : null;
+  const rewardAmtRaw =
+    row.reward_amount !== undefined && row.reward_amount !== null
+      ? Number(row.reward_amount)
+      : null;
+  const usdCentsRaw =
+    row.bonus_amount_usd_cents !== undefined && row.bonus_amount_usd_cents !== null
+      ? Number(row.bonus_amount_usd_cents)
+      : null;
+
+  const isLegacyCurrency = ['RWF', 'CDF'].includes(effectiveCurrency);
+  const isAmbiguousCurrency =
+    !effectiveCurrency || ['UNKNOWN', 'REQUIRES_REVIEW'].includes(effectiveCurrency);
+  const currencyConflict =
+    Boolean(rowCurr && rewardCurr && rowCurr !== rewardCurr);
+
+  let derivedReviewStatus: string | null = dbReviewStatus || null;
+  if (!derivedReviewStatus) {
+    if (currencyConflict) {
+      derivedReviewStatus = 'CONFLICT_REQUIRES_REVIEW';
+    } else if (isAmbiguousCurrency) {
+      derivedReviewStatus = 'REQUIRES_REVIEW';
+    } else if (isLegacyCurrency) {
+      derivedReviewStatus = 'LEGACY_READ_ONLY';
+    }
+  }
+
+  let legacyDisplayAmount: number | null = null;
+  let legacyDisplayCurrency: string | null = null;
+
+  if (isLegacyCurrency) {
+    legacyDisplayCurrency = effectiveCurrency;
+    if (explicitRwfRaw !== null && Number.isFinite(explicitRwfRaw) && explicitRwfRaw > 0) {
+      legacyDisplayAmount = explicitRwfRaw;
+    } else if (
+      rewardAmtRaw !== null &&
+      Number.isFinite(rewardAmtRaw) &&
+      rewardAmtRaw > 0 &&
+      (!rewardCurr || rewardCurr === effectiveCurrency)
+    ) {
+      legacyDisplayAmount = rewardAmtRaw;
+    } else if (explicitRwfRaw !== null && Number.isFinite(explicitRwfRaw)) {
+      legacyDisplayAmount = explicitRwfRaw;
+    }
+  } else if (isAmbiguousCurrency) {
+    legacyDisplayCurrency = effectiveCurrency || 'UNKNOWN';
+    if (explicitRwfRaw !== null && Number.isFinite(explicitRwfRaw) && explicitRwfRaw > 0) {
+      legacyDisplayAmount = explicitRwfRaw;
+    } else if (rewardAmtRaw !== null && Number.isFinite(rewardAmtRaw) && rewardAmtRaw > 0) {
+      legacyDisplayAmount = rewardAmtRaw;
+    }
+  }
+
+  const isLegacyNonUsd = isLegacyCurrency || isAmbiguousCurrency || currencyConflict;
+  const payoutEligibleUsd =
+    effectiveCurrency === 'USD' &&
+    (!rewardCurr || rewardCurr === 'USD') &&
+    !['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW', 'LEGACY_READ_ONLY'].includes(
+      derivedReviewStatus || ''
+    ) &&
+    Number(usdCentsRaw ?? 0) > 0;
+
+  return {
+    ...row,
+    currency: effectiveCurrency,
+    currency_review_status: derivedReviewStatus,
+    currency_review_notes: dbReviewNotes,
+    bonus_amount_rwf: explicitRwfRaw,
+    is_legacy_non_usd: isLegacyNonUsd,
+    legacy_display_amount: legacyDisplayAmount,
+    legacy_display_currency: legacyDisplayCurrency,
+    payout_eligible_usd: payoutEligibleUsd,
+  };
+}
+
+export function assertReferralUsdDecisionAllowed(referral: any, reward: any): void {
+  const normalized = normalizeHistoricalReferralRow({
+    ...referral,
+    reward_currency: reward?.currency,
+    reward_amount: reward?.amount,
+  });
+
+  if (
+    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW'].includes(
+      String(normalized.currency_review_status || '').toUpperCase()
+    )
+  ) {
+    throw Object.assign(
+      new Error(
+        `Referral '${referral?.id || 'unknown'}' is flagged '${normalized.currency_review_status}' and must undergo manual currency review before USD approval or payout.`
+      ),
+      { statusCode: 409, code: 'CURRENCY_REVIEW_REQUIRED' }
+    );
+  }
+
+  const refCurrency = String(referral?.currency || '').trim().toUpperCase();
+  if (refCurrency !== 'USD') {
+    throw Object.assign(
+      new Error(
+        `Referral '${referral?.id || 'unknown'}' is denominated in historical/non-USD currency '${refCurrency || 'UNSET'}' and is preserved read-only.`
+      ),
+      { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
+    );
+  }
+
+  const rewardCurrency = String(reward?.currency || '').trim().toUpperCase();
+  if (!isOperationalCurrency(rewardCurrency)) {
+    throw Object.assign(
+      new Error(
+        `Referral reward '${reward?.id || 'unknown'}' is denominated in historical currency '${rewardCurrency || 'UNKNOWN'}'. AURUM only supports USD referral rewards.`
+      ),
+      { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
+    );
+  }
+
+  const rewardAmount = Number(reward?.amount ?? 0);
+  const referralUsdCents =
+    referral?.bonus_amount_usd_cents !== undefined && referral?.bonus_amount_usd_cents !== null
+      ? Number(referral.bonus_amount_usd_cents)
+      : null;
+
+  if (!Number.isSafeInteger(rewardAmount) || rewardAmount <= 0) {
+    throw Object.assign(
+      new Error(`Referral reward '${reward?.id || 'unknown'}' does not have a valid positive USD cent amount.`),
+      { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
+    );
+  }
+
+  if (referralUsdCents !== null && referralUsdCents > 0 && referralUsdCents !== rewardAmount) {
+    throw Object.assign(
+      new Error(
+        `Referral '${referral?.id || 'unknown'}' USD bonus (${referralUsdCents} cents) disagrees with reward record (${rewardAmount} cents); manual reconciliation required.`
+      ),
+      { statusCode: 409, code: 'CURRENCY_REVIEW_REQUIRED' }
+    );
+  }
+}
+
 // ----------------------------------------------------------------------------
 // ELIGIBILITY & REFERRAL PROFILE SYNC
 // ----------------------------------------------------------------------------
@@ -3050,11 +3253,9 @@ export function createReferralRouter(deps: {
       const campaign = await db.queryOne<any>('SELECT * FROM referral_campaigns WHERE id = ?', [DEFAULT_CAMPAIGN_ID]);
 
       const referrals = await db.queryAll<any>(
-        `SELECT r.id, r.referral_code_used, r.referred_type, r.referred_client_id, r.status,
-                r.qualifying_tasks_completed, r.currency, r.bonus_amount_usd_cents,
-                r.is_suspicious, r.suspicion_reason,
-                r.qualified_at, r.reviewed_at, r.paid_at, r.payout_reference,
-                r.payment_method, r.payment_date, r.created_at,
+        `SELECT r.*,
+                rw.amount AS reward_amount,
+                rw.currency AS reward_currency,
                 u.email AS referred_email,
                 p.first_name AS referred_first_name,
                 ec.business_name AS referred_business_name,
@@ -3065,6 +3266,7 @@ export function createReferralRouter(deps: {
          JOIN users u ON r.referred_user_id = u.id
          LEFT JOIN user_profiles p ON u.id = p.user_id
          LEFT JOIN external_clients ec ON r.referred_client_id = ec.id
+         LEFT JOIN referral_rewards rw ON r.id = rw.referral_id
          WHERE r.referrer_user_id = ?
          ORDER BY r.created_at DESC`,
         [req.user.id]
@@ -3107,14 +3309,14 @@ export function createReferralRouter(deps: {
             };
           }
 
-          return {
+          return normalizeHistoricalReferralRow({
             ...r,
             workflow_stage: mapReferralWorkflowStage(r.status, r.is_suspicious),
             referred_email_masked: maskedEmail,
             referred_email: undefined,
             referred_display_name: displayName,
             milestone_summary: milestoneSummary,
-          };
+          });
         })
       );
 
@@ -3303,7 +3505,11 @@ export function createReferralRouter(deps: {
         const lang = resolveRequestLang(req);
         const statusFilter = sanitizeText(req.query.status, 40).toUpperCase();
         const referredTypeFilter = sanitizeText(req.query.referredType, 20).toUpperCase();
-        const rawCampaign = await db.queryOne<any>('SELECT * FROM referral_campaigns WHERE id = ?', [DEFAULT_CAMPAIGN_ID]);
+        const [schemaCompatibility, rawCampaign, legacyCampaignsRaw] = await Promise.all([
+          getReferralSchemaCapabilities(db),
+          db.queryOne<any>('SELECT * FROM referral_campaigns WHERE id = ?', [DEFAULT_CAMPAIGN_ID]),
+          db.queryAll<any>('SELECT * FROM referral_campaigns WHERE id != ? ORDER BY id ASC', [DEFAULT_CAMPAIGN_ID]),
+        ]);
         const campaign = rawCampaign
           ? {
               ...localizeCampaignRow(rawCampaign, lang),
@@ -3312,6 +3518,25 @@ export function createReferralRouter(deps: {
               minQualifyingTaskRewardUsdCents: Number(rawCampaign.min_qualifying_task_reward_usd_cents ?? 0),
             }
           : null;
+        const legacyCampaigns = legacyCampaignsRaw.map((lc) => ({
+          ...localizeCampaignRow(lc, lang),
+          currency: String(lc.currency || 'UNKNOWN').trim().toUpperCase(),
+          bonusAmountUsdCents:
+            lc.bonus_amount_usd_cents !== undefined && lc.bonus_amount_usd_cents !== null
+              ? Number(lc.bonus_amount_usd_cents)
+              : null,
+          bonusAmountRwf:
+            lc.bonus_amount_rwf !== undefined && lc.bonus_amount_rwf !== null
+              ? Number(lc.bonus_amount_rwf)
+              : null,
+          minQualifyingTaskRewardRwf:
+            lc.min_qualifying_task_reward_rwf !== undefined && lc.min_qualifying_task_reward_rwf !== null
+              ? Number(lc.min_qualifying_task_reward_rwf)
+              : null,
+          currencyReviewStatus: lc.currency_review_status ? String(lc.currency_review_status) : null,
+          currencyReviewNotes: lc.currency_review_notes ? String(lc.currency_review_notes) : null,
+          isActive: Number(lc.is_active) === 1,
+        }));
         const marketingAccount = await db.queryOne<any>(
           'SELECT * FROM referral_marketing_accounts WHERE id = ?',
           [MARKETING_ACCOUNT_ID]
@@ -3352,6 +3577,7 @@ export function createReferralRouter(deps: {
                  rw.id AS reward_id,
                  rw.status AS reward_status,
                  rw.amount AS reward_amount,
+                 rw.currency AS reward_currency,
                  rw.payout_reference AS reward_payout_reference,
                  rw.payment_method AS reward_payment_method,
                  rw.payment_date AS reward_payment_date,
@@ -3417,7 +3643,7 @@ export function createReferralRouter(deps: {
                   [r.referred_client_id]
                 ),
               ]);
-              return {
+              return normalizeHistoricalReferralRow({
                 ...r,
                 workflow_stage: workflowStage,
                 client_journey: {
@@ -3438,7 +3664,7 @@ export function createReferralRouter(deps: {
                   tasksRejectedCount: Number(taskStats?.rejected_cnt || 0),
                   rewardEligible: ['ELIGIBLE', 'APPROVED_FOR_PAYMENT', 'PAID'].includes(workflowStage),
                 },
-              };
+              });
             }
 
             const memStats = await db.queryOne<any>(
@@ -3450,7 +3676,7 @@ export function createReferralRouter(deps: {
                WHERE user_id = ?`,
               [r.referred_user_id]
             );
-            return {
+            return normalizeHistoricalReferralRow({
               ...r,
               workflow_stage: workflowStage,
               member_journey: {
@@ -3460,7 +3686,7 @@ export function createReferralRouter(deps: {
                 rejectedTasksCount: Number(memStats?.rejected_cnt || 0),
                 rewardEligible: ['ELIGIBLE', 'APPROVED_FOR_PAYMENT', 'PAID'].includes(workflowStage),
               },
-            };
+            });
           })
         );
 
@@ -3579,6 +3805,8 @@ export function createReferralRouter(deps: {
         res.json({
           operationalCurrency: MARKET_CONFIG.primaryCurrency,
           campaign,
+          legacyCampaigns,
+          schemaCompatibility,
           marketingAccount,
           legacyMarketingAccounts,
           reconciliation,
@@ -4215,13 +4443,6 @@ export function createReferralRouter(deps: {
                 { statusCode: 409 }
               );
             }
-            const refCurrency = String(referral.currency || '').trim().toUpperCase();
-            if (refCurrency !== 'USD') {
-              throw Object.assign(
-                new Error(`Referral '${referral.id}' must use USD; found '${refCurrency || 'UNSET'}'.`),
-                { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
-              );
-            }
             if (!['PENDING_ADMIN_REVIEW', 'PENDING_BUDGET', 'QUALIFYING_TASK_COMPLETED'].includes(referral.status) || !reward) {
               throw Object.assign(
                 new Error(`Referral in '${referral.status}' status is not eligible for bonus approval. Completing the qualifying milestone is required.`),
@@ -4233,15 +4454,7 @@ export function createReferralRouter(deps: {
                 statusCode: 409,
               });
             }
-            const rewardCurrency = String(reward.currency || '').trim().toUpperCase();
-            if (!isOperationalCurrency(rewardCurrency)) {
-              throw Object.assign(
-                new Error(
-                  `Referral reward '${reward.id}' is denominated in historical currency ${rewardCurrency || 'UNKNOWN'}. AURUM only supports USD referral rewards.`
-                ),
-                { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
-              );
-            }
+            assertReferralUsdDecisionAllowed(referral, reward);
 
             // Re-verify genuine qualifying milestone depending on referred account type
             if (referral.referred_type === 'CLIENT') {
@@ -4384,22 +4597,7 @@ export function createReferralRouter(deps: {
                 { statusCode: 409 }
               );
             }
-            const refCurrency = String(referral.currency || '').trim().toUpperCase();
-            if (refCurrency !== 'USD') {
-              throw Object.assign(
-                new Error(`Referral '${referral.id}' must use USD; found '${refCurrency || 'UNSET'}'.`),
-                { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
-              );
-            }
-            const rewardCurrency = String(reward.currency || '').trim().toUpperCase();
-            if (!isOperationalCurrency(rewardCurrency)) {
-              throw Object.assign(
-                new Error(
-                  `Referral reward '${reward.id}' is denominated in historical currency ${rewardCurrency || 'UNKNOWN'}. AURUM only supports USD referral reward payments.`
-                ),
-                { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
-              );
-            }
+            assertReferralUsdDecisionAllowed(referral, reward);
 
             // Enforce globally unique manual payout reference across both referral tables
             const dupRewardRef = await trx.queryOne<any>(

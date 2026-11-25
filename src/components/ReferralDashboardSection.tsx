@@ -408,7 +408,7 @@ export const ReferralDashboardSection: React.FC<ReferralDashboardSectionProps> =
                       }
                       const rawAmt =
                         rowCurrency === 'RWF' || rowCurrency === 'CDF'
-                          ? Number(r.bonus_amount_rwf || 0)
+                          ? Number(r.legacy_display_amount ?? r.bonus_amount_rwf ?? r.reward_amount ?? 0)
                           : Number(r.bonus_amount_usd_cents ?? 0);
                       return rawAmt > 0 ? formatMoney(rawAmt, rowCurrency) : '—';
                     })()}

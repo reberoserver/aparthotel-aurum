@@ -45,21 +45,21 @@ export const Navbar: React.FC<NavbarProps> = ({
   const isClient = Boolean(user?.roles.includes('ROLE_CLIENT') && !isAdminOrReviewer);
 
   return (
-    <header className="sticky top-0 z-50 bg-[#0c121e]/95 backdrop-blur-md border-b border-slate-800/80 px-6 lg:px-12 py-3.5 transition-colors">
-      <div className="max-w-7xl mx-auto flex items-center justify-between gap-6">
+    <header className="sticky top-0 z-50 bg-[#0c121e]/95 backdrop-blur-md border-b border-slate-800/80 px-3 sm:px-6 lg:px-12 py-3 sm:py-3.5 transition-colors">
+      <div className="max-w-7xl mx-auto flex items-center justify-between gap-2 sm:gap-6">
         {/* ZONE 1: Brand Wordmark */}
         <button
           onClick={() => onNavigate('LANDING')}
-          className="text-left group flex items-center gap-3 cursor-pointer select-none shrink-0"
+          className="text-left group flex items-center gap-2 sm:gap-3 cursor-pointer select-none shrink-0"
         >
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#e7c985] to-[#b89345] flex items-center justify-center font-bold text-[#0c121e] text-base shadow-sm group-hover:scale-105 transition-transform">
             A
           </div>
           <div className="flex flex-col">
-            <span className="text-xl font-bold tracking-tight text-white font-display leading-none whitespace-nowrap">
+            <span className="text-lg sm:text-xl font-bold tracking-tight text-white font-display leading-none whitespace-nowrap">
               AURUM
             </span>
-            <span className="text-[10px] font-medium text-amber-400/90 tracking-wide whitespace-nowrap mt-0.5">
+            <span className="hidden sm:block text-[10px] font-medium text-amber-400/90 tracking-wide whitespace-nowrap mt-0.5">
               {t('nav.marketBadge')}
             </span>
           </div>
@@ -215,16 +215,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             </div>
           ) : (
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 sm:gap-3">
               <button
                 onClick={() => onOpenAuth('LOGIN')}
-                className="text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                className="text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0 px-1.5"
               >
                 {t('nav.login')}
               </button>
               <button
                 onClick={() => onOpenAuth('REGISTER')}
-                className="px-4 py-2 text-xs font-semibold text-amber-950 bg-gradient-to-r from-[#e7c985] to-[#d6b36a] hover:from-[#d6b36a] hover:to-[#b89345] rounded-lg transition-all shadow-sm whitespace-nowrap shrink-0"
+                className="hidden sm:inline-block px-4 py-2 text-xs font-semibold text-amber-950 bg-gradient-to-r from-[#e7c985] to-[#d6b36a] hover:from-[#d6b36a] hover:to-[#b89345] rounded-lg transition-all shadow-sm whitespace-nowrap shrink-0"
               >
                 {t('nav.register')}
               </button>
@@ -315,6 +315,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               {t('footer.compliance')}
             </button>
+            {!user && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenAuth('REGISTER');
+                  setMobileMenuOpen(false);
+                }}
+                className="col-span-2 px-3 py-2 rounded-lg text-center font-semibold text-amber-950 bg-gradient-to-r from-[#e7c985] to-[#d6b36a]"
+              >
+                {t('nav.register')}
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -75,6 +75,7 @@ if (args.includes('--help') || args.includes('-h')) {
       '',
       'Usage:',
       '  node migrate.js --status                   Inspect schema_migrations state, partial runs & SHA-256 checksums (default, read-only)',
+      '  node migrate.js --inspect-staging          Run full read-only staging schema, demo-fixture, referral & financial health audit',
       '  node migrate.js --dry-run                  Verify checksums and inspect pending statements without executing SQL',
       '  node migrate.js --apply                    Execute pending migrations sequentially (halts on partial/failed runs)',
       '  node migrate.js --apply --resume-partial   Resume after manual DB verification of an incomplete/failed migration run',
@@ -86,7 +87,7 @@ if (args.includes('--help') || args.includes('-h')) {
 const flagSet = new Set(args);
 const resumePartial = flagSet.has('--resume-partial');
 const unknownArgs = args.filter(
-  (a) => !['--status', '--dry-run', '--apply', '--resume-partial'].includes(a)
+  (a) => !['--status', '--inspect-staging', '--dry-run', '--apply', '--resume-partial'].includes(a)
 );
 if (unknownArgs.length > 0) {
   console.error(`[AURUM-MIGRATE] Unknown argument(s): ${unknownArgs.join(' ')}. Run "node migrate.js --help".`);
@@ -98,6 +99,8 @@ if (flagSet.has('--apply')) {
   action = 'apply';
 } else if (flagSet.has('--dry-run')) {
   action = 'dry-run';
+} else if (flagSet.has('--inspect-staging')) {
+  action = 'inspect-staging';
 }
 
 const appRoot = __dirname;

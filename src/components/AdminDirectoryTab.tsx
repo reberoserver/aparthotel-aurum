@@ -21,6 +21,7 @@ import type {
   User,
 } from '../types.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
+import { usePermissions } from '../hooks/usePermissions.ts';
 
 interface AdminDirectoryTabProps {
   currentUser: User;
@@ -32,11 +33,11 @@ Pharmacie Croix-Bleue Gombe (Prospect),HEALTHCARE,Gombe,"Avenue Kalemie 14, Gomb
 TechHub Limete Industriel (Prospect),TECHNOLOGY,Limete,"10e Rue Limete, Kinshasa",,,"Pôle services informatiques à qualifier par l'équipe Kinshasa.","Aucune coordonnée privée"`;
 
 const EVIDENCE_TYPE_OPTIONS = [
-  'OFFICIAL_REGISTRY',
-  'GOV_GAZETTE',
-  'INSTITUTION_PORTAL',
-  'CHAMBER_RECORD',
-  'FIELD_VERIFICATION',
+  'OFFICIAL_CHAMBER_REGISTRY',
+  'OFFICIAL_PUBLIC_INSTITUTION_SITE',
+  'RCCM_OR_NAT_ID_FILING',
+  'GOVERNMENT_GAZETTE_OR_MINISTRY',
+  'SIGNED_COMMERCIAL_VERIFICATION',
 ];
 
 export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
@@ -44,9 +45,8 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
   onBanner,
 }) => {
   const { t, language, formatNumber, tStatus } = useLanguage();
-  const canManageAllDirectory = currentUser.roles.some((r) =>
-    ['ROLE_SUPER_ADMIN', 'ROLE_FINANCE_ADMIN'].includes(r)
-  );
+  const { can } = usePermissions(currentUser);
+  const canManageAllDirectory = can('directory.manage');
   const canMutateEntry = (_entry?: BusinessDirectoryEntry | null) => canManageAllDirectory;
 
   const [items, setItems] = useState<BusinessDirectoryEntry[]>([]);
@@ -79,7 +79,7 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
   const [formAddress, setFormAddress] = useState('');
   const [formWebsite, setFormWebsite] = useState('');
   const [formSourceUrl, setFormSourceUrl] = useState('');
-  const [formEvidenceType, setFormEvidenceType] = useState('OFFICIAL_REGISTRY');
+  const [formEvidenceType, setFormEvidenceType] = useState('OFFICIAL_CHAMBER_REGISTRY');
   const [formVerificationNotes, setFormVerificationNotes] = useState('');
   const [formNextReviewAt, setFormNextReviewAt] = useState('');
   const [formPublicPhone, setFormPublicPhone] = useState('');
@@ -93,7 +93,7 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
     decision: 'VERIFY' | 'REJECT' | 'ARCHIVE' | 'REOPEN';
   } | null>(null);
   const [decisionSourceUrl, setDecisionSourceUrl] = useState('');
-  const [decisionEvidenceType, setDecisionEvidenceType] = useState('OFFICIAL_REGISTRY');
+  const [decisionEvidenceType, setDecisionEvidenceType] = useState('OFFICIAL_CHAMBER_REGISTRY');
   const [decisionTargetRecordType, setDecisionTargetRecordType] = useState<'VERIFIED_PUBLIC_INSTITUTION' | 'VERIFIED_PUBLIC_BUSINESS'>('VERIFIED_PUBLIC_BUSINESS');
   const [decisionNextReviewAt, setDecisionNextReviewAt] = useState('');
   const [decisionNotes, setDecisionNotes] = useState('');
@@ -154,7 +154,7 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
     setFormAddress('');
     setFormWebsite('');
     setFormSourceUrl('');
-    setFormEvidenceType('OFFICIAL_REGISTRY');
+    setFormEvidenceType('OFFICIAL_CHAMBER_REGISTRY');
     setFormVerificationNotes('');
     setFormNextReviewAt('');
     setFormPublicPhone('');
@@ -173,7 +173,11 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
     setFormAddress(entry.public_address || '');
     setFormWebsite(entry.website_url || '');
     setFormSourceUrl(entry.source_url || '');
-    setFormEvidenceType(entry.evidence_type || 'OFFICIAL_REGISTRY');
+    setFormEvidenceType(
+      entry.evidence_type && EVIDENCE_TYPE_OPTIONS.includes(entry.evidence_type)
+        ? entry.evidence_type
+        : 'OFFICIAL_CHAMBER_REGISTRY'
+    );
     setFormVerificationNotes(entry.verification_notes || '');
     setFormNextReviewAt(entry.next_review_at ? entry.next_review_at.slice(0, 10) : '');
     setFormPublicPhone(entry.public_phone || '');
@@ -747,7 +751,11 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
                   <td className="py-3 pr-3 text-[11px] font-mono space-y-0.5">
                     {entry.evidence_type && (
                       <div className="text-[10px] text-amber-300/90">
-                        {t(`adminDirectory.evidence.${entry.evidence_type}`)}
+                        {(() => {
+                          const evKey = `adminDirectory.evidence.${entry.evidence_type}`;
+                          const resolved = t(evKey);
+                          return resolved === evKey ? entry.evidence_type : resolved;
+                        })()}
                       </div>
                     )}
                     {entry.source_url ? (
@@ -785,7 +793,11 @@ export const AdminDirectoryTab: React.FC<AdminDirectoryTabProps> = ({
                                   : 'VERIFIED_PUBLIC_BUSINESS';
                               setDecisionTarget({ entry, decision: 'VERIFY' });
                               setDecisionTargetRecordType(defType);
-                              setDecisionEvidenceType(entry.evidence_type || 'OFFICIAL_REGISTRY');
+                              setDecisionEvidenceType(
+                                entry.evidence_type && EVIDENCE_TYPE_OPTIONS.includes(entry.evidence_type)
+                                  ? entry.evidence_type
+                                  : 'OFFICIAL_CHAMBER_REGISTRY'
+                              );
                               setDecisionSourceUrl(entry.source_url || '');
                               setDecisionNextReviewAt(entry.next_review_at ? entry.next_review_at.slice(0, 10) : '');
                               setDecisionNotes(entry.verification_notes || '');

@@ -60,6 +60,7 @@ import {
   RbacDepartmentMember,
   RbacDepartmentHistoryEntry,
   AdminRbacAuditLog,
+  StagingFixturesReport,
 } from './types.ts';
 import { MARKET_CONFIG, SupportedLanguage } from './config/market.ts';
 
@@ -2019,6 +2020,10 @@ export const api = {
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request(`/api/admin/rbac/departments/history${suffix}`);
+  },
+
+  async getAdminStagingFixtures(): Promise<StagingFixturesReport> {
+    return request('/api/admin/staging/fixtures');
   },
 };
 
