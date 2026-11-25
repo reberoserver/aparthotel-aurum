@@ -3796,7 +3796,10 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
       ' FROM `' + tableName + '`'
     );
   };
-  if (!archiveState) {\n    await archiveLegacyTable('referral_campaigns');\n    await archiveLegacyTable('referrals');\n  }
+  if (!archiveState) {
+    await archiveLegacyTable('referral_campaigns');
+    await archiveLegacyTable('referrals');
+  }
   await targetDb.execute(
     `INSERT OR IGNORE INTO referral_legacy_history_archive
      (source_table, source_id) VALUES ('__ARCHIVE_STATE__', 'V24_ARCHIVE_COMPLETE')`
