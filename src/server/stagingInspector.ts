@@ -191,11 +191,22 @@ export async function inspectStagingDatabaseReadOnly(
   const requiredV25ProofColumns = [
     'reversal_status',
     'reversal_submitted_by',
+    'reversal_submitted_at',
     'reversal_verified_by',
+    'reversal_verified_at',
+    'reversal_verification_notes',
     'reversal_evidence_source',
     'reversal_evidence_reference',
     'reversal_evidence_file_path',
+    'reversal_evidence_original_name',
+    'reversal_evidence_mime_type',
+    'reversal_evidence_size_bytes',
     'reversal_evidence_sha256',
+    'reversal_reconciled_by',
+    'reversal_reconciled_at',
+    'reversal_reconciliation_notes',
+    'reversed_at',
+    'reversed_payout_tx_id',
   ];
   const withdrawalsHasV25ProofColumns = requiredV25ProofColumns.every((column) => wdColSet.has(column));
 
