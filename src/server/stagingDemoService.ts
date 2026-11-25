@@ -353,7 +353,7 @@ export async function loadStagingFixturesReport(
          LEFT JOIN company_funds cf ON t.funding_source_id = cf.id
          LEFT JOIN external_clients ec ON t.client_id = ec.id
          WHERE t.status IN ('PUBLISHED', 'IN_PROGRESS')
-           AND COALESCE(t.is_demo, 0) = 1
+           AND (COALESCE(t.is_demo, 0) = 1 OR COALESCE(t.is_demo_enabled, 0) = 1)
            AND UPPER(COALESCE(t.currency, 'USD')) = 'USD'
            AND (
              COALESCE(t.funding_source_type, 'COMPANY') = 'COMPANY'
