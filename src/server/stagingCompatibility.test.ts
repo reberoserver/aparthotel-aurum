@@ -130,6 +130,18 @@ test('2. assertSafeStagingTarget & assertReadOnlySql enforce strict read-only st
   assert.throws(() => assertReadOnlySql('CREATE TABLE IF NOT EXISTS tmp_x (id INT)'), /Only SELECT/i);
   assert.throws(() => assertReadOnlySql('SELECT 1; DROP TABLE users'), /Multi-statement/i);
   assert.throws(() => assertReadOnlySql('SELECT /* safe */ 1; INSERT INTO users VALUES (1)'), /Multi-statement/i);
+  // MariaDB executable comments and write-capable SELECT clauses must fail closed.
+  assert.throws(() => assertReadOnlySql('SELECT 1 /*!50000 ; DROP TABLE users */'), /executable comments/i);
+  assert.throws(() => assertReadOnlySql("SELECT * FROM users INTO OUTFILE '/tmp/users.csv'"), /File-writing/i);
+  assert.throws(() => assertReadOnlySql('SELECT * FROM wallets FOR SHARE'), /Row-locking/i);
+  assert.throws(() => assertReadOnlySql('SELECT SLEEP(5)'), /Side-effect/i);
+  assert.throws(() => assertReadOnlySql('SELECT @secret := 1'), /variables/i);
+  assert.throws(() => assertReadOnlySql('EXPLAIN DELETE FROM users'), /EXPLAIN is allowed/i);
+  assert.throws(() => assertReadOnlySql("SELECT 'unterminated"), /Unterminated quoted/i);
+  assert.doesNotThrow(() => assertReadOnlySql('WITH demo_rows AS (SELECT id FROM tasks WHERE is_demo = 1) SELECT id FROM demo_rows'));
+  assert.doesNotThrow(() => assertReadOnlySql('SHOW CREATE TABLE wallets'));
+  assert.doesNotThrow(() => assertReadOnlySql("SELECT REPLACE(email, 'a', 'b') FROM users"));
+
 });
 
 test('3. Historical referral compatibility preserves V22 & post-024 RWF/CDF without silent USD conversion and blocks unreviewed/non-USD payouts', () => {
@@ -290,8 +302,8 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
         if (table === 'wallet_withdrawal_requests') {
           return [
             { col: 'id' },
-            { col: 'reversal_proof_source' },
-            { col: 'reversal_evidence_ref' },
+            { col: 'reversal_evidence_source' },
+            { col: 'reversal_evidence_reference' },
           ] as unknown as T[];
         }
         if (table === 'tasks') {
