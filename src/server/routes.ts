@@ -4595,8 +4595,18 @@ apiRouter.get('/admin/overview', requireAnyPermission(['dashboard.view', 'financ
            AND UPPER(COALESCE(w.currency, 'USD')) = 'USD'`
       ),
       db.queryAll<any>('SELECT * FROM company_funds ORDER BY created_at DESC'),
-      db.queryOne<any>("SELECT COUNT(*) as count FROM fraud_flags WHERE status = 'OPEN'"),
-      db.queryOne<any>("SELECT COUNT(*) as count FROM disputes WHERE status = 'SUBMITTED'"),
+      db.queryOne<any>(
+        `SELECT COUNT(*) as count
+         FROM fraud_flags ff
+         JOIN users u ON ff.target_user_id = u.id
+         WHERE ff.status = 'OPEN' AND COALESCE(u.is_demo, 0) = 0`
+      ),
+      db.queryOne<any>(
+        `SELECT COUNT(*) as count
+         FROM disputes d
+         JOIN users u ON d.user_id = u.id
+         WHERE d.status = 'SUBMITTED' AND COALESCE(u.is_demo, 0) = 0`
+      ),
     ]);
 
   // Segregate USD operational reserve totals strictly from historical CDF/RWF audit rows
