@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import mysql from 'mysql2/promise';
 import { MysqlDatabase, MigrationExecutionError } from '../src/server/dbMysql.ts';
 import {
@@ -32,7 +33,7 @@ import { applyWalletTransactionInTrx } from '../src/server/walletService.ts';
 import { claimOrVerifyIdempotencyKeyInTrx } from '../src/server/idempotency.ts';
 
 const ALLOWED_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-const FORBIDDEN_HOST_PATTERN = /(aparthotel|cpanel|prod|production|live|newsycpt|\*)/i;
+const FORBIDDEN_HOST_PATTERN = /(aparthotel|cpanel|prod|production|live|staging|newsycpt|\*)/i;
 const FORBIDDEN_USER_PATTERN = /^(root|admin|master|mysql|mariadb)$|newsycpt|prod|production|live|staging/i;
 const FORBIDDEN_DB_NAMES = new Set([
   'newsycpt_paid',
@@ -41,7 +42,24 @@ const FORBIDDEN_DB_NAMES = new Set([
   'aurum_prod',
   'production',
   'staging',
+  'aurum_staging',
+  'aurum_live',
 ]);
+const FORBIDDEN_DB_PATTERN = /(newsycpt_paid|paidstaged|prod|production|staging|live)/i;
+
+export class MariaDbDisposableConfigError extends Error {
+  public readonly exitCode: number;
+  constructor(message: string, exitCode: number) {
+    super(message);
+    this.name = 'MariaDbDisposableConfigError';
+    this.exitCode = exitCode;
+  }
+}
+
+export function isExactMariaDb11413Version(versionString: string): boolean {
+  const s = String(versionString || '').trim();
+  return /mariadb/i.test(s) && /(?:^|[^\d])11\.4\.13(?:[^\d]|$)/.test(s);
+}
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
@@ -54,56 +72,71 @@ function sanitizeMessage(err: unknown, secret: string): string {
   return secret ? raw.split(secret).join('[REDACTED]') : raw;
 }
 
-function parseDisposableConfig(argv: string[]) {
+export function validateDisposableMariaDbConfig(
+  argv: string[],
+  env: Record<string, string | undefined> = process.env
+): { host: string; port: number; user: string; password: string } {
   if (!argv.includes('--confirm-disposable')) {
-    console.error('[MARIADB-025-BLOCKED] Refusing to run without --confirm-disposable flag.');
-    process.exit(2);
+    throw new MariaDbDisposableConfigError(
+      '[MARIADB-025-BLOCKED] Refusing to run without --confirm-disposable flag.',
+      2
+    );
   }
 
-  const host = String(process.env.AURUM_MARIADB_TEST_HOST || process.env.MARIADB_TEST_HOST || '').trim();
-  const rawPort = String(process.env.AURUM_MARIADB_TEST_PORT || process.env.MARIADB_TEST_PORT || '3306').trim();
-  const user = String(process.env.AURUM_MARIADB_TEST_USER || process.env.MARIADB_TEST_USER || '').trim();
-  const password = String(process.env.AURUM_MARIADB_TEST_PASSWORD ?? process.env.MARIADB_TEST_PASSWORD ?? '');
+  const aurumEnv = String(env.AURUM_ENV || '').trim().toLowerCase();
+  const nodeEnv = String(env.NODE_ENV || '').trim().toLowerCase();
+  if (aurumEnv === 'production' || aurumEnv === 'staging' || nodeEnv === 'production' || nodeEnv === 'staging') {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-ABORT] Refusing protected runtime environment (AURUM_ENV=${aurumEnv || 'unset'}, NODE_ENV=${nodeEnv || 'unset'}).`,
+      3
+    );
+  }
+
+  const host = String(env.AURUM_MARIADB_TEST_HOST || env.MARIADB_TEST_HOST || '').trim();
+  const rawPort = String(env.AURUM_MARIADB_TEST_PORT || env.MARIADB_TEST_PORT || '3306').trim();
+  const user = String(env.AURUM_MARIADB_TEST_USER || env.MARIADB_TEST_USER || '').trim();
+  const password = String(env.AURUM_MARIADB_TEST_PASSWORD ?? env.MARIADB_TEST_PASSWORD ?? '');
 
   if (!host || !user || !password) {
-    console.error(
-      '[MARIADB-025-BLOCKED] Missing disposable MariaDB test credentials (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).'
+    throw new MariaDbDisposableConfigError(
+      '[MARIADB-025-BLOCKED] Missing disposable MariaDB test credentials (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).',
+      2
     );
-    process.exit(2);
   }
 
   const port = Number.parseInt(rawPort, 10);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535 || String(port) !== rawPort) {
-    console.error(`[MARIADB-025-BLOCKED] Invalid port '${rawPort}'.`);
-    process.exit(2);
+    throw new MariaDbDisposableConfigError(`[MARIADB-025-BLOCKED] Invalid port '${rawPort}'.`, 2);
   }
 
   const allowedHosts = new Set(ALLOWED_HOSTS);
-  const extraHosts = String(process.env.AURUM_MARIADB_TEST_ALLOWED_HOSTS || process.env.MARIADB_TEST_ALLOWED_HOSTS || '').trim();
+  const extraHosts = String(env.AURUM_MARIADB_TEST_ALLOWED_HOSTS || env.MARIADB_TEST_ALLOWED_HOSTS || '').trim();
   if (extraHosts) {
     for (const h of extraHosts.split(',').map((s) => s.trim()).filter(Boolean)) {
       if (FORBIDDEN_HOST_PATTERN.test(h)) {
-        console.error(`[MARIADB-025-ABORT] Rejected unsafe host '${h}'.`);
-        process.exit(3);
+        throw new MariaDbDisposableConfigError(`[MARIADB-025-ABORT] Rejected unsafe host '${h}'.`, 3);
       }
       allowedHosts.add(h);
     }
   }
 
   if (FORBIDDEN_HOST_PATTERN.test(host) || !allowedHosts.has(host)) {
-    console.error(`[MARIADB-025-ABORT] Refusing unapproved host '${host}'.`);
-    process.exit(3);
+    throw new MariaDbDisposableConfigError(`[MARIADB-025-ABORT] Refusing unapproved host '${host}'.`, 3);
   }
 
   if (FORBIDDEN_USER_PATTERN.test(user)) {
-    console.error(`[MARIADB-025-ABORT] Refusing privileged or restricted DB user '${user}'.`);
-    process.exit(3);
+    throw new MariaDbDisposableConfigError(`[MARIADB-025-ABORT] Refusing privileged or restricted DB user '${user}'.`, 3);
   }
 
-  const envDb = String(process.env.MYSQL_DATABASE || '').trim().toLowerCase();
-  if (envDb && FORBIDDEN_DB_NAMES.has(envDb)) {
-    console.error(`[MARIADB-025-ABORT] Refusing shell environment targeting restricted schema '${envDb}'.`);
-    process.exit(3);
+  for (const envKey of ['MYSQL_DATABASE', 'AURUM_MARIADB_TEST_DATABASE', 'MARIADB_TEST_DATABASE']) {
+    const dbVal = String(env[envKey] || '').trim().toLowerCase();
+    if (!dbVal) continue;
+    if (FORBIDDEN_DB_NAMES.has(dbVal) || FORBIDDEN_DB_PATTERN.test(dbVal)) {
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-ABORT] Refusing shell environment targeting restricted schema '${dbVal}' via ${envKey}.`,
+        3
+      );
+    }
   }
 
   return { host, port, user, password };
@@ -214,8 +247,8 @@ async function verifyMigration025Schema(pool: mysql.Pool, dbName: string) {
   const statusCol = wdrColMap.get('status');
   const statusMaxLen = Number(statusCol?.CHARACTER_MAXIMUM_LENGTH || 0);
   assert(
-    statusMaxLen >= 32,
-    `wallet_withdrawal_requests.status length (${statusMaxLen}) is too narrow for REVERSAL_RECONCILIATION_REQUIRED (32 chars); expected >= 32`
+    statusMaxLen >= 48,
+    `wallet_withdrawal_requests.status length (${statusMaxLen}) is too narrow; expected VARCHAR(48) (>= 48)`
   );
   const expectedReversalCols = [
     'reversal_status',
@@ -298,8 +331,11 @@ function verifyAllMigrationChecksums(
   }
 }
 
-async function main() {
-  const cfg = parseDisposableConfig(process.argv.slice(2));
+export async function verifyMariadb025Hardening(
+  argv: string[] = process.argv.slice(2),
+  env: Record<string, string | undefined> = process.env
+): Promise<Record<string, unknown>> {
+  const cfg = validateDisposableMariaDbConfig(argv, env);
   const ts = Date.now();
   const dbFresh = `aurum_p3_fresh_${ts}`;
   const dbUpgrade = `aurum_p3_upgrade_${ts}`;
@@ -318,6 +354,9 @@ async function main() {
   const prevDbClient = getDatabaseClient();
   const report: Record<string, unknown> = {
     overallStatus: 'FAILED',
+    targetMigration: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
+    migrationOrderVerified: 25,
+    cleanupVerified: false,
     startedAt: new Date().toISOString(),
     createdDatabases: [] as string[],
     droppedDatabases: [] as string[],
@@ -328,8 +367,8 @@ async function main() {
     const [verRows]: any = await adminConn.query('SELECT VERSION() AS ver');
     const serverVersion = String(verRows?.[0]?.ver || '').trim();
     assert(
-      /mariadb/i.test(serverVersion) && /11\.4\./i.test(serverVersion),
-      `Expected MariaDB 11.4.x server, got '${serverVersion}'`
+      isExactMariaDb11413Version(serverVersion),
+      `Expected MariaDB 11.4.13 server, got '${serverVersion}'`
     );
     report.serverVersion = serverVersion;
 
@@ -605,11 +644,12 @@ async function main() {
         `Expected only migration 025 pending on V24 schema, got ${JSON.stringify(preStatus.pendingVersions)}`
       );
 
-      // Seed existing wallet + ledger + completed withdrawal prior to 025
+      // Seed existing wallet + multiple ledger rows + completed withdrawal prior to 025
       const pwdHash = await hashPassword('Phase3Upgrade#2026!');
       const u2 = generateId('usr_p3u');
       const w2 = generateId('wal_p3u');
       const tx2 = generateId('wtx_p3u');
+      const tx2Debit = generateId('wtx_p3ud');
       const wdr2 = generateId('wdr_p3u');
       await upgAdapter.execute(`INSERT IGNORE INTO roles (id, name, description) VALUES ('ROLE_MEMBER', 'Member', 'Member')`);
       await upgAdapter.execute(
@@ -619,13 +659,18 @@ async function main() {
       await upgAdapter.execute(`INSERT INTO user_profiles (user_id, first_name, last_name, country_code) VALUES (?, 'Upgrade', 'Member', 'CD')`, [u2]);
       await upgAdapter.execute(`INSERT INTO user_roles (user_id, role_id) VALUES (?, 'ROLE_MEMBER')`, [u2]);
       await upgAdapter.execute(
-        `INSERT INTO wallets (id, user_id, currency, available_balance, total_paid_earnings, status) VALUES (?, ?, 'USD', 4200, 1000, 'ACTIVE')`,
+        `INSERT INTO wallets (id, user_id, currency, available_balance, pending_balance, total_paid_earnings, status) VALUES (?, ?, 'USD', 4200, 300, 1000, 'ACTIVE')`,
         [w2, u2]
       );
       await upgAdapter.execute(
         `INSERT INTO wallet_transactions (id, transaction_reference, wallet_id, user_id, transaction_type, transaction_category, direction, amount, currency, status, balance_before, balance_after, reference_type, reference_id, funding_source_type, is_withdrawable, description, idempotency_key)
-         VALUES (?, ?, ?, ?, 'TASK_EARNING_APPROVED', 'TASK_REWARD', 'CREDIT', 4200, 'USD', 'COMPLETED', 0, 4200, 'TASK_SUBMISSION', 'sub_pre25', 'COMPANY_TASK_BUDGET', 1, 'Pre-025 reward', ?)`,
+         VALUES (?, ?, ?, ?, 'TASK_EARNING_APPROVED', 'TASK_REWARD', 'CREDIT', 5200, 'USD', 'COMPLETED', 0, 5200, 'TASK_SUBMISSION', 'sub_pre25', 'COMPANY_TASK_BUDGET', 1, 'Pre-025 reward', ?)`,
         [tx2, `WTX-PRE25-${ts}`, w2, u2, `PRE25-KEY-${ts}`]
+      );
+      await upgAdapter.execute(
+        `INSERT INTO wallet_transactions (id, transaction_reference, wallet_id, user_id, transaction_type, transaction_category, direction, amount, currency, status, balance_before, balance_after, reference_type, reference_id, funding_source_type, is_withdrawable, description, idempotency_key)
+         VALUES (?, ?, ?, ?, 'PAYOUT_DISBURSED', 'WITHDRAWAL', 'DEBIT', 1000, 'USD', 'COMPLETED', 5200, 4200, 'WITHDRAWAL', ?, 'WALLET_SETTLEMENT', 1, 'Pre-025 payout', ?)`,
+        [tx2Debit, `WTX-PRE25D-${ts}`, w2, u2, wdr2, `PRE25-DEB-${ts}`]
       );
       await upgAdapter.execute(
         `INSERT INTO wallet_withdrawal_requests (id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key)
@@ -643,14 +688,52 @@ async function main() {
       verifyAllMigrationChecksums(apply025.verification.items, manifest, 'TestB_UpgradeFromV24');
       await verifyMigration025Schema(upgPool, dbUpgrade);
 
-      const walletAfter = await upgAdapter.queryOne<any>('SELECT available_balance, total_paid_earnings FROM wallets WHERE id = ?', [w2]);
-      const txAfter = await upgAdapter.queryOne<any>('SELECT amount, idempotency_key, idempotency_payload_hash FROM wallet_transactions WHERE id = ?', [tx2]);
-      const wdrAfter = await upgAdapter.queryOne<any>('SELECT status, reversal_status FROM wallet_withdrawal_requests WHERE id = ?', [wdr2]);
-      assert(Number(walletAfter?.available_balance) === 4200 && Number(walletAfter?.total_paid_earnings) === 1000, 'Wallet balance altered by 025 upgrade');
-      assert(Number(txAfter?.amount) === 4200 && txAfter?.idempotency_payload_hash === null, 'Pre-025 ledger record unexpectedly modified');
-      assert(wdrAfter?.status === 'COMPLETED' && wdrAfter?.reversal_status === 'NONE', `Unexpected post-025 withdrawal defaults: ${JSON.stringify(wdrAfter)}`);
+      const walletAfter = await upgAdapter.queryOne<any>(
+        'SELECT available_balance, pending_balance, total_paid_earnings FROM wallets WHERE id = ?',
+        [w2]
+      );
+      const txRowsAfter = await upgAdapter.queryAll<any>(
+        'SELECT id, direction, amount, balance_before, balance_after, idempotency_key, idempotency_payload_hash FROM wallet_transactions WHERE wallet_id = ? ORDER BY id',
+        [w2]
+      );
+      const wdrAfter = await upgAdapter.queryOne<any>('SELECT status, reversal_status, amount FROM wallet_withdrawal_requests WHERE id = ?', [wdr2]);
+      assert(
+        Number(walletAfter?.available_balance) === 4200 &&
+          Number(walletAfter?.pending_balance) === 300 &&
+          Number(walletAfter?.total_paid_earnings) === 1000,
+        `Wallet balances altered by 025 upgrade: ${JSON.stringify(walletAfter)}`
+      );
+      assert(txRowsAfter.length === 2, `Expected 2 historical ledger rows preserved, got ${txRowsAfter.length}`);
+      const crAfter = txRowsAfter.find((r) => r.id === tx2);
+      const drAfter = txRowsAfter.find((r) => r.id === tx2Debit);
+      assert(
+        Number(crAfter?.amount) === 5200 &&
+          Number(crAfter?.balance_before) === 0 &&
+          Number(crAfter?.balance_after) === 5200 &&
+          crAfter?.idempotency_key === `PRE25-KEY-${ts}` &&
+          crAfter?.idempotency_payload_hash === null,
+        `Pre-025 credit record unexpectedly modified: ${JSON.stringify(crAfter)}`
+      );
+      assert(
+        Number(drAfter?.amount) === 1000 &&
+          Number(drAfter?.balance_before) === 5200 &&
+          Number(drAfter?.balance_after) === 4200 &&
+          drAfter?.idempotency_key === `PRE25-DEB-${ts}` &&
+          drAfter?.idempotency_payload_hash === null,
+        `Pre-025 debit record unexpectedly modified: ${JSON.stringify(drAfter)}`
+      );
+      assert(
+        wdrAfter?.status === 'COMPLETED' && wdrAfter?.reversal_status === 'NONE' && Number(wdrAfter?.amount) === 1000,
+        `Unexpected post-025 withdrawal state: ${JSON.stringify(wdrAfter)}`
+      );
 
-      report.testB_existingUpgrade = { status: 'PASSED', pre025RecordsPreserved: true, checksumVerified: true };
+      report.testB_existingUpgrade = {
+        status: 'PASSED',
+        pre025RecordsPreserved: true,
+        preservedWalletCount: 1,
+        preservedTransactionCount: txRowsAfter.length,
+        checksumVerified: true,
+      };
     } finally {
       await upgradeRunner.close().catch(() => {});
     }
@@ -744,7 +827,6 @@ async function main() {
     assert((report.findings as string[]).length === 0, `Critical findings detected: ${(report.findings as string[]).join('; ')}`);
     report.overallStatus = 'PASSED';
     report.completedAt = new Date().toISOString();
-    console.log(JSON.stringify(report, null, 2));
   } catch (err: any) {
     report.overallStatus = 'FAILED';
     report.completedAt = new Date().toISOString();
@@ -752,8 +834,6 @@ async function main() {
     const errno = Number(err?.errno || 0) || undefined;
     (report.findings as string[]).push(errno ? `${cleanErr} (errno=${errno})` : cleanErr);
     console.error('[MARIADB-025-VERIFY-FAILED]', cleanErr);
-    console.log(JSON.stringify(report, null, 2));
-    process.exitCode = 1;
   } finally {
     setDatabaseClient(prevDbClient);
     for (const dbName of createdDatabases) {
@@ -762,12 +842,56 @@ async function main() {
         await adminConn.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
         (report.droppedDatabases as string[]).push(dbName);
       } catch (dropErr) {
+        report.overallStatus = 'FAILED';
+        (report.findings as string[]).push(
+          `Failed dropping disposable database ${dbName}: ${sanitizeMessage(dropErr, cfg.password)}`
+        );
         console.error(`[MARIADB-025-CLEANUP-FAILED] Failed dropping disposable database ${dbName}:`, sanitizeMessage(dropErr, cfg.password));
-        process.exitCode = 1;
+      }
+    }
+    if (createdDatabases.length > 0) {
+      try {
+        const placeholders = createdDatabases.map(() => '?').join(',');
+        const [remaining]: any = await adminConn.query(
+          `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN (${placeholders})`,
+          createdDatabases
+        );
+        const remainingNames = (remaining || []).map((r: any) => String(r.SCHEMA_NAME));
+        if (remainingNames.length > 0) {
+          report.cleanupVerified = false;
+          report.overallStatus = 'FAILED';
+          (report.findings as string[]).push(`Disposable database cleanup incomplete: ${remainingNames.join(', ')}`);
+        } else if ((report.droppedDatabases as string[]).length === createdDatabases.length) {
+          report.cleanupVerified = true;
+        }
+      } catch (cleanupErr) {
+        report.cleanupVerified = false;
+        report.overallStatus = 'FAILED';
+        (report.findings as string[]).push(`Cleanup verification query failed: ${sanitizeMessage(cleanupErr, cfg.password)}`);
       }
     }
     await adminConn.end().catch(() => {});
   }
+  return report;
 }
 
-main();
+async function main() {
+  try {
+    const report = await verifyMariadb025Hardening(process.argv.slice(2), process.env);
+    console.log(JSON.stringify(report, null, 2));
+    if (report.overallStatus !== 'PASSED') {
+      process.exitCode = 1;
+    }
+  } catch (err: any) {
+    if (err instanceof MariaDbDisposableConfigError) {
+      console.error(err.message);
+      process.exit(err.exitCode);
+    }
+    console.error('[MARIADB-025-VERIFY-FATAL]', err?.message || err);
+    process.exit(1);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
+}

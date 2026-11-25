@@ -10477,16 +10477,20 @@ export async function runAutomatedTestSuite(): Promise<{
         }
       });
 
-      // TEST-163: Live MariaDB 11.4 Execution of V1-V13 + Migrations 014 & 015, Schema/FK Verification & Idempotency
-      await test('TEST-163', 'DB_MIGRATIONS', 'Live MariaDB 11.4 Migrations 014 & 015 Execution, Checksums, Foreign Keys & Idempotency Verified', async () => {
-        const prodDbBlock = new Set([
+      // TEST-163: Live MariaDB 11.4.13 Execution of V1-V13 + Migrations 014..025, V25 Hardening, Checksums, FK Verification & Idempotency
+      await test('TEST-163', 'DB_MIGRATIONS', 'Live MariaDB 11.4.13 Migrations 014–025 Execution, V25 Hardening, Checksums, Foreign Keys & Idempotency Verified', async () => {
+        const prodOrStagingDbBlock = new Set([
           'aurum_production',
           'aurum_prod',
           'production',
+          'staging',
+          'aurum_staging',
           'aurum_live',
           'aurum',
           'newsycpt_paid',
+          'newsycpt_paidstaged',
           String(process.env.MYSQL_PROD_DATABASE || '').trim().toLowerCase(),
+          String(process.env.MYSQL_STAGING_DATABASE || '').trim().toLowerCase(),
         ]);
 
         const explicitHost = String(process.env.AURUM_MARIADB_TEST_HOST || '').trim();
@@ -10498,8 +10502,11 @@ export async function runAutomatedTestSuite(): Promise<{
           Boolean(process.env.MYSQL_USER) &&
           process.env.NODE_ENV !== 'production' &&
           process.env.AURUM_ENV !== 'production' &&
+          process.env.AURUM_ENV !== 'staging' &&
           fallbackDb !== '' &&
-          !prodDbBlock.has(fallbackDb);
+          !prodOrStagingDbBlock.has(fallbackDb) &&
+          !/(prod|staging|live|newsycpt_paid|paidstaged)/i.test(fallbackDb) &&
+          !/(prod|staging|live|aparthotel|cpanel|newsycpt)/i.test(fallbackHost);
 
         const cfgHost = explicitHost || (canUseFallback ? fallbackHost : '');
         const cfgPort = Number(explicitHost ? process.env.AURUM_MARIADB_TEST_PORT || 3307 : process.env.MYSQL_PORT || 3306);
@@ -10510,7 +10517,7 @@ export async function runAutomatedTestSuite(): Promise<{
 
         if (!cfgHost || !cfgUser) {
           throw new TestNotExecutedError(
-            'NOT EXECUTED: Live MariaDB 11.4 test target is not configured (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).'
+            'NOT EXECUTED: Live MariaDB 11.4.13 test target is not configured (set AURUM_MARIADB_TEST_HOST, AURUM_MARIADB_TEST_PORT, AURUM_MARIADB_TEST_USER, AURUM_MARIADB_TEST_PASSWORD).'
           );
         }
 
@@ -10526,12 +10533,12 @@ export async function runAutomatedTestSuite(): Promise<{
           });
         } catch (connErr: any) {
           throw new TestNotExecutedError(
-            `NOT EXECUTED: MariaDB 11.4 unavailable at ${cfgHost}:${cfgPort} (${connErr?.code || connErr?.message || connErr}).`
+            `NOT EXECUTED: MariaDB 11.4.13 unavailable at ${cfgHost}:${cfgPort} (${connErr?.code || connErr?.message || connErr}).`
           );
         }
 
-        const disposableDbName = `aurum_m14_it_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-        if (prodDbBlock.has(disposableDbName.toLowerCase())) {
+        const disposableDbName = `aurum_m25_it_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        if (prodOrStagingDbBlock.has(disposableDbName.toLowerCase())) {
           await adminConn.end().catch(() => {});
           throw new Error(`Refusing unsafe test database name: ${disposableDbName}`);
         }
@@ -10549,8 +10556,8 @@ export async function runAutomatedTestSuite(): Promise<{
         try {
           const [verRows]: any = await adminConn.query('SELECT VERSION() AS ver');
           const serverVersion = String(verRows?.[0]?.ver || '');
-          if (!serverVersion.includes('11.4')) {
-            throw new Error(`Expected MariaDB 11.4 server, connected to: ${serverVersion}`);
+          if (!/mariadb/i.test(serverVersion) || !/(?:^|[^\d])11\.4\.13(?:[^\d]|$)/.test(serverVersion)) {
+            throw new Error(`Expected MariaDB 11.4.13 server, connected to: ${serverVersion}`);
           }
 
           await adminConn.query(
@@ -10747,6 +10754,41 @@ export async function runAutomatedTestSuite(): Promise<{
             throw new Error(`V24 legacy referral columns were not removed: ${JSON.stringify(legacyReferralColumns)}`);
           }
 
+          // Verify Migration 025 schema, idempotency table/columns, and VARCHAR(48) status/events
+          const [idemTblRows]: any = await pool.query(
+            `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'financial_idempotency_keys'`,
+            [disposableDbName]
+          );
+          if (!Array.isArray(idemTblRows) || idemTblRows.length !== 1) {
+            throw new Error('Migration 025 financial_idempotency_keys table missing in MariaDB');
+          }
+          const [v25Cols]: any = await pool.query(
+            `SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH
+             FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = ?
+               AND (
+                 (TABLE_NAME = 'wallet_withdrawal_requests' AND COLUMN_NAME IN ('status', 'reversal_status', 'reversal_evidence_sha256')) OR
+                 (TABLE_NAME = 'wallet_withdrawal_events' AND COLUMN_NAME IN ('action', 'from_status', 'to_status'))
+               )`,
+            [disposableDbName]
+          );
+          const v25ColMap = new Map<string, any>(v25Cols.map((c: any) => [`${c.TABLE_NAME}.${c.COLUMN_NAME}`, c]));
+          for (const key of [
+            'wallet_withdrawal_requests.status',
+            'wallet_withdrawal_events.action',
+            'wallet_withdrawal_events.from_status',
+            'wallet_withdrawal_events.to_status',
+          ]) {
+            const len = Number(v25ColMap.get(key)?.CHARACTER_MAXIMUM_LENGTH || 0);
+            if (len < 48) {
+              throw new Error(`Migration 025 ${key} length (${len}) too narrow; expected >= 48`);
+            }
+          }
+          if (!v25ColMap.has('wallet_withdrawal_requests.reversal_status') || !v25ColMap.has('wallet_withdrawal_requests.reversal_evidence_sha256')) {
+            throw new Error('Migration 025 reversal columns missing on wallet_withdrawal_requests');
+          }
+
           // 6. Repeat migration runner -> confirm strict idempotent no-op
           const repeatRes = await runner.runSchemaMigration();
           if (
@@ -10758,14 +10800,17 @@ export async function runAutomatedTestSuite(): Promise<{
             throw new Error(`Repeated migration runner was not idempotent: ${JSON.stringify(repeatRes)}`);
           }
 
-          // 7. Simulate interrupted/partial run in schema_migration_runs -> verify detection, HALT, and allowPartialResume recovery
+          // 7. Simulate interrupted/partial V25 run in schema_migration_runs -> verify detection, HALT, and allowPartialResume recovery
+          const v25Version = '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof';
           await pool.query(
-            `DELETE FROM schema_migrations WHERE version = '2026.11.24_v22_usd_referral_accounting_and_hardening'`
+            `DELETE FROM schema_migrations WHERE version = ?`,
+            [v25Version]
           );
           await pool.query(
             `INSERT INTO schema_migration_runs (version, name, checksum, status, statements_executed, total_statements, last_statement_index, error_message)
-             VALUES ('2026.11.24_v22_usd_referral_accounting_and_hardening', 'v22_usd_referral_accounting_and_hardening', '0000000000000000000000000000000000000000000000000000000000000000', 'FAILED', 4, 9, 4, 'Simulated mid-DDL interruption')
-             ON DUPLICATE KEY UPDATE status = 'FAILED', statements_executed = 4, last_statement_index = 4, error_message = 'Simulated mid-DDL interruption'`
+             VALUES (?, 'wallet_hardening_idempotency_and_reversal_proof', '0000000000000000000000000000000000000000000000000000000000000000', 'FAILED', 4, 15, 4, 'Simulated mid-DDL interruption on V25')
+             ON DUPLICATE KEY UPDATE status = 'FAILED', statements_executed = 4, last_statement_index = 4, error_message = 'Simulated mid-DDL interruption on V25'`,
+            [v25Version]
           );
           const partialStatus = await runner.verifyMigrationState();
           if (partialStatus.partialMigrations.length !== 1 || partialStatus.canSafelyMigrate !== false) {
@@ -10786,15 +10831,15 @@ export async function runAutomatedTestSuite(): Promise<{
           const finalStatus = await runner.verifyMigrationState();
           if (
             resumeRes.appliedVersions.length !== 1 ||
-            resumeRes.appliedVersions[0] !== '2026.11.24_v22_usd_referral_accounting_and_hardening' ||
+            resumeRes.appliedVersions[0] !== v25Version ||
             !finalStatus.isUpToDate ||
             finalStatus.partialMigrations.length !== 0 ||
             !finalStatus.canSafelyMigrate
           ) {
-            throw new Error(`Partial migration recovery (--resume-partial) failed: resume=${JSON.stringify(resumeRes)}, final=${JSON.stringify(finalStatus)}`);
+            throw new Error(`Partial V25 migration recovery (--resume-partial) failed: resume=${JSON.stringify(resumeRes)}, final=${JSON.stringify(finalStatus)}`);
           }
 
-          return `Executed V1-V13 + Migrations 014..022 cleanly on live MariaDB ${serverVersion} (${disposableDbName}); ${plan.length}/${plan.length} checksums MATCH, ${fkRows.length} FKs verified, idempotent repeat OK, partial-migration HALT & resume verified.`;
+          return `Executed V1-V13 + Migrations 014..025 cleanly on live MariaDB ${serverVersion} (${disposableDbName}); ${plan.length}/${plan.length} checksums MATCH, V25 status/events VARCHAR(48) verified, ${fkRows.length} FKs verified, idempotent repeat OK, V25 partial-migration HALT & resume verified.`;
         } finally {
           setDatabaseClient(prevDbClient163);
           await runner.close().catch(() => {});

@@ -680,8 +680,9 @@ test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditabi
     assert.equal((await verifyWalletLedgerInvariants(memberB.id)).isBalanced, true);
   });
 
-  await t.test('AUDIT-07: Node 20.x pure-WASM sql.js fallback supports full schema, transactions, rollbacks & persistence', async () => {
+  await t.test('AUDIT-07: Node 20.x pure-WASM sql.js fallback supports schema, persistence, rollback, concurrency & cleanup', async () => {
     const tmpSqlJsPath = path.join(os.tmpdir(), `aurum_sqljs_compat_${Date.now()}.db`);
+    const savedClient = getDatabaseClient();
     try {
       const wasmHandle = await openSqliteSyncOrWasm(tmpSqlJsPath, { forceSqlJs: true });
       assert.equal(wasmHandle.driver, 'sql.js');
@@ -689,10 +690,21 @@ test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditabi
       const wasmAdapter = new SqliteAdapter(wasmHandle);
       await initSqliteSchema(wasmAdapter);
 
+      const tsWasm = Date.now();
+      const usrWasm = `usr_sqljs_${tsWasm}`;
+      const walWasm = `wal_sqljs_${tsWasm}`;
       await wasmAdapter.transaction(async (trx) => {
         await trx.execute(
           `INSERT INTO roles (id, name, description) VALUES ('ROLE_SQLJS_TEST', 'SQLJS Test', 'Node 20 compat')`
         );
+        await trx.execute(
+          `INSERT OR IGNORE INTO roles (id, name, description) VALUES ('ROLE_MEMBER', 'Member', 'Member')`
+        );
+        await trx.execute(
+          `INSERT INTO users (id, email, phone_number, password_hash, status) VALUES (?, ?, ?, ?, 'ACTIVE')`,
+          [usrWasm, `sqljs_${tsWasm}@aurum.test`, `+24383${String(tsWasm).slice(-7)}`, await hashPassword('SqlJs#2026!')]
+        );
+        await trx.execute(`INSERT INTO wallets (id, user_id, currency, status) VALUES (?, ?, 'USD', 'ACTIVE')`, [walWasm, usrWasm]);
       });
 
       // Verify rollback isolates failed mutations cleanly
@@ -702,24 +714,84 @@ test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditabi
             await trx.execute(
               `INSERT INTO roles (id, name, description) VALUES ('ROLE_SQLJS_RB', 'Rollback Test', 'Should roll back')`
             );
+            await trx.execute(`UPDATE wallets SET available_balance = available_balance + 9999 WHERE id = ?`, [walWasm]);
             throw new Error('INTENTIONAL_SQLJS_ROLLBACK');
           }),
         /INTENTIONAL_SQLJS_ROLLBACK/
       );
 
+      setDatabaseClient(wasmAdapter);
+      try {
+        // Seed $20.00 (2000 cents), then run 5 concurrent $5.00 debits -> strictly 4 succeed, 1 rejects, balance = 0
+        await wasmAdapter.transaction((trx) =>
+          applyWalletTransactionInTrx(trx, {
+            userId: usrWasm,
+            transactionType: 'MANUAL_DEPOSIT_CREDIT',
+            transactionCategory: 'EXTERNAL_FUNDING',
+            direction: 'CREDIT',
+            amount: 2000,
+            currency: 'USD',
+            referenceType: 'SQLJS_SEED',
+            referenceId: `seed_${tsWasm}`,
+            fundingSourceType: 'BANK_TRANSFER_USD',
+            actorId: usrWasm,
+            description: 'sql.js concurrent test seed',
+            idempotencyKey: `SQLJS-SEED-${tsWasm}`,
+          })
+        );
+
+        const conc = await Promise.allSettled(
+          Array.from({ length: 5 }, (_, idx) =>
+            wasmAdapter.transaction((trx) =>
+              applyWalletTransactionInTrx(trx, {
+                userId: usrWasm,
+                transactionType: 'MANUAL_DEBIT',
+                transactionCategory: 'ADMIN_ADJUSTMENT',
+                direction: 'DEBIT',
+                amount: 500,
+                currency: 'USD',
+                referenceType: 'SQLJS_CONC',
+                referenceId: `conc_${idx}_${tsWasm}`,
+                fundingSourceType: 'ADMIN_CONTROL',
+                actorId: usrWasm,
+                description: `sql.js concurrent debit ${idx}`,
+                idempotencyKey: `SQLJS-CONC-${idx}-${tsWasm}`,
+              })
+            )
+          )
+        );
+        assert.equal(conc.filter((r) => r.status === 'fulfilled').length, 4);
+        assert.equal(conc.filter((r) => r.status === 'rejected').length, 1);
+
+        const recon = await verifyWalletLedgerInvariants(usrWasm);
+        assert.equal(recon.isBalanced, true);
+        assert.equal(recon.availableBalance, 0);
+      } finally {
+        setDatabaseClient(savedClient);
+      }
+
       await wasmAdapter.close();
 
-      // Reopen persisted file with sql.js and verify committed row survived & rolled-back row did not
+      // Reopen persisted file with sql.js and verify committed row + balance survived & rolled-back row did not
       const reopened = await openSqliteSyncOrWasm(tmpSqlJsPath, { forceSqlJs: true });
       const reopenedAdapter = new SqliteAdapter(reopened);
       const committed = await reopenedAdapter.queryOne<any>(`SELECT id FROM roles WHERE id = 'ROLE_SQLJS_TEST'`);
       const rolledBack = await reopenedAdapter.queryOne<any>(`SELECT id FROM roles WHERE id = 'ROLE_SQLJS_RB'`);
+      const persistedWallet = await reopenedAdapter.queryOne<any>(`SELECT available_balance FROM wallets WHERE id = ?`, [walWasm]);
+      const txCountRow = await reopenedAdapter.queryOne<any>(`SELECT COUNT(*) AS cnt FROM wallet_transactions WHERE user_id = ?`, [usrWasm]);
       assert.equal(committed?.id, 'ROLE_SQLJS_TEST');
       assert.equal(rolledBack, null);
+      assert.equal(Number(persistedWallet?.available_balance), 0);
+      assert.equal(Number(txCountRow?.cnt), 5);
       await reopenedAdapter.close();
     } finally {
-      if (fs.existsSync(tmpSqlJsPath)) fs.unlinkSync(tmpSqlJsPath);
+      setDatabaseClient(savedClient);
+      for (const p of [tmpSqlJsPath, `${tmpSqlJsPath}-wal`, `${tmpSqlJsPath}-shm`]) {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      }
+      assert.equal(fs.existsSync(tmpSqlJsPath), false);
     }
   });
 });
+
 

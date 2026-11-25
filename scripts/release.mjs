@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { execSync, execFileSync } from 'node:child_process';
+import { execSync, execFileSync, spawnSync } from 'node:child_process';
 
 const ROOT = process.cwd();
 
@@ -170,7 +170,38 @@ export function parseTestRunnerJsonSummary(rawTestOutput) {
   return JSON.parse(output.slice(jsonStart));
 }
 
-export function evaluateReleaseGate(testResult) {
+export function isExactMariaDb11413Version(versionString) {
+  const s = String(versionString || '').trim();
+  return /mariadb/i.test(s) && /(?:^|[^\d])11\.4\.13(?:[^\d]|$)/.test(s);
+}
+
+export function parseMariadb025Report(rawOutput, exitStatus = 0) {
+  const output = String(rawOutput || '');
+  const marker = output.lastIndexOf('{\n  "overallStatus":');
+  const nlBrace = output.lastIndexOf('\n{');
+  const jsonStart = marker >= 0 ? marker : nlBrace >= 0 ? nlBrace + 1 : output.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(output.slice(jsonStart));
+      if (parsed && typeof parsed === 'object' && typeof parsed.overallStatus === 'string') {
+        return {
+          ...parsed,
+          exitStatus,
+        };
+      }
+    } catch {
+      // Fall through to blocked/failed structured error below
+    }
+  }
+  return {
+    overallStatus: exitStatus === 2 ? 'NOT_EXECUTED' : 'FAILED',
+    status: exitStatus === 2 ? 'BLOCKED' : 'FAILED',
+    exitStatus,
+    findings: [output.trim() || `MariaDB 025 verifier exited with status ${exitStatus}`],
+  };
+}
+
+export function evaluateReleaseGate(testResult, mariadb025Result) {
   if (!testResult || typeof testResult !== 'object') {
     throw new Error('Release blocked: missing or invalid test runner JSON report.');
   }
@@ -242,6 +273,7 @@ export function evaluateReleaseGate(testResult) {
 
   const liveMariaDbTest = results.find((r) => r && r.id === 'TEST-163') || null;
   const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN') : 'MISSING';
+  const liveMariaDbName = liveMariaDbTest ? String(liveMariaDbTest.name || '') : '';
   const liveMariaDbMessage = liveMariaDbTest
     ? String(liveMariaDbTest.details || liveMariaDbTest.message || '')
     : '';
@@ -252,8 +284,87 @@ export function evaluateReleaseGate(testResult) {
     );
   }
 
-  const verMatch = /MariaDB\s+([^\s(;]+)/i.exec(liveMariaDbMessage);
+  const test163CombinedText = `${liveMariaDbName} ${liveMariaDbMessage}`;
+  const covers025 = /(?:014\.\.025|014–025|\b025\b|\bV25\b)/i.test(test163CombinedText);
+  const onlyOlderMigrations = /(?:014\.\.0(?:15|22|23|24)|V1\.\.V22|\bV22\b)/i.test(test163CombinedText) && !covers025;
+  if (onlyOlderMigrations || !covers025) {
+    throw new Error(
+      `Release blocked: TEST-163 result does not verify Migration 025 compatibility (${liveMariaDbMessage || liveMariaDbName}).`
+    );
+  }
+
+  if (!isExactMariaDb11413Version(liveMariaDbMessage)) {
+    throw new Error(
+      `Release blocked: TEST-163 must verify MariaDB 11.4.13 (reported: '${liveMariaDbMessage || 'unknown'}').`
+    );
+  }
+
+  const verMatch = /([0-9]+\.[0-9]+\.[0-9]+-MariaDB[^\s);]*|MariaDB\s+[^\s(;]+)/i.exec(liveMariaDbMessage);
   const liveMariaDbVersion = verMatch ? verMatch[1] : null;
+
+  // Dedicated Migration 025 MariaDB 11.4.13 hardening verifier gate
+  if (!mariadb025Result || typeof mariadb025Result !== 'object') {
+    throw new Error('Release blocked: missing Migration 025 MariaDB 11.4.13 verification result (scripts/verifyMariadb025Hardening.ts).');
+  }
+
+  const m25Status = String(mariadb025Result.status || '').toUpperCase();
+  const m25Overall = String(mariadb025Result.overallStatus || '').toUpperCase();
+  if (m25Status === 'SKIPPED' || m25Status === 'BLOCKED' || m25Status === 'NOT_EXECUTED' || m25Overall === 'NOT_EXECUTED' || m25Overall === 'SKIPPED') {
+    throw new Error(
+      `Release blocked: Migration 025 MariaDB verifier was not executed, blocked, or skipped (overallStatus=${m25Overall || 'MISSING'}, status=${m25Status || 'NONE'}).`
+    );
+  }
+
+  if (m25Overall !== 'PASSED' || (Array.isArray(mariadb025Result.findings) && mariadb025Result.findings.length > 0)) {
+    throw new Error(
+      `Release blocked: Migration 025 MariaDB verifier failed (overallStatus=${m25Overall || 'MISSING'}, findings=${JSON.stringify(mariadb025Result.findings || [])}).`
+    );
+  }
+
+  if (!isExactMariaDb11413Version(mariadb025Result.serverVersion)) {
+    throw new Error(
+      `Release blocked: Migration 025 verifier ran against incorrect database version '${mariadb025Result.serverVersion || 'unknown'}'; expected MariaDB 11.4.13.`
+    );
+  }
+
+  if (
+    Number(mariadb025Result.migrationOrderVerified) !== 25 ||
+    mariadb025Result.targetMigration !== '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof'
+  ) {
+    throw new Error(
+      `Release blocked: Migration 025 verifier did not confirm target migration 025 (${mariadb025Result.targetMigration || 'missing'}).`
+    );
+  }
+
+  const requiredSubChecks = [
+    ['testA_freshInstall', (s) => s?.status === 'PASSED' && Number(s.appliedCount) === 25 && s.checksumVerified === true && /varchar\(48\)/i.test(String(s.wdrStatusColumnType || ''))],
+    ['testB_existingUpgrade', (s) => s?.status === 'PASSED' && s.pre025RecordsPreserved === true && s.checksumVerified === true],
+    ['testC_interruptedRecovery', (s) => s?.status === 'PASSED' && s.haltedWithoutResumeFlag === true && s.recoveredWithAllowPartialResume === true && s.checksumVerified === true],
+    ['testD_repeatedAndChecksum', (s) => s?.status === 'PASSED' && s.repeatNoOp === true && s.mismatchHalted === true],
+    ['testE_mariadbBehavior', (s) => s?.status === 'PASSED' && /STRICT_/i.test(String(s.strictSqlMode || '')) && s.reversalReconciliationStatusSupported === true && /varchar\(48\)/i.test(String(s.wdrStatusColumnType || ''))],
+    ['testF_dataIntegrity', (s) => s?.status === 'PASSED' && Number(s.duplicateRaceLedgerRows) === 1 && s.rollbackCleanedIdempotencyRow === true && s.walletInvariantBalanced === true],
+  ];
+
+  for (const [key, validator] of requiredSubChecks) {
+    const sub = mariadb025Result[key];
+    if (!validator(sub)) {
+      throw new Error(
+        `Release blocked: Migration 025 verifier check '${key}' failed or is incomplete: ${JSON.stringify(sub ?? null)}`
+      );
+    }
+  }
+
+  const createdDbs = Array.isArray(mariadb025Result.createdDatabases) ? mariadb025Result.createdDatabases : [];
+  const droppedDbs = Array.isArray(mariadb025Result.droppedDatabases) ? mariadb025Result.droppedDatabases : [];
+  if (
+    mariadb025Result.cleanupVerified !== true ||
+    createdDbs.length < 3 ||
+    droppedDbs.length !== createdDbs.length
+  ) {
+    throw new Error(
+      `Release blocked: disposable MariaDB database cleanup verification failed (cleanupVerified=${mariadb025Result.cleanupVerified}, created=${createdDbs.length}, dropped=${droppedDbs.length}).`
+    );
+  }
 
   return {
     total,
@@ -266,17 +377,27 @@ export function evaluateReleaseGate(testResult) {
     releaseGateSummary: releaseGateMeta || null,
     liveMariaDbStatus,
     liveMariaDbVerified,
-    liveMariaDbVersion,
+    liveMariaDbVersion: mariadb025Result.serverVersion || liveMariaDbVersion,
     liveMariaDbMessage,
+    migration025Verification: {
+      overallStatus: 'PASSED',
+      serverVersion: mariadb025Result.serverVersion,
+      targetMigration: mariadb025Result.targetMigration,
+      createdDatabases: createdDbs,
+      droppedDatabases: droppedDbs,
+      cleanupVerified: true,
+    },
     timestamp: testResult.timestamp,
   };
 }
 
 function runChecksAndBuild() {
-  console.log('[AURUM-RELEASE] 1/5 Running TypeScript lint (npm run lint)...');
+  const tsxCliPath = path.resolve(ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+
+  console.log('[AURUM-RELEASE] 1/6 Running TypeScript lint (npm run lint)...');
   execSync('npm run lint', { cwd: ROOT, stdio: 'inherit' });
 
-  console.log('[AURUM-RELEASE] 2/5 Running automated test suite (npm test)...');
+  console.log('[AURUM-RELEASE] 2/6 Running automated test suite (npm test)...');
   const rawTestOutput = execSync('npx tsx src/server/runTestsCli.ts', {
     cwd: ROOT,
     env: process.env,
@@ -284,13 +405,28 @@ function runChecksAndBuild() {
     maxBuffer: 25 * 1024 * 1024,
   });
   const testResult = parseTestRunnerJsonSummary(rawTestOutput);
-  const summary = evaluateReleaseGate(testResult);
+
+  console.log('[AURUM-RELEASE] 3/6 Running isolated MariaDB 11.4.13 Migration 025 verifier...');
+  const mariaProc = spawnSync(
+    process.execPath,
+    [tsxCliPath, path.resolve(ROOT, 'scripts', 'verifyMariadb025Hardening.ts'), '--confirm-disposable'],
+    {
+      cwd: ROOT,
+      env: process.env,
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024,
+    }
+  );
+  const mariaCombined = `${mariaProc.stdout || ''}\n${mariaProc.stderr || ''}`;
+  const mariadb025Result = parseMariadb025Report(mariaCombined, mariaProc.status ?? 1);
+
+  const summary = evaluateReleaseGate(testResult, mariadb025Result);
 
   console.log(
-    `[AURUM-RELEASE] Tests verified: ${summary.passed}/${summary.total} passed, 0 failed, 0 not executed (Wallet Audit: ${REQUIRED_WALLET_AUDIT_IDS.length}/${REQUIRED_WALLET_AUDIT_IDS.length} PASSED, Runtime Config: ${summary.runtimeConfigSummary.passed}/${summary.runtimeConfigSummary.total} PASSED, Live MariaDB: PASSED).`
+    `[AURUM-RELEASE] Tests verified: ${summary.passed}/${summary.total} passed, 0 failed, 0 not executed (Wallet Audit: ${REQUIRED_WALLET_AUDIT_IDS.length}/${REQUIRED_WALLET_AUDIT_IDS.length} PASSED, Runtime Config: ${summary.runtimeConfigSummary.passed}/${summary.runtimeConfigSummary.total} PASSED, Live MariaDB 11.4.13 Migration 025: PASSED).`
   );
 
-  console.log('[AURUM-RELEASE] 3/5 Running production client + server build (npm run build)...');
+  console.log('[AURUM-RELEASE] 4/6 Running production client + server build (npm run build)...');
   execSync('npm run build', { cwd: ROOT, stdio: 'inherit' });
 
   const distIndex = path.join(ROOT, 'dist', 'index.html');
@@ -634,10 +770,10 @@ function main() {
     );
 
     fs.mkdirSync(releaseDir, { recursive: true });
-    console.log(`[AURUM-RELEASE] 4/5 Generating versioned ZIP archives in releases/v${nextVersion}/...`);
+    console.log(`[AURUM-RELEASE] 5/6 Generating versioned ZIP archives in releases/v${nextVersion}/...`);
     const zipPaths = buildZipArchives(nextVersion, releaseDir);
 
-    console.log('[AURUM-RELEASE] 5/5 Verifying ZIP integrity, contents & computing SHA-256 checksums...');
+    console.log('[AURUM-RELEASE] 6/6 Verifying ZIP integrity, contents & computing SHA-256 checksums...');
     verifyArchives(nextVersion, zipPaths);
 
     const packageRecords = [

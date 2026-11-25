@@ -7,8 +7,14 @@ import {
 } from './testRunnerHelpers.ts';
 import {
   evaluateReleaseGate,
+  isExactMariaDb11413Version,
+  parseMariadb025Report,
   parseTestRunnerJsonSummary,
 } from '../../scripts/release.mjs';
+import {
+  MariaDbDisposableConfigError,
+  validateDisposableMariaDbConfig,
+} from '../../scripts/verifyMariadb025Hardening.ts';
 
 function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDIT_IDS): string {
   const lines = [
@@ -27,6 +33,57 @@ function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDI
     '# todo 0',
   ];
   return lines.join('\n');
+}
+
+function makePassingMariadb025Report() {
+  return {
+    overallStatus: 'PASSED',
+    targetMigration: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
+    migrationOrderVerified: 25,
+    cleanupVerified: true,
+    serverVersion: '11.4.13-MariaDB-ubu2404',
+    createdDatabases: ['aurum_p3_fresh_1', 'aurum_p3_upgrade_1', 'aurum_p3_interrupt_1'],
+    droppedDatabases: ['aurum_p3_fresh_1', 'aurum_p3_upgrade_1', 'aurum_p3_interrupt_1'],
+    findings: [] as string[],
+    testA_freshInstall: {
+      status: 'PASSED',
+      appliedCount: 25,
+      statementsExecuted: 120,
+      wdrStatusColumnType: 'varchar(48)',
+      checksumVerified: true,
+    },
+    testB_existingUpgrade: {
+      status: 'PASSED',
+      pre025RecordsPreserved: true,
+      preservedWalletCount: 1,
+      preservedTransactionCount: 2,
+      checksumVerified: true,
+    },
+    testC_interruptedRecovery: {
+      status: 'PASSED',
+      failedAtStatement: 5,
+      haltedWithoutResumeFlag: true,
+      recoveredWithAllowPartialResume: true,
+      checksumVerified: true,
+    },
+    testD_repeatedAndChecksum: {
+      status: 'PASSED',
+      repeatNoOp: true,
+      mismatchHalted: true,
+    },
+    testE_mariadbBehavior: {
+      status: 'PASSED',
+      strictSqlMode: 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION',
+      reversalReconciliationStatusSupported: true,
+      wdrStatusColumnType: 'varchar(48)',
+    },
+    testF_dataIntegrity: {
+      status: 'PASSED',
+      duplicateRaceLedgerRows: 1,
+      rollbackCleanedIdempotencyRow: true,
+      walletInvariantBalanced: true,
+    },
+  };
 }
 
 function makePassingCombinedReport() {
@@ -52,11 +109,11 @@ function makePassingCombinedReport() {
     {
       id: 'TEST-163',
       category: 'DB_MIGRATIONS',
-      name: 'Live MariaDB 11.4 verification',
+      name: 'Live MariaDB 11.4.13 Migrations 014–025 Execution, V25 Hardening, Checksums, Foreign Keys & Idempotency Verified',
       status: 'PASSED' as const,
       passed: true,
       durationMs: 250,
-      details: 'Executed V1-V13 + Migrations 014..025 cleanly on live MariaDB 11.4.13-MariaDB',
+      details: 'Executed V1-V13 + Migrations 014..025 cleanly on live MariaDB 11.4.13-MariaDB (aurum_m25_it_1); 25/25 checksums MATCH, V25 status/events VARCHAR(48) verified.',
     },
     {
       id: 'TEST-164',
@@ -101,8 +158,8 @@ function makePassingCombinedReport() {
     },
     releaseGateSummary: {
       file: 'src/server/releaseGate.test.ts',
-      tests: 4,
-      pass: 4,
+      tests: 6,
+      pass: 6,
       fail: 0,
       cancelled: 0,
       skipped: 0,
@@ -134,7 +191,6 @@ test('RELGATE-01: parseTapOutput recognizes all required AUDIT tests and rejects
   assert.ok(okSummary.subtests.every((s) => s.status === 'PASSED' && s.passed));
 
   const skippedTap = makePassingTapOutput()
-    .replace('ok 3 - AUDIT-03:', 'ok 3 - AUDIT-03:')
     .replace('Verified scenario 3', 'Verified scenario 3 # SKIP incompatible runtime')
     .replace('# pass 1', '# pass 0')
     .replace('# skipped 0', '# skipped 1');
@@ -201,11 +257,11 @@ test('RELGATE-02: buildCombinedTestReport computes accurate un-double-counted JS
         {
           id: 'TEST-163',
           category: 'DB_MIGRATIONS',
-          name: 'MariaDB',
+          name: 'Live MariaDB 11.4.13 Migrations 014–025 Execution',
           status: 'PASSED',
           passed: true,
           durationMs: 1,
-          details: 'MariaDB 11.4.13',
+          details: 'Migrations 014..025 cleanly on MariaDB 11.4.13-MariaDB',
         },
       ],
     },
@@ -235,15 +291,24 @@ test('RELGATE-02: buildCombinedTestReport computes accurate un-double-counted JS
   assert.equal(oneFailure.failed, 1);
 });
 
-test('RELGATE-03: evaluateReleaseGate passes only when all required tests and TEST-163 MariaDB pass', () => {
+test('RELGATE-03: evaluateReleaseGate passes only when all required tests, TEST-163 V25, and Migration 025 MariaDB 11.4.13 verifier pass', () => {
   const report = makePassingCombinedReport();
-  const gate = evaluateReleaseGate(report);
+  const m25 = makePassingMariadb025Report();
+  const gate = evaluateReleaseGate(report, m25);
   assert.equal(gate.liveMariaDbVerified, true);
-  assert.equal(gate.liveMariaDbVersion, '11.4.13-MariaDB');
+  assert.equal(gate.liveMariaDbVersion, '11.4.13-MariaDB-ubu2404');
+  assert.equal(gate.migration025Verification.overallStatus, 'PASSED');
+  assert.equal(gate.migration025Verification.cleanupVerified, true);
   assert.equal(gate.notExecuted, 0);
+  assert.equal(isExactMariaDb11413Version('11.4.13-MariaDB'), true);
+  assert.equal(isExactMariaDb11413Version('11.4.130-MariaDB'), false);
+  assert.equal(isExactMariaDb11413Version('10.11.8-MariaDB'), false);
+  assert.equal(isExactMariaDb11413Version('8.0.36'), false);
 });
 
-test('RELGATE-04: evaluateReleaseGate blocks release on failed, skipped, missing, or NOT_EXECUTED stages (including TEST-163)', () => {
+test('RELGATE-04: evaluateReleaseGate blocks release on failed, skipped, missing, or NOT_EXECUTED audit/TEST-163 stages', () => {
+  const m25 = makePassingMariadb025Report();
+
   // 1. TEST-163 NOT_EXECUTED must block release
   const unexecutedMariaDb = makePassingCombinedReport();
   unexecutedMariaDb.notExecuted = 1;
@@ -254,14 +319,14 @@ test('RELGATE-04: evaluateReleaseGate blocks release on failed, skipped, missing
     passed: false,
     details: 'AURUM_MARIADB_TEST_HOST not configured',
   };
-  assert.throws(() => evaluateReleaseGate(unexecutedMariaDb), /verification incomplete or failed/i);
+  assert.throws(() => evaluateReleaseGate(unexecutedMariaDb, m25), /verification incomplete or failed/i);
 
   // 2. Forged counters where TEST-163 is missing must still block release
   const missingMariaDb = makePassingCombinedReport();
   missingMariaDb.results = missingMariaDb.results.filter((r) => r.id !== 'TEST-163');
   missingMariaDb.total -= 1;
   missingMariaDb.passed -= 1;
-  assert.throws(() => evaluateReleaseGate(missingMariaDb), /TEST-163 was not executed or failed/i);
+  assert.throws(() => evaluateReleaseGate(missingMariaDb, m25), /TEST-163 was not executed or failed/i);
 
   // 3. Failed required wallet audit test must block release
   const failedAudit = makePassingCombinedReport();
@@ -270,17 +335,140 @@ test('RELGATE-04: evaluateReleaseGate blocks release on failed, skipped, missing
   failedAudit.passed -= 1;
   failedAudit.failed += 1;
   failedAudit.walletAuditSummary.failed = 1;
-  assert.throws(() => evaluateReleaseGate(failedAudit), /verification incomplete or failed/i);
+  assert.throws(() => evaluateReleaseGate(failedAudit, m25), /verification incomplete or failed/i);
 
   // 4. Missing AUDIT-07 must block release even if totals were manipulated
   const missingAudit = makePassingCombinedReport();
   missingAudit.results = missingAudit.results.filter((r) => r.id !== 'AUDIT-07');
   missingAudit.total -= 1;
   missingAudit.passed -= 1;
-  assert.throws(() => evaluateReleaseGate(missingAudit), /AUDIT-07/i);
+  assert.throws(() => evaluateReleaseGate(missingAudit, m25), /AUDIT-07/i);
 
   // 5. Unexpected skip in walletAuditSummary must block release
   const skippedAudit = makePassingCombinedReport();
   skippedAudit.walletAuditSummary.skipped = 1;
-  assert.throws(() => evaluateReleaseGate(skippedAudit), /failures, skips, or missing tests/i);
+  assert.throws(() => evaluateReleaseGate(skippedAudit, m25), /failures, skips, or missing tests/i);
 });
+
+test('RELGATE-05: evaluateReleaseGate rejects V22-only TEST-163, missing/failed/skipped Migration 025 results, and wrong MariaDB versions', () => {
+  // 1. TEST-163 covering only V22 (must NOT satisfy Migration 025 gate)
+  const v22OnlyReport = makePassingCombinedReport();
+  v22OnlyReport.results[0] = {
+    ...v22OnlyReport.results[0],
+    name: 'Live MariaDB 11.4 Migrations 014 & 015 Execution, Checksums, Foreign Keys & Idempotency Verified',
+    details: 'Executed V1-V13 + Migrations 014..022 cleanly on live MariaDB 11.4.13-MariaDB (aurum_m14_it_1); 22/22 checksums MATCH.',
+  };
+  assert.throws(
+    () => evaluateReleaseGate(v22OnlyReport, makePassingMariadb025Report()),
+    /TEST-163 result does not verify Migration 025/i
+  );
+
+  // 2. Missing Migration 025 verification result
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), undefined),
+    /missing Migration 025 MariaDB 11\.4\.13 verification result/i
+  );
+
+  // 3. Failed Migration 025 MariaDB test (overall FAILED and sub-check failure / cleanup failure)
+  const failedM25 = makePassingMariadb025Report();
+  failedM25.overallStatus = 'FAILED';
+  failedM25.findings = ['wallet_withdrawal_requests.status overflow errno=1406'];
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), failedM25),
+    /Migration 025 MariaDB verifier failed/i
+  );
+
+  const partialSubFail = makePassingMariadb025Report();
+  partialSubFail.testB_existingUpgrade.pre025RecordsPreserved = false;
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), partialSubFail),
+    /testB_existingUpgrade/i
+  );
+
+  const dirtyCleanup = makePassingMariadb025Report();
+  dirtyCleanup.droppedDatabases = ['aurum_p3_fresh_1'];
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), dirtyCleanup),
+    /disposable MariaDB database cleanup verification failed/i
+  );
+
+  // 4. Skipped or unexecuted Migration 025 verification (including exit=2 missing creds parsed from subprocess)
+  const blockedM25 = parseMariadb025Report(
+    '[MARIADB-025-BLOCKED] Missing disposable MariaDB test credentials',
+    2
+  );
+  assert.equal(blockedM25.overallStatus, 'NOT_EXECUTED');
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), blockedM25),
+    /not executed, blocked, or skipped/i
+  );
+
+  const skippedM25 = { ...makePassingMariadb025Report(), status: 'SKIPPED' };
+  assert.throws(
+    () => evaluateReleaseGate(makePassingCombinedReport(), skippedM25),
+    /not executed, blocked, or skipped/i
+  );
+
+  // 5. Incorrect MariaDB version (e.g., 10.11.8-MariaDB, 11.4.2-MariaDB, or MySQL 8.0.36)
+  for (const badVer of ['10.11.8-MariaDB', '11.4.2-MariaDB', '8.0.36']) {
+    const wrongVerM25 = makePassingMariadb025Report();
+    wrongVerM25.serverVersion = badVer;
+    assert.throws(
+      () => evaluateReleaseGate(makePassingCombinedReport(), wrongVerM25),
+      /incorrect database version/i
+    );
+
+    const wrongVerTest163 = makePassingCombinedReport();
+    wrongVerTest163.results[0].details = `Executed V1-V13 + Migrations 014..025 cleanly on live MariaDB ${badVer}`;
+    assert.throws(
+      () => evaluateReleaseGate(wrongVerTest163, makePassingMariadb025Report()),
+      /TEST-163 must verify MariaDB 11\.4\.13/i
+    );
+  }
+});
+
+test('RELGATE-06: verifyMariadb025Hardening config guard refuses production/staging databases, hosts, and users', () => {
+  const baseEnv = {
+    AURUM_ENV: 'test',
+    NODE_ENV: 'test',
+    AURUM_MARIADB_TEST_HOST: '127.0.0.1',
+    AURUM_MARIADB_TEST_PORT: '3306',
+    AURUM_MARIADB_TEST_USER: 'aurum_test_runner',
+    AURUM_MARIADB_TEST_PASSWORD: 'test-only-password',
+  };
+
+  assert.deepEqual(validateDisposableMariaDbConfig(['--confirm-disposable'], baseEnv), {
+    host: '127.0.0.1',
+    port: 3306,
+    user: 'aurum_test_runner',
+    password: 'test-only-password',
+  });
+
+  // Blocks missing flag or missing credentials with exit code 2
+  assert.throws(
+    () => validateDisposableMariaDbConfig([], baseEnv),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 2
+  );
+  assert.throws(
+    () => validateDisposableMariaDbConfig(['--confirm-disposable'], { AURUM_ENV: 'test', NODE_ENV: 'test' }),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 2
+  );
+
+  // Blocks production & staging databases, hosts, users, and runtime modes with exit code 3
+  for (const unsafeEnv of [
+    { ...baseEnv, MYSQL_DATABASE: 'newsycpt_paid' },
+    { ...baseEnv, MYSQL_DATABASE: 'newsycpt_paidstaged' },
+    { ...baseEnv, AURUM_MARIADB_TEST_DATABASE: 'newsycpt_paidstaged' },
+    { ...baseEnv, AURUM_MARIADB_TEST_HOST: 'staging.aparthotel-aurum.com' },
+    { ...baseEnv, AURUM_MARIADB_TEST_USER: 'newsycpt_admin' },
+    { ...baseEnv, AURUM_MARIADB_TEST_USER: 'root' },
+    { ...baseEnv, AURUM_ENV: 'production', NODE_ENV: 'production' },
+    { ...baseEnv, AURUM_ENV: 'staging', NODE_ENV: 'production' },
+  ]) {
+    assert.throws(
+      () => validateDisposableMariaDbConfig(['--confirm-disposable'], unsafeEnv),
+      (err: unknown) => err instanceof MariaDbDisposableConfigError && err.exitCode === 3
+    );
+  }
+});
+
