@@ -43,6 +43,7 @@ export interface StagingFixturesReport {
   businessTotalCount: number;
   businessStatusCounts: Array<{ recordType: string; verificationStatus: string; count: number }>;
   demoUsersCount: number | null;
+  demoFinancialRecordsCount: number | null;
   taskListTruncated: boolean;
   businessListTruncated: boolean;
   isolation: {
@@ -52,6 +53,9 @@ export interface StagingFixturesReport {
     demoTasksInRealFeedCount: number | null;
     demoBusinessesInPublicFeedCount: number | null;
     demoWalletTransactionsCount: number | null;
+    demoClientDepositsCount: number | null;
+    demoClientFundingAccountsCount: number | null;
+    demoReferralPurchaseCommissionsCount: number | null;
   };
 }
 
@@ -251,6 +255,46 @@ export async function loadStagingFixturesReport(
     : null;
   const demoWalletTransactionsCount = demoWalletTxRow ? Number(demoWalletTxRow.cnt || 0) : null;
 
+  const clientDepositCols = columns.get('client_deposits') || new Set<string>();
+  const clientFundingCols = columns.get('client_funding_accounts') || new Set<string>();
+  const externalClientsAvailable = externalClientCols.has('id') && externalClientCols.has('is_demo');
+  const demoClientDepositsRow = externalClientsAvailable && clientDepositCols.has('client_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM client_deposits cd
+         JOIN external_clients ec ON cd.client_id = ec.id
+         WHERE COALESCE(ec.is_demo, 0) = 1`
+      )
+    : null;
+  const demoClientFundingAccountsRow = externalClientsAvailable && clientFundingCols.has('client_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM client_funding_accounts cfa
+         JOIN external_clients ec ON cfa.client_id = ec.id
+         WHERE COALESCE(ec.is_demo, 0) = 1`
+      )
+    : null;
+  const commissionCols = columns.get('referral_purchase_commissions') || new Set<string>();
+  const demoReferralCommissionsRow = hasUsersTable && usersCols.has('is_demo') &&
+      commissionCols.has('referrer_user_id') && commissionCols.has('referred_user_id')
+    ? await executor.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM referral_purchase_commissions rpc
+         JOIN users ru ON rpc.referrer_user_id = ru.id
+         JOIN users du ON rpc.referred_user_id = du.id
+         WHERE COALESCE(ru.is_demo, 0) = 1 OR COALESCE(du.is_demo, 0) = 1`
+      )
+    : null;
+  const demoClientDepositsCount = demoClientDepositsRow ? Number(demoClientDepositsRow.cnt || 0) : null;
+  const demoClientFundingAccountsCount = demoClientFundingAccountsRow ? Number(demoClientFundingAccountsRow.cnt || 0) : null;
+  const demoReferralPurchaseCommissionsCount = demoReferralCommissionsRow ? Number(demoReferralCommissionsRow.cnt || 0) : null;
+  const financialCounts = [
+    demoWalletTransactionsCount,
+    demoClientDepositsCount,
+    demoClientFundingAccountsCount,
+    demoReferralPurchaseCommissionsCount,
+  ];
+  const demoFinancialRecordsCount = financialCounts.every((value) => value !== null)
+    ? financialCounts.reduce((sum, value) => sum + Number(value || 0), 0)
+    : null;
+
   // Match the actual public task feed predicate; report unknown if required schema is absent.
   const leakedDemoTaskCount = hasTasksTable && hasTaskIsDemo
     ? Number((await executor.queryOne<{ cnt: number }>(
@@ -279,7 +323,7 @@ export async function loadStagingFixturesReport(
   return {
     stagingOnly: true,
     readOnly: true,
-    isolatedFromLiveLedger: leakedDemoTaskCount === 0 && publicDirectoryLeakCount === 0 && demoWalletTransactionsCount === 0 ? true : null,
+    isolatedFromLiveLedger: leakedDemoTaskCount === 0 && publicDirectoryLeakCount === 0 && demoFinancialRecordsCount === 0 ? true : (leakedDemoTaskCount === null || publicDirectoryLeakCount === null || demoFinancialRecordsCount === null ? null : false),
     environment: compatibility.aurumEnv,
     database: compatibility.database,
     compatibilityReason: compatibility.reason,
