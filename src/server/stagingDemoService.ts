@@ -1,6 +1,6 @@
 import express, { RequestHandler, Response } from 'express';
 import { db, IDatabaseExecutor } from './db.ts';
-import { requireAnyPermission } from './rbacService.ts';
+import { requirePermission } from './rbacService.ts';
 import { evaluateStagingDemoCompatibility } from './stagingCompatibility.ts';
 
 export interface StagingDemoTaskItem {
@@ -388,7 +388,7 @@ export function createStagingFixturesRouter(deps: { requireAuth: RequestHandler 
   router.get(
     '/admin/staging/fixtures',
     deps.requireAuth,
-    requireAnyPermission(['dashboard.view', 'tasks.manage', 'directory.manage']),
+    requirePermission('roles.manage'),
     async (req: any, res: Response) => {
       if (req.user?.isDemo) {
         return res.status(403).json({
