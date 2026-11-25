@@ -10528,11 +10528,18 @@ export async function runAutomatedTestSuite(): Promise<{
         }
 
         const mode = String(report.verificationMode || 'UNKNOWN');
+        if (mode === 'PREPROVISIONED_CPANEL') {
+          if (report.isolationVerified !== true || report.ownershipTrackingComplete !== true) {
+            throw new Error(
+              `MariaDB 11.4.13 Mode B verification failed safety proof (isolationVerified=${report.isolationVerified}, ownershipTrackingComplete=${report.ownershipTrackingComplete}).`
+            );
+          }
+        }
         const serverVer = String(report.serverVersion || 'unknown');
         const testA = report.testA_freshInstall || {};
         const cleanupDesc =
           mode === 'PREPROVISIONED_CPANEL'
-            ? `pre-provisioned cPanel DBs cleaned=${(report.cleanedDatabases || []).length}/3, remainingObjects=0, databasesStillExist=${report.preProvisionedDatabasesStillExist}`
+            ? `pre-provisioned cPanel DBs cleaned=${(report.cleanedDatabases || []).length}/3, remainingObjects=0, databasesStillExist=${report.preProvisionedDatabasesStillExist}, isolationVerified=true, ownershipTrackingComplete=true`
             : `disposable DBs dropped=${(report.droppedDatabases || []).length}/${(report.createdDatabases || []).length}`;
 
         return `Executed V1–V25 (including Migration 025) cleanly on live MariaDB ${serverVer} [verificationMode=${mode}]; 25/25 checksums MATCH, V25 status/events VARCHAR(48) verified, ${testA.foreignKeysCount || '>=22'} FKs verified, idempotency/concurrency/rollback/V24-upgrade/partial-resume verified, cleanupVerified=true (${cleanupDesc}).`;

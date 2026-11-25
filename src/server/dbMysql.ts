@@ -702,13 +702,18 @@ export class MysqlDatabase {
    * or if an unrecovered partial/failed migration run is detected (unless allowPartialResume is set).
    * Never records a failed migration in `schema_migrations`.
    */
-  public async runSchemaMigration(options: { dryRun?: boolean; allowPartialResume?: boolean } = {}): Promise<MigrationRunResult> {
+  public async runSchemaMigration(options: {
+    dryRun?: boolean;
+    allowPartialResume?: boolean;
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void;
+  } = {}): Promise<MigrationRunResult> {
     if (!this.pool || !this.isConnected) {
       throw new Error('MySQL pool is not connected');
     }
 
     const dryRun = Boolean(options.dryRun);
     const allowPartialResume = Boolean(options.allowPartialResume);
+    const onDdlExecuted = options.onDdlExecuted;
     const migrationPlan = this.getMigrationPlan();
     const precheck = await this.verifyMigrationState();
 
@@ -776,16 +781,18 @@ export class MysqlDatabase {
 
     const conn = await this.pool.getConnection();
     try {
-      await conn.query(`
+      const createSchemaMigrationsSql = `
         CREATE TABLE IF NOT EXISTS schema_migrations (
           version VARCHAR(100) PRIMARY KEY,
           name VARCHAR(150) NOT NULL,
           applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           checksum VARCHAR(64)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-      `);
+      `;
+      await conn.query(createSchemaMigrationsSql);
+      onDdlExecuted?.(createSchemaMigrationsSql, { phase: 'schema_migrations_bootstrap' });
       await conn.query('ALTER TABLE schema_migrations MODIFY COLUMN version VARCHAR(100) NOT NULL');
-      await conn.query(`
+      const createSchemaMigrationRunsSql = `
         CREATE TABLE IF NOT EXISTS schema_migration_runs (
           version VARCHAR(100) PRIMARY KEY,
           name VARCHAR(150) NOT NULL,
@@ -799,7 +806,9 @@ export class MysqlDatabase {
           updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           completed_at TIMESTAMP NULL DEFAULT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-      `);
+      `;
+      await conn.query(createSchemaMigrationRunsSql);
+      onDdlExecuted?.(createSchemaMigrationRunsSql, { phase: 'schema_migration_runs_bootstrap' });
 
       let totalStatements = 0;
       const newlyApplied: string[] = [];
@@ -859,6 +868,7 @@ export class MysqlDatabase {
             const stmt = statements[i];
             try {
               await conn.query(stmt);
+              onDdlExecuted?.(stmt, { phase: 'migration', version: step.version, order: step.order });
               stepCount++;
               await conn.query(
                 `UPDATE schema_migration_runs

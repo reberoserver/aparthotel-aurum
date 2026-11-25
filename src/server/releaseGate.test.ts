@@ -19,11 +19,14 @@ import {
   assertModeBDatabaseIsolation,
   assertPreProvisionedDatabaseEmpty,
   cleanupPreProvisionedDatabaseObjects,
+  createModeBOwnershipTracker,
   MariaDbDisposableConfigError,
   resolveMariaDbVerificationConfig,
   validateDisposableMariaDbConfig,
   validateMariaDbTestUsername,
   validatePreProvisionedTestDbName,
+  type DatabaseObjectInventory,
+  type ModeBObjectOwnershipInventory,
   type SqlQueryable,
 } from '../../scripts/verifyMariadb025Hardening.ts';
 
@@ -64,6 +67,32 @@ function makePassingMariadb025Report(mode: 'LOCAL_DISPOSABLE' | 'PREPROVISIONED_
         : 'Mode A — Local disposable databases',
     targetMigration: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
     migrationOrderVerified: 25,
+    isolationVerified: true,
+    ownershipTrackingComplete: mode === 'PREPROVISIONED_CPANEL' ? true : undefined,
+    unexpectedObjectsDetected: mode === 'PREPROVISIONED_CPANEL' ? false : undefined,
+    ownershipTracking:
+      mode === 'PREPROVISIONED_CPANEL'
+        ? Object.fromEntries(
+            targetDbs.map((db) => [
+              db,
+              {
+                database: db,
+                initialInventoryCaptured: true,
+                initialObjectCount: 0,
+                ownershipComplete: true,
+                incompleteReasons: [],
+                tables: ['schema_migrations'],
+                views: [],
+                triggers: [],
+                procedures: [],
+                functions: [],
+                events: [],
+                totalTrackedObjects: 1,
+                createdEvents: [{ type: 'TABLE', name: 'schema_migrations', phase: 'TestA' }],
+              },
+            ])
+          )
+        : undefined,
     cleanupVerified: true,
     serverVersion: '11.4.13-MariaDB-ubu2404',
     targetDatabases: targetDbs,
@@ -667,6 +696,12 @@ test('RELGATE-08: Mode A vs Mode B explicit mode separation refuses silent switc
 });
 
 test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, and cleans objects without dropping DB', async () => {
+  const modeBEnv = {
+    AURUM_MARIADB_TEST_DB_FRESH: 'newsycpt_test_fresh',
+    AURUM_MARIADB_TEST_DB_UPGRADE: 'newsycpt_test_upgrade',
+    AURUM_MARIADB_TEST_DB_INTERRUPT: 'newsycpt_test_interrupt',
+  };
+
   // 1. Non-empty DB must block before verification starts (even with valid isolation grants)
   const nonEmptyConn: SqlQueryable = {
     async query(sql: string) {
@@ -687,7 +722,7 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
     },
   };
   await assert.rejects(
-    () => assertPreProvisionedDatabaseEmpty(nonEmptyConn, 'newsycpt_test_fresh'),
+    () => assertPreProvisionedDatabaseEmpty(nonEmptyConn, 'newsycpt_test_fresh', modeBEnv),
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'BLOCKED'
   );
 
@@ -699,7 +734,7 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
     },
   };
   await assert.rejects(
-    () => assertPreProvisionedDatabaseEmpty(mismatchConn, 'newsycpt_test_fresh'),
+    () => assertPreProvisionedDatabaseEmpty(mismatchConn, 'newsycpt_test_fresh', modeBEnv),
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
   );
 
@@ -718,7 +753,7 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
     },
   };
   await assert.rejects(
-    () => assertModeBDatabaseIsolation(prodGrantConn, 'newsycpt_test_fresh'),
+    () => assertModeBDatabaseIsolation(prodGrantConn, 'newsycpt_test_fresh', modeBEnv),
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
   );
 
@@ -737,17 +772,18 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
     },
   };
   await assert.rejects(
-    () => assertModeBDatabaseIsolation(globalGrantConn, 'newsycpt_test_fresh'),
+    () => assertModeBDatabaseIsolation(globalGrantConn, 'newsycpt_test_fresh', modeBEnv),
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
   );
 
-  // 3. Successful Mode B object cleanup drops only objects inside test DB, never executes DROP DATABASE
+  // 3. Successful Mode B object cleanup drops only positively owned objects inside test DB, never executes DROP DATABASE
   const executedSql: string[] = [];
   let objectsCleared = false;
   const cleanupConn: SqlQueryable = {
     async query(sql: string) {
       executedSql.push(sql);
-      if (sql.includes('DROP TABLE IF EXISTS `newsycpt_test_fresh`')) {
+      if (sql.includes('SELECT @@SESSION.FOREIGN_KEY_CHECKS')) return [[{ fk_checks: 1 }], []];
+      if (sql.includes('DROP TABLE IF EXISTS `newsycpt_test_fresh`.`schema_migrations`')) {
         objectsCleared = true;
         return [[], []];
       }
@@ -763,14 +799,29 @@ test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, an
       return [[], []];
     },
   };
+  const emptyInv: DatabaseObjectInventory = {
+    tables: [],
+    views: [],
+    triggers: [],
+    procedures: [],
+    functions: [],
+    routines: [],
+    events: [],
+    totalObjects: 0,
+  };
+  const tracker = createModeBOwnershipTracker('newsycpt_test_fresh', emptyInv);
+  tracker.recordExecutedDdl('CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(100) PRIMARY KEY)', 'TestA');
   const cleanRes = await cleanupPreProvisionedDatabaseObjects(
     cleanupConn,
     'newsycpt_test_fresh',
-    new Set(['newsycpt_test_fresh', 'newsycpt_test_upgrade', 'newsycpt_test_interrupt'])
+    new Set(['newsycpt_test_fresh', 'newsycpt_test_upgrade', 'newsycpt_test_interrupt']),
+    tracker.toInventory()
   );
+  assert.equal(cleanRes.cleanupPassed, true);
   assert.equal(cleanRes.droppedTables.length, 1);
   assert.equal(cleanRes.remainingObjectsCount, 0);
   assert.equal(cleanRes.databaseStillExists, true);
+  assert.equal(cleanRes.sessionStateRestored, true);
   assert.ok(!executedSql.some((s) => /DROP\s+DATABASE/i.test(s)), 'Mode B cleanup must NEVER run DROP DATABASE');
 });
 
@@ -888,5 +939,605 @@ test('RELGATE-12: Node.js 20.20.2 compatibility invariants hold across package m
       `${relPath} must not statically import node:sqlite (unsupported on Node 20.20.2)`
     );
   }
+});
+
+test('RELGATE-13: Strict Mode B grant isolation accepts exact 3-DB grants and rejects unrelated/wildcard/table/routine/role/uninspectable grants', async () => {
+  const modeBEnv = {
+    AURUM_MARIADB_TEST_DB_FRESH: 'newsycpt_test_fresh',
+    AURUM_MARIADB_TEST_DB_UPGRADE: 'newsycpt_test_upgrade',
+    AURUM_MARIADB_TEST_DB_INTERRUPT: 'newsycpt_test_interrupt',
+  };
+
+  function makeGrantConn(opts: {
+    activeDb?: string | null;
+    showGrantsCurrentUser?: string[] | Error;
+    showGrantsEffective?: string[] | Error;
+    roleGrantsMap?: Record<string, string[] | Error>;
+    applicableRoles?: string[] | Error;
+    userPrivileges?: Array<{ PRIVILEGE_TYPE: string }>;
+    schemaPrivileges?: Array<{ TABLE_SCHEMA: string; PRIVILEGE_TYPE: string }> | Error;
+    tablePrivileges?: Array<{ TABLE_SCHEMA: string; TABLE_NAME: string; PRIVILEGE_TYPE: string }>;
+    columnPrivileges?: Array<{ TABLE_SCHEMA: string; TABLE_NAME: string; COLUMN_NAME: string; PRIVILEGE_TYPE: string }>;
+    currentRole?: string;
+  }): SqlQueryable {
+    return {
+      async query(sql: string) {
+        if (sql.includes('SELECT DATABASE()')) {
+          return [[{ db_name: opts.activeDb === undefined ? 'newsycpt_test_fresh' : opts.activeDb }], []];
+        }
+        if (sql.includes('SELECT CURRENT_USER()')) {
+          return [[{ cur_user: 'newsycpt_test@localhost', cur_role: opts.currentRole || 'NONE' }], []];
+        }
+        if (sql.startsWith('SHOW GRANTS FOR CURRENT_USER() USING ')) {
+          const m = /USING\s+`([^`]+)`/i.exec(sql);
+          const rName = m ? m[1] : '';
+          const entry = opts.roleGrantsMap?.[rName];
+          if (entry instanceof Error) throw entry;
+          if (!entry) return [[], []];
+          return [entry.map((g) => ({ [`Grants for ${rName}`]: g })), []];
+        }
+        if (sql.startsWith('SHOW GRANTS FOR `')) {
+          const m = /SHOW GRANTS FOR `([^`]+)`/i.exec(sql);
+          const rName = m ? m[1] : '';
+          const entry = opts.roleGrantsMap?.[rName];
+          if (entry instanceof Error) throw entry;
+          if (!entry) return [[], []];
+          return [entry.map((g) => ({ [`Grants for ${rName}`]: g })), []];
+        }
+        if (sql === 'SHOW GRANTS FOR CURRENT_USER()') {
+          if (opts.showGrantsCurrentUser instanceof Error) throw opts.showGrantsCurrentUser;
+          const lines = opts.showGrantsCurrentUser || [];
+          return [lines.map((g) => ({ 'Grants for newsycpt_test@localhost': g })), []];
+        }
+        if (sql === 'SHOW GRANTS') {
+          if (opts.showGrantsEffective instanceof Error) throw opts.showGrantsEffective;
+          const lines = opts.showGrantsEffective ?? (Array.isArray(opts.showGrantsCurrentUser) ? opts.showGrantsCurrentUser : []);
+          return [lines.map((g) => ({ 'Grants for newsycpt_test@localhost': g })), []];
+        }
+        if (sql.includes('information_schema.APPLICABLE_ROLES')) {
+          if (opts.applicableRoles instanceof Error) throw opts.applicableRoles;
+          return [(opts.applicableRoles || []).map((r) => ({ ROLE_NAME: r })), []];
+        }
+        if (sql.includes('information_schema.USER_PRIVILEGES')) {
+          return [(opts.userPrivileges || []).map((r) => r), []];
+        }
+        if (sql.includes('information_schema.SCHEMA_PRIVILEGES')) {
+          if (opts.schemaPrivileges instanceof Error) throw opts.schemaPrivileges;
+          return [(opts.schemaPrivileges || []).map((r) => r), []];
+        }
+        if (sql.includes('information_schema.TABLE_PRIVILEGES')) {
+          return [(opts.tablePrivileges || []).map((r) => r), []];
+        }
+        if (sql.includes('information_schema.COLUMN_PRIVILEGES')) {
+          return [(opts.columnPrivileges || []).map((r) => r), []];
+        }
+        return [[], []];
+      },
+    };
+  }
+
+  // 1. Correct three-database grants (including MariaDB `\_` escaped formatting) are accepted
+  const validGrants = [
+    "GRANT USAGE ON *.* TO `newsycpt_test`@`localhost` IDENTIFIED BY PASSWORD '*SECRET_HASH_MUST_BE_REDACTED'",
+    "GRANT ALL PRIVILEGES ON `newsycpt\\_test\\_fresh`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt\\_test\\_upgrade`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt\\_test\\_interrupt`.* TO `newsycpt_test`@`localhost`",
+  ];
+  const okReport = await assertModeBDatabaseIsolation(
+    makeGrantConn({ showGrantsCurrentUser: validGrants }),
+    'newsycpt_test_fresh',
+    modeBEnv
+  );
+  assert.equal(okReport.isolated, true);
+  assert.deepEqual(okReport.approvedDatabases, [
+    'newsycpt_test_fresh',
+    'newsycpt_test_upgrade',
+    'newsycpt_test_interrupt',
+  ]);
+
+  // 2. Grant to an unrelated database is rejected (via SHOW GRANTS and via SCHEMA_PRIVILEGES)
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: [
+            ...validGrants,
+            "GRANT SELECT ON `analytics_warehouse`.* TO `newsycpt_test`@`localhost`",
+          ],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /DATABASE_OUTSIDE_ALLOWLIST/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          schemaPrivileges: [{ TABLE_SCHEMA: 'unrelated_cpanel_db', PRIVILEGE_TYPE: 'SELECT' }],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /DATABASE_OUTSIDE_ALLOWLIST/i.test(err.message)
+  );
+
+  // 3. Grant to production database is rejected
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: [
+            ...validGrants,
+            "GRANT SELECT ON `newsycpt\\_paid`.* TO `newsycpt_test`@`localhost`",
+          ],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /PROTECTED_DATABASE_GRANT/i.test(err.message)
+  );
+
+  // 4. Global privileges (or WITH GRANT OPTION) are rejected
+  for (const badGlobal of [
+    "GRANT SELECT, SHOW DATABASES ON *.* TO `newsycpt_test`@`localhost`",
+    "GRANT USAGE ON *.* TO `newsycpt_test`@`localhost` WITH GRANT OPTION",
+  ]) {
+    await assert.rejects(
+      () =>
+        assertModeBDatabaseIsolation(
+          makeGrantConn({ showGrantsCurrentUser: [badGlobal, validGrants[1]] }),
+          'newsycpt_test_fresh',
+          modeBEnv
+        ),
+      (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
+    );
+  }
+
+  // 5. Wildcard database grants are rejected
+  for (const wildcardLine of [
+    "GRANT ALL PRIVILEGES ON `newsycpt\\_%`.* TO `newsycpt_test`@`localhost`",
+    "GRANT ALL PRIVILEGES ON `newsycpt_test_%`.* TO `newsycpt_test`@`localhost`",
+    "GRANT SELECT ON `%`.* TO `newsycpt_test`@`localhost`",
+  ]) {
+    await assert.rejects(
+      () =>
+        assertModeBDatabaseIsolation(
+          makeGrantConn({ showGrantsCurrentUser: [validGrants[0], wildcardLine] }),
+          'newsycpt_test_fresh',
+          modeBEnv
+        ),
+      (err: unknown) =>
+        err instanceof MariaDbDisposableConfigError &&
+        err.verifierStatus === 'FAILED' &&
+        /WILDCARD_GRANTS/i.test(err.message)
+    );
+  }
+
+  // 6. Unexpected table-level and column-level privileges are rejected
+  for (const tblLine of [
+    "GRANT SELECT ON `other_db`.`wallets` TO `newsycpt_test`@`localhost`",
+    "GRANT SELECT ON `newsycpt_test_fresh`.`unexpected_table` TO `newsycpt_test`@`localhost`",
+    "GRANT SELECT (`email`) ON `newsycpt_test_fresh`.`users` TO `newsycpt_test`@`localhost`",
+  ]) {
+    await assert.rejects(
+      () =>
+        assertModeBDatabaseIsolation(
+          makeGrantConn({ showGrantsCurrentUser: [...validGrants, tblLine] }),
+          'newsycpt_test_fresh',
+          modeBEnv
+        ),
+      (err: unknown) =>
+        err instanceof MariaDbDisposableConfigError &&
+        err.verifierStatus === 'FAILED' &&
+        /(TABLE_GRANTS|COLUMN_GRANTS)/i.test(err.message)
+    );
+  }
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          tablePrivileges: [{ TABLE_SCHEMA: 'newsycpt_test_fresh', TABLE_NAME: 'stray_tbl', PRIVILEGE_TYPE: 'SELECT' }],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
+  );
+
+  // 7. Unexpected routine-level privileges are rejected
+  for (const routineLine of [
+    "GRANT EXECUTE ON PROCEDURE `other_db`.`sp_transfer` TO `newsycpt_test`@`localhost`",
+    "GRANT EXECUTE ON FUNCTION `newsycpt_test_fresh`.`fn_helper` TO `newsycpt_test`@`localhost`",
+  ]) {
+    await assert.rejects(
+      () =>
+        assertModeBDatabaseIsolation(
+          makeGrantConn({ showGrantsCurrentUser: [...validGrants, routineLine] }),
+          'newsycpt_test_fresh',
+          modeBEnv
+        ),
+      (err: unknown) =>
+        err instanceof MariaDbDisposableConfigError &&
+        err.verifierStatus === 'FAILED' &&
+        /ROUTINE_GRANTS/i.test(err.message)
+    );
+  }
+
+  // 8. Role-derived privileges outside the allowlist (and uninspectable roles) are rejected
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: [...validGrants, "GRANT `audit_reader` TO `newsycpt_test`@`localhost`"],
+          roleGrantsMap: {
+            audit_reader: ["GRANT SELECT ON `newsycpt\\_paid`.* TO `audit_reader`"],
+          },
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /INHERITED_ROLE_GRANTS/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          applicableRoles: ['opaque_cpanel_role'],
+          roleGrantsMap: {
+            opaque_cpanel_role: new Error('ER_SPECIFIC_ACCESS_DENIED_ERROR'),
+          },
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'BLOCKED' &&
+      /ROLE_GRANTS/i.test(err.message)
+  );
+
+  // 9. Uninspectable grants and restricted metadata fail closed without leaking passwords
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({ showGrantsCurrentUser: new Error('Access denied; password=SUPER_SECRET') }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'BLOCKED'
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: validGrants,
+          schemaPrivileges: new Error('SELECT command denied on SCHEMA_PRIVILEGES'),
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'BLOCKED'
+  );
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({
+          showGrantsCurrentUser: [
+            "GRANT UNRECOGNIZED WEIRD PRIVILEGE CLAUSE IDENTIFIED BY PASSWORD 'TOP_SECRET_HASH'",
+            ...validGrants,
+          ],
+        }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'BLOCKED' &&
+      !err.message.includes('TOP_SECRET_HASH')
+  );
+
+  // 10. Database connection mismatch fails closed
+  await assert.rejects(
+    () =>
+      assertModeBDatabaseIsolation(
+        makeGrantConn({ activeDb: 'newsycpt_test_upgrade', showGrantsCurrentUser: validGrants }),
+        'newsycpt_test_fresh',
+        modeBEnv
+      ),
+    (err: unknown) =>
+      err instanceof MariaDbDisposableConfigError &&
+      err.verifierStatus === 'FAILED' &&
+      /Connection database mismatch/i.test(err.message)
+  );
+});
+
+test('RELGATE-14: Mode B ownership cleanup removes ONLY verifier-owned objects, preserves unexpected objects of every type, checks DB existence, and restores session settings', async () => {
+  const dbName = 'newsycpt_test_fresh';
+  const allowedSet = new Set(['newsycpt_test_fresh', 'newsycpt_test_upgrade', 'newsycpt_test_interrupt']);
+  const emptyInv: DatabaseObjectInventory = {
+    tables: [],
+    views: [],
+    triggers: [],
+    procedures: [],
+    functions: [],
+    routines: [],
+    events: [],
+    totalObjects: 0,
+  };
+
+  function createStatefulDbConn(opts?: {
+    dropThrowsOnTable?: string;
+    hideDbAfterCleanup?: boolean;
+  }) {
+    const state = {
+      tables: new Set<string>(),
+      views: new Set<string>(),
+      triggers: new Set<string>(),
+      procedures: new Set<string>(),
+      functions: new Set<string>(),
+      events: new Set<string>(),
+      fkChecks: 1,
+      dbExists: true,
+    };
+    const executedSql: string[] = [];
+
+    const conn: SqlQueryable = {
+      async query(sql: string) {
+        executedSql.push(sql);
+        if (sql.includes('SELECT @@SESSION.FOREIGN_KEY_CHECKS')) {
+          return [[{ fk_checks: state.fkChecks }], []];
+        }
+        if (sql.startsWith('SET FOREIGN_KEY_CHECKS = 0')) {
+          state.fkChecks = 0;
+          return [[], []];
+        }
+        if (sql.startsWith('SET FOREIGN_KEY_CHECKS = 1')) {
+          state.fkChecks = 1;
+          return [[], []];
+        }
+        if (sql.includes('information_schema.TABLES')) {
+          const rows = [
+            ...[...state.tables].map((t) => ({ TABLE_NAME: t, TABLE_TYPE: 'BASE TABLE' })),
+            ...[...state.views].map((v) => ({ TABLE_NAME: v, TABLE_TYPE: 'VIEW' })),
+          ];
+          return [rows, []];
+        }
+        if (sql.includes('information_schema.TRIGGERS')) {
+          return [[...[...state.triggers].map((t) => ({ TRIGGER_NAME: t }))], []];
+        }
+        if (sql.includes('information_schema.ROUTINES')) {
+          const rows = [
+            ...[...state.procedures].map((p) => ({ ROUTINE_NAME: p, ROUTINE_TYPE: 'PROCEDURE' })),
+            ...[...state.functions].map((f) => ({ ROUTINE_NAME: f, ROUTINE_TYPE: 'FUNCTION' })),
+          ];
+          return [rows, []];
+        }
+        if (sql.includes('information_schema.EVENTS')) {
+          return [[...[...state.events].map((e) => ({ EVENT_NAME: e }))], []];
+        }
+        if (sql.includes('information_schema.SCHEMATA')) {
+          return [state.dbExists ? [{ SCHEMA_NAME: dbName }] : [], []];
+        }
+
+        const dropMatch = /^DROP\s+(TABLE|VIEW|TRIGGER|PROCEDURE|FUNCTION|EVENT)\s+IF EXISTS\s+`([^`]+)`\.`([^`]+)`/i.exec(sql);
+        if (dropMatch) {
+          const kind = dropMatch[1].toUpperCase();
+          const name = dropMatch[3];
+          if (opts?.dropThrowsOnTable && kind === 'TABLE' && name === opts.dropThrowsOnTable) {
+            throw new Error(`Simulated DROP failure on ${name}`);
+          }
+          if (kind === 'TABLE') state.tables.delete(name);
+          if (kind === 'VIEW') state.views.delete(name);
+          if (kind === 'TRIGGER') state.triggers.delete(name);
+          if (kind === 'PROCEDURE') state.procedures.delete(name);
+          if (kind === 'FUNCTION') state.functions.delete(name);
+          if (kind === 'EVENT') state.events.delete(name);
+          if (opts?.hideDbAfterCleanup) state.dbExists = false;
+          return [[], []];
+        }
+
+        return [[], []];
+      },
+    };
+
+    return { conn, state, executedSql };
+  }
+
+  // Important required scenario + all unexpected object categories:
+  // Verifier creates known objects across all 6 object types, while unexpected objects
+  // of every type (table, view, trigger, procedure, function, event) appear during verification.
+  {
+    const { conn, state, executedSql } = createStatefulDbConn();
+    const tracker = createModeBOwnershipTracker(dbName, emptyInv);
+
+    // Track known verifier-created objects via executed DDL
+    tracker.recordExecutedDdl('CREATE TABLE IF NOT EXISTS `verifier_known_tbl` (id INT PRIMARY KEY)', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE VIEW `verifier_known_view` AS SELECT 1', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE TRIGGER `verifier_known_trig` BEFORE INSERT ON `verifier_known_tbl` FOR EACH ROW BEGIN END', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE PROCEDURE `verifier_known_proc`() BEGIN SELECT 1; END', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE FUNCTION `verifier_known_fn`() RETURNS INT RETURN 1', 'TestPhase');
+    tracker.recordExecutedDdl('CREATE EVENT `verifier_known_evt` ON SCHEDULE AT CURRENT_TIMESTAMP DO SELECT 1', 'TestPhase');
+
+    state.tables.add('verifier_known_tbl');
+    state.views.add('verifier_known_view');
+    state.triggers.add('verifier_known_trig');
+    state.procedures.add('verifier_known_proc');
+    state.functions.add('verifier_known_fn');
+    state.events.add('verifier_known_evt');
+
+    // Inject unexpected objects NOT created by the verifier
+    state.tables.add('unexpected_external_table');
+    state.views.add('unexpected_external_view');
+    state.triggers.add('unexpected_external_trigger');
+    state.procedures.add('unexpected_external_proc');
+    state.functions.add('unexpected_external_fn');
+    state.events.add('unexpected_external_event');
+
+    const res = await cleanupPreProvisionedDatabaseObjects(conn, dbName, allowedSet, tracker.toInventory());
+
+    // Only known verifier-created objects were removed
+    assert.deepEqual(res.droppedTables, ['verifier_known_tbl']);
+    assert.deepEqual(res.droppedViews, ['verifier_known_view']);
+    assert.deepEqual(res.droppedTriggers, ['verifier_known_trig']);
+    assert.deepEqual(res.droppedProcedures, ['verifier_known_proc']);
+    assert.deepEqual(res.droppedFunctions, ['verifier_known_fn']);
+    assert.deepEqual(res.droppedEvents, ['verifier_known_evt']);
+    assert.equal(res.droppedObjectsCount, 6);
+
+    // Every unexpected object remained completely untouched in the database
+    assert.deepEqual(state.tables, new Set(['unexpected_external_table']));
+    assert.deepEqual(state.views, new Set(['unexpected_external_view']));
+    assert.deepEqual(state.triggers, new Set(['unexpected_external_trigger']));
+    assert.deepEqual(state.procedures, new Set(['unexpected_external_proc']));
+    assert.deepEqual(state.functions, new Set(['unexpected_external_fn']));
+    assert.deepEqual(state.events, new Set(['unexpected_external_event']));
+
+    assert.deepEqual(res.unexpectedObjectsRemaining.tables, ['unexpected_external_table']);
+    assert.deepEqual(res.unexpectedObjectsRemaining.views, ['unexpected_external_view']);
+    assert.deepEqual(res.unexpectedObjectsRemaining.triggers, ['unexpected_external_trigger']);
+    assert.deepEqual(res.unexpectedObjectsRemaining.procedures, ['unexpected_external_proc']);
+    assert.deepEqual(res.unexpectedObjectsRemaining.functions, ['unexpected_external_fn']);
+    assert.deepEqual(res.unexpectedObjectsRemaining.events, ['unexpected_external_event']);
+    assert.equal(res.unexpectedObjectsRemoved.totalObjects, 0);
+    assert.equal(res.remainingOwnedObjects.totalObjects, 0);
+
+    // Cleanup MUST report failure because unexpected objects remain
+    assert.equal(res.cleanupPassed, false);
+    assert.equal(res.remainingObjectsCount, 6);
+    assert.equal(res.databaseStillExists, true);
+    assert.equal(res.sessionStateRestored, true);
+    assert.equal(state.fkChecks, 1);
+    assert.ok(!executedSql.some((s) => /DROP\s+DATABASE/i.test(s)));
+  }
+
+  // Missing or incomplete ownership metadata preserves all objects and fails cleanup
+  {
+    const { conn, state, executedSql } = createStatefulDbConn();
+    state.tables.add('verifier_known_tbl');
+
+    const missingMetaRes = await cleanupPreProvisionedDatabaseObjects(
+      conn,
+      dbName,
+      allowedSet,
+      undefined as unknown as ModeBObjectOwnershipInventory
+    );
+    assert.equal(missingMetaRes.cleanupPassed, false);
+    assert.equal(missingMetaRes.ownershipVerified, false);
+    assert.equal(missingMetaRes.droppedObjectsCount, 0);
+    assert.deepEqual(state.tables, new Set(['verifier_known_tbl']));
+    assert.ok(!executedSql.some((s) => /^DROP\s+/i.test(s)));
+
+    const trackerIncomplete = createModeBOwnershipTracker(dbName, emptyInv);
+    trackerIncomplete.recordExecutedDdl('CREATE TABLE verifier_known_tbl (id INT)', 'TestA');
+    trackerIncomplete.recordExecutedDdl('CREATE SEQUENCE mysterious_untracked_seq START WITH 1', 'TestA');
+    const incompleteRes = await cleanupPreProvisionedDatabaseObjects(
+      conn,
+      dbName,
+      allowedSet,
+      trackerIncomplete.toInventory()
+    );
+    assert.equal(incompleteRes.cleanupPassed, false);
+    assert.equal(incompleteRes.ownershipComplete, false);
+    assert.equal(incompleteRes.droppedObjectsCount, 0);
+    assert.deepEqual(state.tables, new Set(['verifier_known_tbl']));
+  }
+
+  // Cleanup exceptions do not leave FOREIGN_KEY_CHECKS altered, and missing DB post-cleanup fails
+  {
+    const { conn, state } = createStatefulDbConn({ dropThrowsOnTable: 'failing_tbl' });
+    const tracker = createModeBOwnershipTracker(dbName, emptyInv);
+    tracker.recordExecutedDdl('CREATE TABLE failing_tbl (id INT)', 'TestA');
+    tracker.recordExecutedDdl('CREATE TABLE succeeding_tbl (id INT)', 'TestA');
+    state.tables.add('failing_tbl');
+    state.tables.add('succeeding_tbl');
+
+    const errRes = await cleanupPreProvisionedDatabaseObjects(conn, dbName, allowedSet, tracker.toInventory());
+    assert.equal(errRes.cleanupPassed, false);
+    assert.equal(errRes.sessionStateRestored, true);
+    assert.equal(state.fkChecks, 1, 'FOREIGN_KEY_CHECKS must be restored to 1 even when DROP fails');
+    assert.equal(state.tables.has('failing_tbl'), true);
+    assert.equal(state.tables.has('succeeding_tbl'), false);
+  }
+
+  {
+    const tracker = createModeBOwnershipTracker(dbName, emptyInv);
+    tracker.recordExecutedDdl('CREATE TABLE temp_tbl (id INT)', 'TestA');
+    const { conn: vanishedConn, state } = createStatefulDbConn({ hideDbAfterCleanup: true });
+    state.tables.add('temp_tbl');
+    const vanishedRes = await cleanupPreProvisionedDatabaseObjects(vanishedConn, dbName, allowedSet, tracker.toInventory());
+    assert.equal(vanishedRes.databaseStillExists, false);
+    assert.equal(vanishedRes.cleanupPassed, false);
+  }
+});
+
+test('RELGATE-15: Release gate blocks failed isolation, failed cleanup, incomplete ownership tracking, unexpected objects, synthetic, and NOT_EXECUTED reports', () => {
+  const modeBCombined = makePassingCombinedReport();
+  modeBCombined.results[0].details =
+    'Executed V1–V25 cleanly on live MariaDB 11.4.13-MariaDB [verificationMode=PREPROVISIONED_CPANEL]; cleanupVerified=true.';
+
+  // 1. Failed isolation blocks release
+  const failedIsolation = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  failedIsolation.isolationVerified = false;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, failedIsolation),
+    /isolation was not proven/i
+  );
+
+  // 2. Failed cleanup blocks release
+  const failedCleanup = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  failedCleanup.cleanupVerified = false;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, failedCleanup),
+    /cleanup verification failed/i
+  );
+
+  // 3. Incomplete ownership tracking blocks release
+  const incompleteOwnership = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  incompleteOwnership.ownershipTrackingComplete = false;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, incompleteOwnership),
+    /ownership tracking is missing or incomplete/i
+  );
+  const incompletePerDbOwnership = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  (incompletePerDbOwnership.ownershipTracking as any).newsycpt_test_upgrade.ownershipComplete = false;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, incompletePerDbOwnership),
+    /incomplete Mode B ownership metadata/i
+  );
+
+  // 4. Unexpected remaining objects block release
+  const unexpectedFlag = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  unexpectedFlag.unexpectedObjectsDetected = true;
+  assert.throws(
+    () => evaluateReleaseGate(modeBCombined, unexpectedFlag),
+    /unexpected non-verifier-owned database objects/i
+  );
+
+  // 5. Synthetic reports cannot pass
+  const synth = { ...makePassingMariadb025Report('PREPROVISIONED_CPANEL'), synthetic: true };
+  assert.equal(assessReleaseGateStatus(modeBCombined, synth).gateStatus, 'FAILED');
+
+  // 6. NOT_EXECUTED live MariaDB verification cannot pass
+  const notExec = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  notExec.overallStatus = 'NOT_EXECUTED';
+  notExec.status = 'NOT_EXECUTED';
+  assert.equal(assessReleaseGateStatus(modeBCombined, notExec).gateStatus, 'NOT_EXECUTED');
+  assert.throws(() => evaluateReleaseGate(modeBCombined, notExec), /not executed/i);
 });
 

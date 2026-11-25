@@ -236,8 +236,10 @@ Click **Start** (or **Restart**) in cPanel **Setup Node.js App** and inspect the
 cPanel shared hosting database users typically do **not** have global `CREATE DATABASE` or `DROP DATABASE` privileges and require cPanel-prefixed usernames/databases (`<cpanel_user>_*`). Use explicit **Mode B (`PREPROVISIONED_CPANEL`)** rather than Mode A (`LOCAL_DISPOSABLE`):
 
 1. In cPanel **MySQL Databases**, create:
-   - One dedicated test database user matching an approved test-only suffix, e.g. `newsycpt_test` (with privileges **ONLY** on the 3 test databases below — **never** grant access to `newsycpt_paid` or `newsycpt_paidstaged`).
-   - Three separate, **empty** dedicated test databases matching the strict test naming convention:
+   - One dedicated least-privilege test database user matching an approved test-only suffix, e.g. `newsycpt_test`, with privileges **strictly restricted** to the exact 3 dedicated test databases below:
+     - Allowed: global `USAGE ON *.*` (no `WITH GRANT OPTION`) plus database-level grants strictly on `newsycpt_test_fresh`, `newsycpt_test_upgrade`, and `newsycpt_test_interrupt`.
+     - Forbidden (fail-closed `BLOCKED`/`FAILED`): **any** grant on `newsycpt_paid`, `newsycpt_paidstaged`, or any 4th/unrelated schema; global privileges other than `USAGE`; wildcard database grants (`%`, `*`, `?`, `<cpanel>\_%`); standalone table/column/routine grants (`TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`, `EXECUTE ON PROCEDURE/FUNCTION`); inherited/active roles granting outside-allowlist privileges; or uninspectable cPanel grant metadata (`SHOW GRANTS` / `information_schema` inspection denial).
+   - Three separate, **empty** dedicated test databases matching the strict test naming convention (`0` tables, `0` views, `0` triggers, `0` stored procedures, `0` functions, `0` events):
      - `newsycpt_test_fresh` (fresh V1–V25 install, strict-mode `VARCHAR(48)`, concurrency, idempotency, rollback)
      - `newsycpt_test_upgrade` (V24 -> V25 upgrade with wallet & ledger record preservation)
      - `newsycpt_test_interrupt` (interrupted V25 DDL + `--resume-partial` recovery)
@@ -253,7 +255,10 @@ cPanel shared hosting database users typically do **not** have global `CREATE DA
    AURUM_MARIADB_TEST_DB_INTERRUPT=newsycpt_test_interrupt \
    npm run verify:mariadb025:cpanel
    ```
-   Mode B verifies all 3 databases are empty before starting, never runs `DROP DATABASE`, drops only verifier-created objects, and confirms `0` objects remain afterward while preserving the 3 pre-provisioned databases.
+   Mode B guarantees:
+   - Proves exact 3-database grant isolation via `SHOW GRANTS` + `information_schema` privilege/role inspection before running DDL.
+   - Captures the empty baseline inventory for all 6 object types (`tables`, `views`, `triggers`, `procedures`, `functions`, `events`) and positively tracks every object created during each verification phase (`Test A`, `Test B`, `Test C`).
+   - Never runs `DROP DATABASE`, drops **only** objects with verified positive verifier ownership (refusing cleanup if ownership metadata is missing or incomplete), preserves any unexpected object untouched while failing cleanup (`cleanupVerified=false`), safely saves and restores `@@SESSION.FOREIGN_KEY_CHECKS` in `finally`, and verifies all 3 databases still exist afterward with `0` owned objects remaining.
 
 ---
 

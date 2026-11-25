@@ -473,7 +473,42 @@ export function assessReleaseGateStatus(testResult, mariadb025Result) {
       );
     }
   } else {
-    // Mode B — PREPROVISIONED_CPANEL: DBs must NEVER be created or dropped; only objects cleaned & verified empty
+    // Mode B — PREPROVISIONED_CPANEL: isolation, ownership tracking & object-only cleanup required;
+    // DBs must NEVER be created or dropped.
+    if (mariadb025Result.isolationVerified !== true) {
+      return failGate(
+        'FAILED',
+        'Release blocked: Mode B database grant isolation was not proven (isolationVerified !== true).'
+      );
+    }
+
+    if (mariadb025Result.ownershipTrackingComplete !== true) {
+      return failGate(
+        'FAILED',
+        'Release blocked: Mode B object ownership tracking is missing or incomplete (ownershipTrackingComplete !== true).'
+      );
+    }
+
+    if (mariadb025Result.unexpectedObjectsDetected === true) {
+      return failGate(
+        'FAILED',
+        'Release blocked: unexpected non-verifier-owned database objects were detected during Mode B verification.'
+      );
+    }
+
+    const ownershipMap = mariadb025Result.ownershipTracking;
+    if (ownershipMap && typeof ownershipMap === 'object') {
+      for (const dbName of targetDbs) {
+        const entry = ownershipMap[dbName];
+        if (!entry || entry.initialInventoryCaptured !== true || entry.ownershipComplete !== true) {
+          return failGate(
+            'FAILED',
+            `Release blocked: incomplete Mode B ownership metadata for '${dbName}': ${JSON.stringify(entry ?? null)}`
+          );
+        }
+      }
+    }
+
     const remainingObjMap = mariadb025Result.remainingObjectsAfterCleanup;
     const distinctTarget = new Set(targetDbs.map((d) => String(d).toLowerCase()));
     const allCleanedPresent = targetDbs.every((dbName) => cleanedDbs.includes(dbName));
@@ -529,6 +564,10 @@ export function assessReleaseGateStatus(testResult, mariadb025Result) {
         createdDatabases: createdDbs,
         droppedDatabases: droppedDbs,
         cleanedDatabases: cleanedDbs,
+        isolationVerified:
+          verificationMode === 'PREPROVISIONED_CPANEL' ? Boolean(mariadb025Result.isolationVerified) : true,
+        ownershipTrackingComplete:
+          verificationMode === 'PREPROVISIONED_CPANEL' ? Boolean(mariadb025Result.ownershipTrackingComplete) : undefined,
         preProvisionedDatabasesStillExist:
           verificationMode === 'PREPROVISIONED_CPANEL' ? Boolean(mariadb025Result.preProvisionedDatabasesStillExist) : undefined,
         droppedObjectsCount:

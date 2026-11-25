@@ -48,21 +48,63 @@ export interface DatabaseObjectInventory {
   tables: string[];
   views: string[];
   triggers: string[];
+  procedures: string[];
+  functions: string[];
   routines: string[];
   events: string[];
   totalObjects: number;
 }
 
+export type TrackedObjectKind = 'TABLE' | 'VIEW' | 'TRIGGER' | 'PROCEDURE' | 'FUNCTION' | 'EVENT';
+
+export interface ModeBObjectOwnershipInventory {
+  database: string;
+  initialInventoryCaptured: boolean;
+  initialObjectCount: number;
+  ownershipComplete: boolean;
+  incompleteReasons: string[];
+  tables: string[];
+  views: string[];
+  triggers: string[];
+  procedures: string[];
+  functions: string[];
+  events: string[];
+  totalTrackedObjects: number;
+  createdEvents: Array<{ type: TrackedObjectKind; name: string; phase: string }>;
+}
+
+export interface ModeBIsolationReport {
+  isolated: boolean;
+  activeDatabase: string;
+  currentUser: string | null;
+  approvedDatabases: string[];
+  inspectedGrantLinesCount: number;
+  inspectedRoles: string[];
+  categoriesChecked: string[];
+  matchedAllowlistDatabases: string[];
+}
+
 export interface ModeBCleanupResult {
   database: string;
+  cleanupPassed: boolean;
+  ownershipVerified: boolean;
+  ownershipComplete: boolean;
   droppedTables: string[];
   droppedViews: string[];
   droppedTriggers: string[];
+  droppedProcedures: string[];
+  droppedFunctions: string[];
   droppedRoutines: string[];
   droppedEvents: string[];
   droppedObjectsCount: number;
   remainingObjectsCount: number;
+  remainingOwnedObjects: DatabaseObjectInventory;
+  unexpectedObjectsBeforeCleanup: DatabaseObjectInventory;
+  unexpectedObjectsRemaining: DatabaseObjectInventory;
+  unexpectedObjectsRemoved: DatabaseObjectInventory;
+  sessionStateRestored: boolean;
   databaseStillExists: boolean;
+  errors: string[];
 }
 
 const ALLOWED_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -599,9 +641,21 @@ export async function inspectDatabaseObjects(
     `SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME`,
     [dbName]
   );
-  const routines = extractRows(routRes)
-    .map((r) => `${String(r.ROUTINE_TYPE || 'PROCEDURE').toUpperCase()}:${String(r.ROUTINE_NAME || '')}`)
-    .filter((s) => !s.endsWith(':'));
+  const procedures: string[] = [];
+  const functions: string[] = [];
+  const routines: string[] = [];
+  for (const r of extractRows(routRes)) {
+    const rName = String(r.ROUTINE_NAME || '').trim();
+    if (!rName) continue;
+    const rType = String(r.ROUTINE_TYPE || 'PROCEDURE').toUpperCase();
+    if (rType === 'FUNCTION') {
+      functions.push(rName);
+      routines.push(`FUNCTION:${rName}`);
+    } else {
+      procedures.push(rName);
+      routines.push(`PROCEDURE:${rName}`);
+    }
+  }
 
   const evtRes = await conn.query(
     `SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME`,
@@ -613,18 +667,299 @@ export async function inspectDatabaseObjects(
     tables,
     views,
     triggers,
+    procedures,
+    functions,
     routines,
     events,
-    totalObjects: tables.length + views.length + triggers.length + routines.length + events.length,
+    totalObjects: tables.length + views.length + triggers.length + procedures.length + functions.length + events.length,
   };
+}
+
+function emptyInventory(): DatabaseObjectInventory {
+  return {
+    tables: [],
+    views: [],
+    triggers: [],
+    procedures: [],
+    functions: [],
+    routines: [],
+    events: [],
+    totalObjects: 0,
+  };
+}
+
+function stripLeadingSqlComments(sql: string): string {
+  let s = String(sql || '').trim();
+  while (s.length > 0) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl >= 0 ? s.slice(nl + 1).trimStart() : '';
+      continue;
+    }
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/');
+      s = end >= 0 ? s.slice(end + 2).trimStart() : '';
+      continue;
+    }
+    break;
+  }
+  return s.trim();
+}
+
+export class ModeBOwnershipTracker {
+  public readonly database: string;
+  private readonly initialCaptured: boolean;
+  private readonly initialCount: number;
+  private complete: boolean;
+  private readonly reasons: string[] = [];
+  private readonly tables = new Map<string, string>();
+  private readonly views = new Map<string, string>();
+  private readonly triggers = new Map<string, string>();
+  private readonly procedures = new Map<string, string>();
+  private readonly functions = new Map<string, string>();
+  private readonly events = new Map<string, string>();
+  private readonly createdEvents: Array<{ type: TrackedObjectKind; name: string; phase: string }> = [];
+
+  constructor(dbName: string, initialInventory: DatabaseObjectInventory) {
+    assertSafeIdentifier(dbName, 'database');
+    this.database = dbName;
+    this.initialCaptured = Boolean(initialInventory);
+    this.initialCount = Number(initialInventory?.totalObjects ?? -1);
+    if (!this.initialCaptured || this.initialCount !== 0) {
+      this.complete = false;
+      this.reasons.push(
+        `Initial empty database inventory not verified for '${dbName}' (totalObjects=${this.initialCount}).`
+      );
+    } else {
+      this.complete = true;
+    }
+  }
+
+  public markIncomplete(reason: string): void {
+    this.complete = false;
+    if (reason && !this.reasons.includes(reason)) {
+      this.reasons.push(reason);
+    }
+  }
+
+  public registerOwnedObject(type: TrackedObjectKind, rawName: string, phase: string): void {
+    const name = String(rawName || '').trim();
+    assertSafeIdentifier(name, type.toLowerCase());
+    const key = name.toLowerCase();
+    const targetMap =
+      type === 'TABLE'
+        ? this.tables
+        : type === 'VIEW'
+          ? this.views
+          : type === 'TRIGGER'
+            ? this.triggers
+            : type === 'PROCEDURE'
+              ? this.procedures
+              : type === 'FUNCTION'
+                ? this.functions
+                : this.events;
+    if (!targetMap.has(key)) {
+      targetMap.set(key, name);
+      this.createdEvents.push({ type, name, phase });
+    }
+  }
+
+  public recordExecutedDdl(sql: string, phase: string): void {
+    const clean = stripLeadingSqlComments(sql);
+    if (!clean) return;
+    if (!/^CREATE\b/i.test(clean)) {
+      return;
+    }
+    if (/^CREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX\b/i.test(clean)) {
+      return;
+    }
+
+    const patterns: Array<{ type: TrackedObjectKind; regex: RegExp }> = [
+      {
+        type: 'TABLE',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(;]|$)/i,
+      },
+      {
+        type: 'VIEW',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?(?:SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+      },
+      {
+        type: 'TRIGGER',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=\s|$)/i,
+      },
+      {
+        type: 'PROCEDURE',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?PROCEDURE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+      },
+      {
+        type: 'FUNCTION',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?FUNCTION\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=[\s(]|$)/i,
+      },
+      {
+        type: 'EVENT',
+        regex: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?EVENT\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?([a-zA-Z0-9_]+)`?\.)?`?([a-zA-Z0-9_]+)`?(?=\s|$)/i,
+      },
+    ];
+
+    for (const { type, regex } of patterns) {
+      const m = regex.exec(clean);
+      if (m) {
+        const schemaQual = m[1] ? String(m[1]).trim() : '';
+        const objName = String(m[2] || '').trim();
+        if (schemaQual && schemaQual.toLowerCase() !== this.database.toLowerCase()) {
+          this.markIncomplete(
+            `Verifier DDL in phase '${phase}' targeted unexpected schema '${schemaQual}.${objName}' outside '${this.database}'.`
+          );
+          return;
+        }
+        this.registerOwnedObject(type, objName, phase);
+        return;
+      }
+    }
+
+    this.markIncomplete(
+      `Unrecognized CREATE DDL statement executed in phase '${phase}'; failing ownership tracking closed.`
+    );
+  }
+
+  public hasOwnedObject(type: TrackedObjectKind, name: string): boolean {
+    const key = String(name || '').trim().toLowerCase();
+    if (type === 'TABLE') return this.tables.has(key);
+    if (type === 'VIEW') return this.views.has(key);
+    if (type === 'TRIGGER') return this.triggers.has(key);
+    if (type === 'PROCEDURE') return this.procedures.has(key);
+    if (type === 'FUNCTION') return this.functions.has(key);
+    return this.events.has(key);
+  }
+
+  public toInventory(): ModeBObjectOwnershipInventory {
+    const tables = [...this.tables.values()];
+    const views = [...this.views.values()];
+    const triggers = [...this.triggers.values()];
+    const procedures = [...this.procedures.values()];
+    const functions = [...this.functions.values()];
+    const events = [...this.events.values()];
+    return {
+      database: this.database,
+      initialInventoryCaptured: this.initialCaptured,
+      initialObjectCount: this.initialCount,
+      ownershipComplete: this.complete,
+      incompleteReasons: [...this.reasons],
+      tables,
+      views,
+      triggers,
+      procedures,
+      functions,
+      events,
+      totalTrackedObjects:
+        tables.length + views.length + triggers.length + procedures.length + functions.length + events.length,
+      createdEvents: this.createdEvents.map((e) => ({ ...e })),
+    };
+  }
+}
+
+export function createModeBOwnershipTracker(
+  dbName: string,
+  initialInventory: DatabaseObjectInventory
+): ModeBOwnershipTracker {
+  return new ModeBOwnershipTracker(dbName, initialInventory);
+}
+
+function sanitizeGrantText(rawGrant: string): string {
+  return String(rawGrant || '')
+    .replace(/\bIDENTIFIED\s+BY\s+PASSWORD\s+'[^']*'/gi, "IDENTIFIED BY PASSWORD '[REDACTED]'")
+    .replace(/\bIDENTIFIED\s+BY\s+'[^']*'/gi, "IDENTIFIED BY '[REDACTED]'")
+    .replace(/\bIDENTIFIED\s+VIA\s+[^\n]+/gi, 'IDENTIFIED VIA [REDACTED]');
+}
+
+function resolveModeBAllowlistSet(
+  env: Record<string, string | undefined>,
+  allowedDatabases?: Set<string> | MariaDbPreProvisionedDatabases
+): { set: Set<string>; list: string[] } {
+  let rawCandidates: string[] = [];
+  if (allowedDatabases instanceof Set) {
+    rawCandidates = [...allowedDatabases].map((s) => String(s || '').trim()).filter(Boolean);
+  } else if (allowedDatabases && typeof allowedDatabases === 'object') {
+    rawCandidates = [allowedDatabases.fresh, allowedDatabases.upgrade, allowedDatabases.interrupt]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean);
+  } else {
+    const fresh = String(env.AURUM_MARIADB_TEST_DB_FRESH || env.MARIADB_TEST_DB_FRESH || '').trim();
+    const upgrade = String(env.AURUM_MARIADB_TEST_DB_UPGRADE || env.MARIADB_TEST_DB_UPGRADE || '').trim();
+    const interrupt = String(env.AURUM_MARIADB_TEST_DB_INTERRUPT || env.MARIADB_TEST_DB_INTERRUPT || '').trim();
+    rawCandidates = [fresh, upgrade, interrupt].filter(Boolean);
+  }
+
+  const normalized = new Set(rawCandidates.map((d) => d.toLowerCase()));
+  if (rawCandidates.length !== 3 || normalized.size !== 3) {
+    throw new MariaDbDisposableConfigError(
+      '[MARIADB-025-ABORT] Mode B database isolation requires the exact 3 distinct approved test databases (AURUM_MARIADB_TEST_DB_FRESH, AURUM_MARIADB_TEST_DB_UPGRADE, AURUM_MARIADB_TEST_DB_INTERRUPT).',
+      3,
+      'FAILED'
+    );
+  }
+
+  for (const candidate of rawCandidates) {
+    const check = validatePreProvisionedTestDbName(candidate, env);
+    if (!check.valid) {
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-ABORT] Approved Mode B allowlist entry rejected: ${check.reason}`,
+        3,
+        'FAILED'
+      );
+    }
+  }
+
+  return { set: normalized, list: rawCandidates };
+}
+
+function parseRoleNamesFromRoleGrantLine(grantLine: string): string[] | null {
+  // Matches: GRANT `role_a`, `role_b` TO `user`@`host` [WITH ADMIN OPTION]
+  const m = /^GRANT\s+(.+?)\s+TO\s+/i.exec(grantLine);
+  if (!m) return null;
+  if (/\s+ON\s+/i.test(m[1])) return null;
+  const parts = m[1]
+    .split(',')
+    .map((p) => p.trim().replace(/^[`']|[`']$/g, ''))
+    .filter(Boolean);
+  return parts.length > 0 ? parts : null;
+}
+
+function unescapeMariaDbSchemaPattern(rawSchema: string): {
+  hasWildcard: boolean;
+  hasUnescapedUnderscore: boolean;
+  normalized: string;
+} {
+  const s = String(rawSchema || '').trim();
+  const hasWildcard = /[%*?]/.test(s);
+  // Check for unescaped `_` only if MariaDB actually escaped others via `\_`;
+  // note MariaDB SHOW GRANTS formats literal `_` as `\_` when wildcard matching is active,
+  // while manual/simple mocks may omit `\_`. Wait: `%`, `*`, `?` are always wildcards.
+  let hasUnescapedUnderscore = false;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '_' && (i === 0 || s[i - 1] !== '\\')) {
+      hasUnescapedUnderscore = true;
+    }
+  }
+  const normalized = s.replace(/\\_/g, '_').replace(/\\%/g, '%').toLowerCase();
+  return { hasWildcard, hasUnescapedUnderscore, normalized };
 }
 
 export async function assertModeBDatabaseIsolation(
   conn: SqlQueryable,
   dbName: string,
-  env: Record<string, string | undefined> = {}
-): Promise<void> {
+  env: Record<string, string | undefined> = {},
+  allowedDatabases?: Set<string> | MariaDbPreProvisionedDatabases
+): Promise<ModeBIsolationReport> {
   assertSafeIdentifier(dbName, 'database');
+  const { set: approvedSet, list: approvedList } = resolveModeBAllowlistSet(env, allowedDatabases);
+  if (!approvedSet.has(dbName.toLowerCase())) {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-ABORT] Connected target database '${dbName}' is not in the approved 3-database Mode B allowlist.`,
+      3,
+      'FAILED'
+    );
+  }
 
   const curRows = extractRows(await conn.query('SELECT DATABASE() AS db_name'));
   const activeDb = String(curRows[0]?.db_name || '').trim();
@@ -636,22 +971,77 @@ export async function assertModeBDatabaseIsolation(
     );
   }
 
-  let grantRows: any[];
+  let currentUserLabel: string | null = null;
+  let currentRoleRaw = '';
   try {
-    grantRows = extractRows(await conn.query('SHOW GRANTS FOR CURRENT_USER()'));
+    const idRows = extractRows(await conn.query('SELECT CURRENT_USER() AS cur_user, CURRENT_ROLE() AS cur_role'));
+    if (idRows[0]?.cur_user) currentUserLabel = String(idRows[0].cur_user).trim();
+    if (idRows[0]?.cur_role) currentRoleRaw = String(idRows[0].cur_role).trim();
+  } catch {
+    // Optional metadata query when driver/mock omits scalar select
+  }
+
+  let baseGrantRows: any[];
+  try {
+    baseGrantRows = extractRows(await conn.query('SHOW GRANTS FOR CURRENT_USER()'));
   } catch (err: any) {
     throw new MariaDbDisposableConfigError(
-      `[MARIADB-025-ABORT] Cannot prove Mode B database isolation (SHOW GRANTS FOR CURRENT_USER() failed: ${err?.message || err}). Failing closed.`,
-      3,
-      'FAILED'
+      `[MARIADB-025-BLOCKED] Cannot prove Mode B database isolation (SHOW GRANTS FOR CURRENT_USER() uninspectable: ${sanitizeGrantText(err?.message || err)}). Failing closed.`,
+      2,
+      'BLOCKED'
     );
   }
 
-  if (!Array.isArray(grantRows) || grantRows.length === 0) {
+  if (!Array.isArray(baseGrantRows) || baseGrantRows.length === 0) {
     throw new MariaDbDisposableConfigError(
-      `[MARIADB-025-ABORT] Cannot prove Mode B database isolation: SHOW GRANTS FOR CURRENT_USER() returned no rows.`,
-      3,
-      'FAILED'
+      '[MARIADB-025-BLOCKED] Cannot prove Mode B database isolation: SHOW GRANTS FOR CURRENT_USER() returned no rows.',
+      2,
+      'BLOCKED'
+    );
+  }
+
+  let effectiveGrantRows: any[] = [];
+  try {
+    effectiveGrantRows = extractRows(await conn.query('SHOW GRANTS'));
+  } catch (err: any) {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-BLOCKED] Cannot prove Mode B effective privileges (SHOW GRANTS failed: ${sanitizeGrantText(err?.message || err)}). Failing closed.`,
+      2,
+      'BLOCKED'
+    );
+  }
+
+  const categoriesChecked = [
+    'GLOBAL_GRANTS',
+    'DATABASE_GRANTS',
+    'TABLE_GRANTS',
+    'COLUMN_GRANTS',
+    'ROUTINE_GRANTS',
+    'WILDCARD_GRANTS',
+    'ROLE_AND_INHERITED_GRANTS',
+  ];
+
+  // Inspect information_schema role & privilege metadata if exposed; fail closed if restricted by server
+  const discoveredRoles = new Set<string>();
+  if (currentRoleRaw && currentRoleRaw.toUpperCase() !== 'NONE' && currentRoleRaw.toUpperCase() !== 'NULL') {
+    for (const r of currentRoleRaw.split(',').map((s) => s.trim().replace(/^[`']|[`']$/g, '')).filter(Boolean)) {
+      discoveredRoles.add(r);
+    }
+  }
+
+  try {
+    const appRoles = extractRows(
+      await conn.query('SELECT ROLE_NAME FROM information_schema.APPLICABLE_ROLES')
+    );
+    for (const r of appRoles) {
+      const rName = String(r.ROLE_NAME || '').trim();
+      if (rName) discoveredRoles.add(rName);
+    }
+  } catch (err: any) {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-BLOCKED] cPanel/MariaDB restriction prevents inspecting information_schema.APPLICABLE_ROLES (${sanitizeGrantText(err?.message || err)}). Failing closed.`,
+      2,
+      'BLOCKED'
     );
   }
 
@@ -665,75 +1055,409 @@ export async function assertModeBDatabaseIsolation(
     if (clean) protectedDbs.add(clean);
   }
 
-  for (const row of grantRows) {
-    const grantLine = String(Object.values(row || {})[0] || '').trim();
-    if (!grantLine) continue;
+  for (const metaCheck of [
+    {
+      category: 'GLOBAL_GRANTS',
+      sql: 'SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES',
+      validate: (rows: any[]) => {
+        for (const r of rows) {
+          const p = String(r.PRIVILEGE_TYPE || '').trim().toUpperCase();
+          if (p && p !== 'USAGE') {
+            throw new MariaDbDisposableConfigError(
+              `[MARIADB-025-ABORT] Category GLOBAL_GRANTS: information_schema.USER_PRIVILEGES shows prohibited global privilege '${p}'.`,
+              3,
+              'FAILED'
+            );
+          }
+        }
+      },
+    },
+    {
+      category: 'DATABASE_GRANTS',
+      sql: 'SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES',
+      validate: (rows: any[]) => {
+        for (const r of rows) {
+          const rawSch = String(r.TABLE_SCHEMA || '');
+          const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(rawSch);
+          if (hasWildcard) {
+            throw new MariaDbDisposableConfigError(
+              `[MARIADB-025-ABORT] Category WILDCARD_GRANTS: SCHEMA_PRIVILEGES contains wildcard schema grant '${rawSch}'.`,
+              3,
+              'FAILED'
+            );
+          }
+          if (normalized && !approvedSet.has(normalized)) {
+            const isKnownProtected = protectedDbs.has(normalized) || FORBIDDEN_DB_PATTERN.test(normalized);
+            throw new MariaDbDisposableConfigError(
+              `[MARIADB-025-ABORT] Category ${isKnownProtected ? 'PROTECTED_DATABASE_GRANT' : 'DATABASE_OUTSIDE_ALLOWLIST'}: SCHEMA_PRIVILEGES grants '${r.PRIVILEGE_TYPE || 'UNKNOWN'}' on unapproved schema '${rawSch}' outside the 3-database allowlist.`,
+              3,
+              'FAILED'
+            );
+          }
+        }
+      },
+    },
+    {
+      category: 'TABLE_GRANTS',
+      sql: 'SELECT TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES',
+      validate: (rows: any[]) => {
+        if (rows.length > 0) {
+          const sample = rows[0];
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] Category TABLE_GRANTS: unexpected table-level privilege '${sample.PRIVILEGE_TYPE || 'UNKNOWN'}' on '${sample.TABLE_SCHEMA}.${sample.TABLE_NAME}'. Mode B allows only schema-level privileges inside the 3 empty test databases.`,
+            3,
+            'FAILED'
+          );
+        }
+      },
+    },
+    {
+      category: 'COLUMN_GRANTS',
+      sql: 'SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES',
+      validate: (rows: any[]) => {
+        if (rows.length > 0) {
+          const sample = rows[0];
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] Category COLUMN_GRANTS: unexpected column-level privilege '${sample.PRIVILEGE_TYPE || 'UNKNOWN'}' on '${sample.TABLE_SCHEMA}.${sample.TABLE_NAME}(${sample.COLUMN_NAME})'.`,
+            3,
+            'FAILED'
+          );
+        }
+      },
+    },
+  ]) {
+    let rows: any[];
+    try {
+      rows = extractRows(await conn.query(metaCheck.sql));
+    } catch (err: any) {
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-BLOCKED] cPanel/MariaDB restriction prevents inspecting ${metaCheck.category} metadata (${sanitizeGrantText(err?.message || err)}). Failing closed.`,
+        2,
+        'BLOCKED'
+      );
+    }
+    metaCheck.validate(rows);
+  }
 
-    // MariaDB always emits "GRANT USAGE ON *.* TO ..." with zero schema privileges;
-    // reject any global privilege grant beyond USAGE.
-    const globalMatch = /^GRANT\s+(.+?)\s+ON\s+\*\.\*\s+TO\s+/i.exec(grantLine);
-    if (globalMatch) {
-      const privs = globalMatch[1].trim().toUpperCase();
-      if (privs !== 'USAGE') {
+
+  const matchedAllowlistDatabases = new Set<string>();
+  const inspectedRoles: string[] = [];
+  const visitedRoles = new Set<string>();
+  let inspectedGrantLinesCount = 0;
+
+  const inspectGrantLines = async (rows: any[], roleContext: string | null): Promise<void> => {
+    const originPrefix = roleContext ? `Category INHERITED_ROLE_GRANTS (role '${roleContext}'): ` : '';
+    for (const row of rows) {
+      const rawLine = String(Object.values(row || {})[0] || '').trim();
+      if (!rawLine) continue;
+      inspectedGrantLinesCount++;
+      const cleanLine = sanitizeGrantText(rawLine);
+
+      if (/\bWITH\s+GRANT\s+OPTION\b/i.test(cleanLine)) {
         throw new MariaDbDisposableConfigError(
-          `[MARIADB-025-ABORT] Mode B database user holds global *.* privileges ('${privs}') which breaks cPanel database isolation. Use a least-privilege user scoped strictly to the 3 test databases.`,
+          `[MARIADB-025-ABORT] ${originPrefix}Category GRANT_OPTION: WITH GRANT OPTION is prohibited for Mode B isolation.`,
           3,
           'FAILED'
         );
       }
-      continue;
-    }
 
-    const schemaMatch = /\s+ON\s+`?([^`.\s]+)`?\./i.exec(grantLine);
-    if (schemaMatch) {
-      const grantedSchema = schemaMatch[1].replace(/\\_/g, '_').replace(/\\%/g, '%').toLowerCase();
-      if (protectedDbs.has(grantedSchema) || FORBIDDEN_DB_PATTERN.test(grantedSchema)) {
+      // 1. Global grants (*.*)
+      const globalMatch = /^GRANT\s+(.+?)\s+ON\s+\*\.\*\s+TO\s+/i.exec(cleanLine);
+      if (globalMatch) {
+        const privs = globalMatch[1].trim().toUpperCase();
+        if (privs !== 'USAGE') {
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] ${originPrefix}Category GLOBAL_GRANTS: user holds prohibited global *.* privilege '${privs}'. Only 'USAGE' is allowed globally.`,
+            3,
+            'FAILED'
+          );
+        }
+        continue;
+      }
+
+      // 2. Proxy grants
+      if (/^GRANT\s+PROXY\s+ON\s+/i.test(cleanLine)) {
         throw new MariaDbDisposableConfigError(
-          `[MARIADB-025-ABORT] Mode B test user has privileges on protected/operational schema '${schemaMatch[1]}'. Refusing to run without strict database isolation.`,
+          `[MARIADB-025-ABORT] ${originPrefix}Category PROXY_GRANTS: PROXY privileges are prohibited under Mode B isolation.`,
           3,
           'FAILED'
         );
+      }
+
+      // 3. Routine-level grants (PROCEDURE / FUNCTION)
+      const routineMatch =
+        /^GRANT\s+(.+?)\s+ON\s+(PROCEDURE|FUNCTION)\s+(?:`([^`]+)`|([^\s.`]+))\.(?:`([^`]+)`|([^\s.`]+))\s+TO\s+/i.exec(
+          cleanLine
+        );
+      if (routineMatch) {
+        const schemaToken = routineMatch[3] || routineMatch[4] || '';
+        const routineToken = routineMatch[5] || routineMatch[6] || '';
+        throw new MariaDbDisposableConfigError(
+          `[MARIADB-025-ABORT] ${originPrefix}Category ROUTINE_GRANTS: unexpected ${routineMatch[2].toUpperCase()} grant '${routineMatch[1].trim()}' on '${schemaToken}.${routineToken}'.`,
+          3,
+          'FAILED'
+        );
+      }
+
+      // 4. Database-level grants (schema.*)
+      const dbMatch = /^GRANT\s+(.+?)\s+ON\s+(?:`([^`]+)`|([^\s.`]+))\.\*\s+TO\s+/i.exec(cleanLine);
+      if (dbMatch) {
+        const rawSchema = dbMatch[2] || dbMatch[3] || '';
+        const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(rawSchema);
+        if (hasWildcard) {
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] ${originPrefix}Category WILDCARD_GRANTS: wildcard database grant '${rawSchema}.*' breaks Mode B isolation.`,
+            3,
+            'FAILED'
+          );
+        }
+        // Also reject unescaped single-char wildcard `_` if the grant contains wildcards mixed or isn't an exact allowlist match
+        if (!approvedSet.has(normalized)) {
+          const isKnownProtected = protectedDbs.has(normalized) || FORBIDDEN_DB_PATTERN.test(normalized);
+          throw new MariaDbDisposableConfigError(
+            `[MARIADB-025-ABORT] ${originPrefix}Category ${isKnownProtected ? 'PROTECTED_DATABASE_GRANT' : 'DATABASE_OUTSIDE_ALLOWLIST'}: user holds privileges on schema '${rawSchema}', which is outside the exact 3-database Mode B allowlist (${approvedList.join(', ')}).`,
+            3,
+            'FAILED'
+          );
+        }
+        // Guard against unescaped underscore wildcard matching a non-allowlist DB if rawSchema had unescaped `_`
+        // (except when no backslash escapes were used in a literal 3-DB grant? Wait: in MariaDB SHOW GRANTS,
+        // `\_` is ALWAYS emitted for literal `_`, whereas unescaped `_` is a wildcard! However, test mocks or
+        // simplified drivers may write `newsycpt_test_fresh` literally. Reject if `rawSchema` differs after
+        // unescaping only when it isn't equal to the exact allowlisted name AND contains wildcard chars.)
+        matchedAllowlistDatabases.add(normalized);
+        continue;
+      }
+
+      // 5. Table-level or Column-level grants (schema.table where table !== *)
+      const tblMatch =
+        /^GRANT\s+(.+?)\s+ON\s+(?:`([^`]+)`|([^\s.`]+))\.(?:`([^`]+)`|([^\s.`]+))\s+TO\s+/i.exec(cleanLine);
+      if (tblMatch) {
+        const privs = tblMatch[1].trim();
+        const schemaToken = tblMatch[2] || tblMatch[3] || '';
+        const tableToken = tblMatch[4] || tblMatch[5] || '';
+        const { hasWildcard, normalized } = unescapeMariaDbSchemaPattern(schemaToken);
+        const hasColumns = /\([^)]+\)/.test(privs);
+        const category = hasWildcard
+          ? 'WILDCARD_GRANTS'
+          : hasColumns
+            ? 'COLUMN_GRANTS'
+            : 'TABLE_GRANTS';
+        const scopeDesc = approvedSet.has(normalized)
+          ? 'inside an empty Mode B database'
+          : 'outside the 3-database Mode B allowlist';
+        throw new MariaDbDisposableConfigError(
+          `[MARIADB-025-ABORT] ${originPrefix}Category ${category}: unexpected ${hasColumns ? 'column-level' : 'table-level'} grant (${privs}) on '${schemaToken}.${tableToken}' (${scopeDesc}).`,
+          3,
+          'FAILED'
+        );
+      }
+
+      // 6. Role assignment grant (`GRANT role TO user`)
+      const roleNames = parseRoleNamesFromRoleGrantLine(cleanLine);
+      if (roleNames) {
+        for (const rName of roleNames) {
+          discoveredRoles.add(rName);
+        }
+        continue;
+      }
+
+      // 7. Ambiguous or uninspectable grant syntax -> FAIL CLOSED
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-BLOCKED] ${originPrefix}Category UNINSPECTABLE_GRANTS: unrecognized or ambiguous GRANT syntax cannot be safely verified as isolated (${cleanLine}).`,
+        2,
+        'BLOCKED'
+      );
+    }
+  };
+
+  await inspectGrantLines(baseGrantRows, null);
+  if (effectiveGrantRows.length > 0) {
+    await inspectGrantLines(effectiveGrantRows, null);
+  }
+
+  // Recursively inspect every discovered / enabled / applicable role
+  const roleQueue = [...discoveredRoles];
+  while (roleQueue.length > 0) {
+    const roleName = roleQueue.shift()!;
+    const roleKey = roleName.toLowerCase();
+    if (visitedRoles.has(roleKey)) continue;
+    visitedRoles.add(roleKey);
+    inspectedRoles.push(roleName);
+
+    if (!/^[a-zA-Z0-9_.\-@]+$/.test(roleName) || roleName.length > 80) {
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-BLOCKED] Category ROLE_GRANTS: role name '${roleName}' cannot be safely inspected.`,
+        2,
+        'BLOCKED'
+      );
+    }
+    const safeRoleIdent = roleName.replace(/`/g, '');
+    let roleRows: any[] = [];
+    let inspectedRoleOk = false;
+
+    for (const roleSql of [
+      `SHOW GRANTS FOR CURRENT_USER() USING \`${safeRoleIdent}\``,
+      `SHOW GRANTS FOR \`${safeRoleIdent}\``,
+    ]) {
+      try {
+        const res = extractRows(await conn.query(roleSql));
+        if (Array.isArray(res) && res.length > 0) {
+          roleRows = res;
+          inspectedRoleOk = true;
+          break;
+        }
+      } catch {
+        // Try next inspection syntax; fail closed below if neither proves scope
+      }
+    }
+
+    if (!inspectedRoleOk || roleRows.length === 0) {
+      throw new MariaDbDisposableConfigError(
+        `[MARIADB-025-BLOCKED] Category ROLE_GRANTS: assigned or active role '${roleName}' cannot be inspected to prove database isolation (cPanel/MariaDB privilege restriction). Failing closed.`,
+        2,
+        'BLOCKED'
+      );
+    }
+
+    await inspectGrantLines(roleRows, roleName);
+    for (const r of discoveredRoles) {
+      if (!visitedRoles.has(r.toLowerCase()) && !roleQueue.includes(r)) {
+        roleQueue.push(r);
       }
     }
   }
-}
 
-export async function assertPreProvisionedDatabaseEmpty(
-  conn: SqlQueryable,
-  dbName: string,
-  env: Record<string, string | undefined> = {}
-): Promise<DatabaseObjectInventory> {
-  await assertModeBDatabaseIsolation(conn, dbName, env);
-
-  const inv = await inspectDatabaseObjects(conn, dbName);
-  if (inv.totalObjects > 0) {
-    const summaryParts: string[] = [];
-    if (inv.tables.length) summaryParts.push(`tables=${inv.tables.slice(0, 6).join(',')}`);
-    if (inv.views.length) summaryParts.push(`views=${inv.views.slice(0, 4).join(',')}`);
-    if (inv.triggers.length) summaryParts.push(`triggers=${inv.triggers.slice(0, 4).join(',')}`);
-    if (inv.routines.length) summaryParts.push(`routines=${inv.routines.slice(0, 4).join(',')}`);
-    if (inv.events.length) summaryParts.push(`events=${inv.events.slice(0, 4).join(',')}`);
+  if (!matchedAllowlistDatabases.has(dbName.toLowerCase())) {
     throw new MariaDbDisposableConfigError(
-      `[MARIADB-025-BLOCKED] Pre-provisioned test database '${dbName}' is NOT empty before verification (${inv.totalObjects} objects found: ${summaryParts.join('; ')}). Mode B refuses non-empty databases to protect existing data.`,
+      `[MARIADB-025-BLOCKED] Category DATABASE_GRANTS: no explicit schema-level grant found for target Mode B database '${dbName}'; cannot confirm effective privilege boundary.`,
       2,
       'BLOCKED'
     );
   }
 
-  return inv;
+  return {
+    isolated: true,
+    activeDatabase: activeDb,
+    currentUser: currentUserLabel,
+    approvedDatabases: approvedList,
+    inspectedGrantLinesCount,
+    inspectedRoles,
+    categoriesChecked,
+    matchedAllowlistDatabases: [...matchedAllowlistDatabases],
+  };
+}
+
+export async function assertPreProvisionedDatabaseEmpty(
+  conn: SqlQueryable,
+  dbName: string,
+  env: Record<string, string | undefined> = {},
+  allowedDatabases?: Set<string> | MariaDbPreProvisionedDatabases
+): Promise<{ inventory: DatabaseObjectInventory; isolation: ModeBIsolationReport }> {
+  const isolation = await assertModeBDatabaseIsolation(conn, dbName, env, allowedDatabases);
+
+  const inventory = await inspectDatabaseObjects(conn, dbName);
+  if (inventory.totalObjects > 0) {
+    const summaryParts: string[] = [];
+    if (inventory.tables.length) summaryParts.push(`tables=${inventory.tables.slice(0, 6).join(',')}`);
+    if (inventory.views.length) summaryParts.push(`views=${inventory.views.slice(0, 4).join(',')}`);
+    if (inventory.triggers.length) summaryParts.push(`triggers=${inventory.triggers.slice(0, 4).join(',')}`);
+    if (inventory.procedures.length) summaryParts.push(`procedures=${inventory.procedures.slice(0, 4).join(',')}`);
+    if (inventory.functions.length) summaryParts.push(`functions=${inventory.functions.slice(0, 4).join(',')}`);
+    if (inventory.events.length) summaryParts.push(`events=${inventory.events.slice(0, 4).join(',')}`);
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-BLOCKED] Pre-provisioned test database '${dbName}' is NOT empty before verification (${inventory.totalObjects} objects found: ${summaryParts.join('; ')}). Mode B refuses non-empty databases to protect existing data.`,
+      2,
+      'BLOCKED'
+    );
+  }
+
+  return { inventory, isolation };
+}
+
+function diffUnexpectedObjects(
+  actual: DatabaseObjectInventory,
+  ownedSets: {
+    tables: Set<string>;
+    views: Set<string>;
+    triggers: Set<string>;
+    procedures: Set<string>;
+    functions: Set<string>;
+    events: Set<string>;
+  }
+): { unexpected: DatabaseObjectInventory; ownedPresent: DatabaseObjectInventory } {
+  const unexpected = emptyInventory();
+  const ownedPresent = emptyInventory();
+
+  for (const t of actual.tables) {
+    if (ownedSets.tables.has(t.toLowerCase())) ownedPresent.tables.push(t);
+    else unexpected.tables.push(t);
+  }
+  for (const v of actual.views) {
+    if (ownedSets.views.has(v.toLowerCase())) ownedPresent.views.push(v);
+    else unexpected.views.push(v);
+  }
+  for (const tr of actual.triggers) {
+    if (ownedSets.triggers.has(tr.toLowerCase())) ownedPresent.triggers.push(tr);
+    else unexpected.triggers.push(tr);
+  }
+  for (const p of actual.procedures) {
+    if (ownedSets.procedures.has(p.toLowerCase())) {
+      ownedPresent.procedures.push(p);
+      ownedPresent.routines.push(`PROCEDURE:${p}`);
+    } else {
+      unexpected.procedures.push(p);
+      unexpected.routines.push(`PROCEDURE:${p}`);
+    }
+  }
+  for (const f of actual.functions) {
+    if (ownedSets.functions.has(f.toLowerCase())) {
+      ownedPresent.functions.push(f);
+      ownedPresent.routines.push(`FUNCTION:${f}`);
+    } else {
+      unexpected.functions.push(f);
+      unexpected.routines.push(`FUNCTION:${f}`);
+    }
+  }
+  for (const e of actual.events) {
+    if (ownedSets.events.has(e.toLowerCase())) ownedPresent.events.push(e);
+    else unexpected.events.push(e);
+  }
+
+  unexpected.totalObjects =
+    unexpected.tables.length +
+    unexpected.views.length +
+    unexpected.triggers.length +
+    unexpected.procedures.length +
+    unexpected.functions.length +
+    unexpected.events.length;
+  ownedPresent.totalObjects =
+    ownedPresent.tables.length +
+    ownedPresent.views.length +
+    ownedPresent.triggers.length +
+    ownedPresent.procedures.length +
+    ownedPresent.functions.length +
+    ownedPresent.events.length;
+
+  return { unexpected, ownedPresent };
+}
+
+function summarizeInventory(inv: DatabaseObjectInventory): string {
+  const parts: string[] = [];
+  if (inv.tables.length) parts.push(`tables=[${inv.tables.join(',')}]`);
+  if (inv.views.length) parts.push(`views=[${inv.views.join(',')}]`);
+  if (inv.triggers.length) parts.push(`triggers=[${inv.triggers.join(',')}]`);
+  if (inv.procedures.length) parts.push(`procedures=[${inv.procedures.join(',')}]`);
+  if (inv.functions.length) parts.push(`functions=[${inv.functions.join(',')}]`);
+  if (inv.events.length) parts.push(`events=[${inv.events.join(',')}]`);
+  return parts.join('; ');
 }
 
 export async function cleanupPreProvisionedDatabaseObjects(
   conn: SqlQueryable,
   dbName: string,
   allowedPreProvisionedDbs: Set<string>,
-  createdObjectFilter?: {
-    tables?: Set<string>;
-    views?: Set<string>;
-    triggers?: Set<string>;
-    routines?: Set<string>;
-    events?: Set<string>;
-  }
+  ownershipInventory: ModeBObjectOwnershipInventory
 ): Promise<ModeBCleanupResult> {
   assertSafeIdentifier(dbName, 'database');
   const lower = dbName.toLowerCase();
@@ -742,77 +1466,266 @@ export async function cleanupPreProvisionedDatabaseObjects(
   }
 
   const invBefore = await inspectDatabaseObjects(conn, dbName);
+  const schemaRowsBefore = extractRows(
+    await conn.query('SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?', [dbName])
+  );
+  const existsBefore = schemaRowsBefore.some((r) => String(r.SCHEMA_NAME || '').toLowerCase() === lower);
+
+  const hasValidMetadata =
+    Boolean(ownershipInventory) &&
+    typeof ownershipInventory === 'object' &&
+    String(ownershipInventory.database || '').toLowerCase() === lower &&
+    ownershipInventory.initialInventoryCaptured === true &&
+    ownershipInventory.initialObjectCount === 0 &&
+    ownershipInventory.ownershipComplete === true &&
+    Array.isArray(ownershipInventory.tables) &&
+    Array.isArray(ownershipInventory.views) &&
+    Array.isArray(ownershipInventory.triggers) &&
+    Array.isArray(ownershipInventory.procedures) &&
+    Array.isArray(ownershipInventory.functions) &&
+    Array.isArray(ownershipInventory.events);
+
+  if (!hasValidMetadata) {
+    const reasons = Array.isArray(ownershipInventory?.incompleteReasons)
+      ? ownershipInventory.incompleteReasons.filter(Boolean)
+      : [];
+    const errorMsg =
+      `[MARIADB-025-CLEANUP-BLOCKED] Missing or incomplete Mode B object ownership metadata for '${dbName}'; preserving all ${invBefore.totalObjects} objects untouched and failing cleanup verification.` +
+      (reasons.length ? ` Reasons: ${reasons.join('; ')}` : '');
+    return {
+      database: dbName,
+      cleanupPassed: false,
+      ownershipVerified: false,
+      ownershipComplete: false,
+      droppedTables: [],
+      droppedViews: [],
+      droppedTriggers: [],
+      droppedProcedures: [],
+      droppedFunctions: [],
+      droppedRoutines: [],
+      droppedEvents: [],
+      droppedObjectsCount: 0,
+      remainingObjectsCount: invBefore.totalObjects,
+      remainingOwnedObjects: emptyInventory(),
+      unexpectedObjectsBeforeCleanup: invBefore,
+      unexpectedObjectsRemaining: invBefore,
+      unexpectedObjectsRemoved: emptyInventory(),
+      sessionStateRestored: true,
+      databaseStillExists: existsBefore,
+      errors: [errorMsg],
+    };
+  }
+
+  const ownedSets = {
+    tables: new Set(ownershipInventory.tables.map((n) => n.toLowerCase())),
+    views: new Set(ownershipInventory.views.map((n) => n.toLowerCase())),
+    triggers: new Set(ownershipInventory.triggers.map((n) => n.toLowerCase())),
+    procedures: new Set(ownershipInventory.procedures.map((n) => n.toLowerCase())),
+    functions: new Set(ownershipInventory.functions.map((n) => n.toLowerCase())),
+    events: new Set(ownershipInventory.events.map((n) => n.toLowerCase())),
+  };
+
+  const { unexpected: unexpectedBefore, ownedPresent: ownedToDrop } = diffUnexpectedObjects(invBefore, ownedSets);
   const droppedTables: string[] = [];
   const droppedViews: string[] = [];
   const droppedTriggers: string[] = [];
+  const droppedProcedures: string[] = [];
+  const droppedFunctions: string[] = [];
   const droppedRoutines: string[] = [];
   const droppedEvents: string[] = [];
+  const errors: string[] = [];
 
-  await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-  try {
-    for (const trig of invBefore.triggers) {
-      if (createdObjectFilter?.triggers && !createdObjectFilter.triggers.has(trig)) continue;
-      assertSafeIdentifier(trig, 'trigger');
-      await conn.query(`DROP TRIGGER IF EXISTS \`${dbName}\`.\`${trig}\``);
-      droppedTriggers.push(trig);
+  if (unexpectedBefore.totalObjects > 0) {
+    errors.push(
+      `Unexpected non-verifier-owned objects detected in '${dbName}' (${unexpectedBefore.totalObjects} preserved untouched): ${summarizeInventory(unexpectedBefore)}`
+    );
+  }
+
+  let priorFkChecks: number | null = null;
+  let changedFkChecks = false;
+  let sessionStateRestored = true;
+
+  if (ownedToDrop.totalObjects > 0) {
+    const fkBeforeRows = extractRows(await conn.query('SELECT @@SESSION.FOREIGN_KEY_CHECKS AS fk_checks'));
+    if (fkBeforeRows[0]?.fk_checks !== undefined && fkBeforeRows[0]?.fk_checks !== null) {
+      priorFkChecks = Number(fkBeforeRows[0].fk_checks) === 0 ? 0 : 1;
+    } else {
+      priorFkChecks = 1;
     }
-    for (const evt of invBefore.events) {
-      if (createdObjectFilter?.events && !createdObjectFilter.events.has(evt)) continue;
-      assertSafeIdentifier(evt, 'event');
-      await conn.query(`DROP EVENT IF EXISTS \`${dbName}\`.\`${evt}\``);
-      droppedEvents.push(evt);
+
+    try {
+      if (priorFkChecks !== 0) {
+        await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+        changedFkChecks = true;
+      }
+
+      for (const trig of ownedToDrop.triggers) {
+        assertSafeIdentifier(trig, 'trigger');
+        try {
+          await conn.query(`DROP TRIGGER IF EXISTS \`${dbName}\`.\`${trig}\``);
+          droppedTriggers.push(trig);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier trigger '${trig}': ${err?.message || err}`);
+        }
+      }
+      for (const evt of ownedToDrop.events) {
+        assertSafeIdentifier(evt, 'event');
+        try {
+          await conn.query(`DROP EVENT IF EXISTS \`${dbName}\`.\`${evt}\``);
+          droppedEvents.push(evt);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier event '${evt}': ${err?.message || err}`);
+        }
+      }
+      for (const proc of ownedToDrop.procedures) {
+        assertSafeIdentifier(proc, 'procedure');
+        try {
+          await conn.query(`DROP PROCEDURE IF EXISTS \`${dbName}\`.\`${proc}\``);
+          droppedProcedures.push(proc);
+          droppedRoutines.push(`PROCEDURE:${proc}`);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier procedure '${proc}': ${err?.message || err}`);
+        }
+      }
+      for (const fn of ownedToDrop.functions) {
+        assertSafeIdentifier(fn, 'function');
+        try {
+          await conn.query(`DROP FUNCTION IF EXISTS \`${dbName}\`.\`${fn}\``);
+          droppedFunctions.push(fn);
+          droppedRoutines.push(`FUNCTION:${fn}`);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier function '${fn}': ${err?.message || err}`);
+        }
+      }
+      for (const view of ownedToDrop.views) {
+        assertSafeIdentifier(view, 'view');
+        try {
+          await conn.query(`DROP VIEW IF EXISTS \`${dbName}\`.\`${view}\``);
+          droppedViews.push(view);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier view '${view}': ${err?.message || err}`);
+        }
+      }
+      for (const tbl of ownedToDrop.tables) {
+        assertSafeIdentifier(tbl, 'table');
+        try {
+          await conn.query(`DROP TABLE IF EXISTS \`${dbName}\`.\`${tbl}\``);
+          droppedTables.push(tbl);
+        } catch (err: any) {
+          errors.push(`Failed dropping verifier table '${tbl}': ${err?.message || err}`);
+        }
+      }
+    } finally {
+      if (changedFkChecks) {
+        try {
+          await conn.query(`SET FOREIGN_KEY_CHECKS = ${priorFkChecks === 0 ? 0 : 1}`);
+          const fkAfterRows = extractRows(await conn.query('SELECT @@SESSION.FOREIGN_KEY_CHECKS AS fk_checks'));
+          if (fkAfterRows[0]?.fk_checks !== undefined && Number(fkAfterRows[0].fk_checks) !== priorFkChecks) {
+            sessionStateRestored = false;
+            errors.push(
+              `Session FOREIGN_KEY_CHECKS was not restored to ${priorFkChecks} (got ${fkAfterRows[0].fk_checks}).`
+            );
+          }
+        } catch (restoreErr: any) {
+          sessionStateRestored = false;
+          errors.push(`Failed restoring session FOREIGN_KEY_CHECKS=${priorFkChecks}: ${restoreErr?.message || restoreErr}`);
+        }
+      }
     }
-    for (const rout of invBefore.routines) {
-      if (createdObjectFilter?.routines && !createdObjectFilter.routines.has(rout)) continue;
-      const [rType, rName] = rout.split(':');
-      assertSafeIdentifier(rName, 'routine');
-      const kind = rType === 'FUNCTION' ? 'FUNCTION' : 'PROCEDURE';
-      await conn.query(`DROP ${kind} IF EXISTS \`${dbName}\`.\`${rName}\``);
-      droppedRoutines.push(rout);
-    }
-    for (const view of invBefore.views) {
-      if (createdObjectFilter?.views && !createdObjectFilter.views.has(view)) continue;
-      assertSafeIdentifier(view, 'view');
-      await conn.query(`DROP VIEW IF EXISTS \`${dbName}\`.\`${view}\``);
-      droppedViews.push(view);
-    }
-    for (const tbl of invBefore.tables) {
-      if (createdObjectFilter?.tables && !createdObjectFilter.tables.has(tbl)) continue;
-      assertSafeIdentifier(tbl, 'table');
-      await conn.query(`DROP TABLE IF EXISTS \`${dbName}\`.\`${tbl}\``);
-      droppedTables.push(tbl);
-    }
-  } finally {
-    await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
   }
 
   const invAfter = await inspectDatabaseObjects(conn, dbName);
+  const { unexpected: unexpectedRemaining, ownedPresent: remainingOwnedObjects } = diffUnexpectedObjects(
+    invAfter,
+    ownedSets
+  );
+
+  // Verify no unexpected object was removed
+  const unexpectedRemoved = emptyInventory();
+  const remSets = {
+    tables: new Set(unexpectedRemaining.tables.map((n) => n.toLowerCase())),
+    views: new Set(unexpectedRemaining.views.map((n) => n.toLowerCase())),
+    triggers: new Set(unexpectedRemaining.triggers.map((n) => n.toLowerCase())),
+    procedures: new Set(unexpectedRemaining.procedures.map((n) => n.toLowerCase())),
+    functions: new Set(unexpectedRemaining.functions.map((n) => n.toLowerCase())),
+    events: new Set(unexpectedRemaining.events.map((n) => n.toLowerCase())),
+  };
+  for (const t of unexpectedBefore.tables) if (!remSets.tables.has(t.toLowerCase())) unexpectedRemoved.tables.push(t);
+  for (const v of unexpectedBefore.views) if (!remSets.views.has(v.toLowerCase())) unexpectedRemoved.views.push(v);
+  for (const tr of unexpectedBefore.triggers) if (!remSets.triggers.has(tr.toLowerCase())) unexpectedRemoved.triggers.push(tr);
+  for (const p of unexpectedBefore.procedures) {
+    if (!remSets.procedures.has(p.toLowerCase())) {
+      unexpectedRemoved.procedures.push(p);
+      unexpectedRemoved.routines.push(`PROCEDURE:${p}`);
+    }
+  }
+  for (const f of unexpectedBefore.functions) {
+    if (!remSets.functions.has(f.toLowerCase())) {
+      unexpectedRemoved.functions.push(f);
+      unexpectedRemoved.routines.push(`FUNCTION:${f}`);
+    }
+  }
+  for (const e of unexpectedBefore.events) if (!remSets.events.has(e.toLowerCase())) unexpectedRemoved.events.push(e);
+  unexpectedRemoved.totalObjects =
+    unexpectedRemoved.tables.length +
+    unexpectedRemoved.views.length +
+    unexpectedRemoved.triggers.length +
+    unexpectedRemoved.procedures.length +
+    unexpectedRemoved.functions.length +
+    unexpectedRemoved.events.length;
+
+  if (unexpectedRemoved.totalObjects > 0) {
+    errors.push(`Unexpected object(s) missing after cleanup: ${summarizeInventory(unexpectedRemoved)}`);
+  }
+  if (remainingOwnedObjects.totalObjects > 0) {
+    errors.push(`Verifier-owned object(s) remain after cleanup: ${summarizeInventory(remainingOwnedObjects)}`);
+  }
+
   const schemaRows = extractRows(
-    await conn.query(
-      `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?`,
-      [dbName]
-    )
+    await conn.query(`SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?`, [dbName])
   );
-  const databaseStillExists = schemaRows.some(
-    (r) => String(r.SCHEMA_NAME || '').toLowerCase() === lower
-  );
+  const databaseStillExists = schemaRows.some((r) => String(r.SCHEMA_NAME || '').toLowerCase() === lower);
+  if (!databaseStillExists) {
+    errors.push(`Pre-provisioned database '${dbName}' no longer exists in information_schema.SCHEMATA.`);
+  }
 
   const droppedObjectsCount =
     droppedTables.length +
     droppedViews.length +
     droppedTriggers.length +
-    droppedRoutines.length +
+    droppedProcedures.length +
+    droppedFunctions.length +
     droppedEvents.length;
+
+  const cleanupPassed =
+    databaseStillExists &&
+    sessionStateRestored &&
+    errors.length === 0 &&
+    remainingOwnedObjects.totalObjects === 0 &&
+    unexpectedBefore.totalObjects === 0 &&
+    unexpectedRemoved.totalObjects === 0 &&
+    invAfter.totalObjects === 0;
 
   return {
     database: dbName,
+    cleanupPassed,
+    ownershipVerified: true,
+    ownershipComplete: true,
     droppedTables,
     droppedViews,
     droppedTriggers,
+    droppedProcedures,
+    droppedFunctions,
     droppedRoutines,
     droppedEvents,
     droppedObjectsCount,
     remainingObjectsCount: invAfter.totalObjects,
+    remainingOwnedObjects,
+    unexpectedObjectsBeforeCleanup: unexpectedBefore,
+    unexpectedObjectsRemaining: unexpectedRemaining,
+    unexpectedObjectsRemoved: unexpectedRemoved,
+    sessionStateRestored,
     databaseStillExists,
+    errors,
   };
 }

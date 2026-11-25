@@ -9,7 +9,7 @@
 - **Live MariaDB 11.4.13 Verification (`TEST-163` & `verify:mariadb025`):** `NOT_EXECUTED` (no live MariaDB 11.4.13 target configured; production deployment blocked until live `V1–V25` verification passes)
 
 ## Summary of Changes
-AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `financial_idempotency_keys`, payload hash binding, `VARCHAR(48)` withdrawal status/events for `REVERSAL_RECONCILIATION_REQUIRED`, and manual administrator reversal evidence proof) plus cPanel/MariaDB 11.4.13 verification compatibility (`Mode A: LOCAL_DISPOSABLE` and `Mode B: PREPROVISIONED_CPANEL`, safe cPanel test-user naming policy, unified `TEST-163` and `verifyMariadb025Hardening.ts`, and fail-closed `PASSED`/`FAILED`/`BLOCKED`/`NOT_EXECUTED` release-gate enforcement).
+AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `financial_idempotency_keys`, payload hash binding, `VARCHAR(48)` withdrawal status/events for `REVERSAL_RECONCILIATION_REQUIRED`, and manual administrator reversal evidence proof) plus cPanel/MariaDB 11.4.13 verification hardening (`Mode A: LOCAL_DISPOSABLE` and `Mode B: PREPROVISIONED_CPANEL`, safe cPanel test-user naming policy, strict 3-database grant/role/wildcard/routine isolation enforcement, positive 6-type object ownership tracking & ownership-enforced Mode B cleanup with `@@SESSION.FOREIGN_KEY_CHECKS` restoration, unified `TEST-163` and `verifyMariadb025Hardening.ts`, and fail-closed `PASSED`/`FAILED`/`BLOCKED`/`NOT_EXECUTED` release-gate enforcement).
 
 ## Executed vs. Outstanding Verification Checks
 - **Executed in development environment:**
@@ -17,10 +17,10 @@ AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `
   - SQLite isolated integration & static `V1–V25` DDL/checksum parity tests (`npm test`)
   - Runtime configuration security suite (`npm run test:runtime-config`)
   - Wallet security audit suite (`npm run test:wallet-audit`)
-  - Release-gate, cPanel user/database policy, Mode A & Mode B cleanup, and Node 20.20.2 compatibility tests (`npm run test:release-gate`)
+  - Release-gate, cPanel user/database policy, Mode B strict 3-DB grant isolation, Mode B positive object ownership cleanup, and Node 20.20.2 compatibility tests (`npm run test:release-gate`)
   - Production frontend & Node 20 CJS server bundle build (`npm run build`)
 - **Outstanding (mandatory before cPanel staging/production release):**
-  - Live `MariaDB 11.4.13` execution of `TEST-163` and `scripts/verifyMariadb025Hardening.ts` in either `LOCAL_DISPOSABLE` (Mode A) or `PREPROVISIONED_CPANEL` (Mode B) verifying exact server version `11.4.13`, `V1–V25` schema & 25/25 checksums, fresh install, `V24 -> V25` upgrade with balance/ledger preservation, interrupted migration recovery, `VARCHAR(48)` withdrawal status/events under strict SQL mode, concurrency/idempotency/rollback, and complete cleanup
+  - Live `MariaDB 11.4.13` execution of `TEST-163` and `scripts/verifyMariadb025Hardening.ts` in either `LOCAL_DISPOSABLE` (Mode A) or `PREPROVISIONED_CPANEL` (Mode B) verifying exact server version `11.4.13`, strict 3-DB grant isolation (`isolationVerified=true`), positive 6-type object ownership cleanup (`ownershipTrackingComplete=true`), `V1–V25` schema & 25/25 checksums, fresh install, `V24 -> V25` upgrade with balance/ledger preservation, interrupted migration recovery, `VARCHAR(48)` withdrawal status/events under strict SQL mode, concurrency/idempotency/rollback, and complete cleanup
   - Passing `npm run release` gate with live `MariaDB 11.4.13` execution results (release remains blocked while `TEST-163` / `verify:mariadb025` is `NOT_EXECUTED`)
   - Read-only `db/pre_migration_022_report.sql` audit and verified `mysqldump` backup prior to maintenance window
 

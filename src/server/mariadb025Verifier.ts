@@ -29,9 +29,14 @@ import { claimOrVerifyIdempotencyKeyInTrx } from './idempotency.ts';
 import {
   assertPreProvisionedDatabaseEmpty,
   cleanupPreProvisionedDatabaseObjects,
+  createModeBOwnershipTracker,
+  inspectDatabaseObjects,
   isExactMariaDb11413Version,
   MariaDbDisposableConfigError,
   resolveMariaDbVerificationConfig,
+  type ModeBIsolationReport,
+  type ModeBObjectOwnershipInventory,
+  type ModeBOwnershipTracker,
   type ResolvedMariaDbVerificationConfig,
 } from './mariadbTestPolicy.ts';
 
@@ -78,26 +83,39 @@ function splitSqlStatements(sqlContent: string): string[] {
 async function applyMigrationsUpToOrder(
   pool: mysql.Pool,
   runner: MysqlDatabase,
-  maxOrder: number
+  maxOrder: number,
+  ownershipTracker?: ModeBOwnershipTracker
 ) {
   const plan = runner.getMigrationPlan().filter((s) => s.order <= maxOrder);
   const conn = await pool.getConnection();
+  let priorFkChecks: number | null = null;
+  let changedFk = false;
   try {
-    await conn.query(`
+    const createSchemaMigrationsSql = `
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version VARCHAR(100) PRIMARY KEY,
         name VARCHAR(150) NOT NULL,
         applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         checksum VARCHAR(64)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    `);
-    await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+    `;
+    await conn.query(createSchemaMigrationsSql);
+    ownershipTracker?.recordExecutedDdl(createSchemaMigrationsSql, 'pre25_schema_migrations');
+
+    const [fkRows]: any = await conn.query('SELECT @@SESSION.FOREIGN_KEY_CHECKS AS fk_checks');
+    priorFkChecks = fkRows?.[0]?.fk_checks !== undefined ? (Number(fkRows[0].fk_checks) === 0 ? 0 : 1) : 1;
+    if (priorFkChecks !== 0) {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+      changedFk = true;
+    }
+
     for (const step of plan) {
       const fullPath = path.resolve(process.cwd(), ...step.relativeParts);
       const rawSql = fs.readFileSync(fullPath, 'utf8');
       const sha = crypto.createHash('sha256').update(rawSql, 'utf8').digest('hex').toLowerCase();
       for (const stmt of splitSqlStatements(rawSql)) {
         await conn.query(stmt);
+        ownershipTracker?.recordExecutedDdl(stmt, `pre25_v${step.order}_${step.version}`);
       }
       await conn.query(
         'INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
@@ -109,7 +127,9 @@ async function applyMigrationsUpToOrder(
       );
     }
   } finally {
-    await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+    if (changedFk) {
+      await conn.query(`SET FOREIGN_KEY_CHECKS = ${priorFkChecks === 0 ? 0 : 1}`).catch(() => {});
+    }
     conn.release();
   }
 }
@@ -350,6 +370,8 @@ export async function verifyMariadb025Hardening(
 
   const createdDatabases: string[] = [];
   const modeBConnections: Map<string, mysql.Connection> = new Map();
+  const modeBTrackers: Map<string, ModeBOwnershipTracker> = new Map();
+  const modeBIsolationReports: Record<string, ModeBIsolationReport> = {};
   let adminConn: mysql.Connection | null = null;
   let preProvisionedEmptinessVerified = false;
 
@@ -364,6 +386,11 @@ export async function verifyMariadb025Hardening(
     cpanelPrefixedUser: cfg.isCpanelPrefixedUser,
     targetMigration: '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof',
     migrationOrderVerified: 25,
+    isolationVerified: isModeB ? false : true,
+    isolationReports: isModeB ? {} : undefined,
+    ownershipTrackingComplete: isModeB ? false : undefined,
+    ownershipTracking: isModeB ? {} : undefined,
+    unexpectedObjectsDetected: isModeB ? false : undefined,
     cleanupVerified: false,
     startedAt: new Date().toISOString(),
     targetDatabases,
@@ -373,6 +400,7 @@ export async function verifyMariadb025Hardening(
     preProvisionedDatabasesStillExist: isModeB ? null : undefined,
     droppedObjectsCount: 0,
     remainingObjectsAfterCleanup: isModeB ? {} : undefined,
+    cleanupResults: isModeB ? {} : undefined,
     findings: [] as string[],
   };
 
@@ -411,9 +439,19 @@ export async function verifyMariadb025Hardening(
     const manifest = loadManifestChecksums();
 
     if (isModeB) {
+      const allowedDatabasesObj = { fresh: dbFresh, upgrade: dbUpgrade, interrupt: dbInterrupt };
       for (const dbName of targetDatabases) {
-        await assertPreProvisionedDatabaseEmpty(modeBConnections.get(dbName)!, dbName, env);
+        const { inventory, isolation } = await assertPreProvisionedDatabaseEmpty(
+          modeBConnections.get(dbName)!,
+          dbName,
+          env,
+          allowedDatabasesObj
+        );
+        modeBIsolationReports[dbName] = isolation;
+        modeBTrackers.set(dbName, createModeBOwnershipTracker(dbName, inventory));
       }
+      report.isolationVerified = true;
+      report.isolationReports = modeBIsolationReports;
       preProvisionedEmptinessVerified = true;
     } else {
       for (const name of targetDatabases) {
@@ -441,10 +479,15 @@ export async function verifyMariadb025Hardening(
     // ------------------------------------------------------------------------
     // TEST A & D & E & F ON FRESH DATABASE
     // ------------------------------------------------------------------------
+    const freshTracker = modeBTrackers.get(dbFresh);
     const freshRunner = new MysqlDatabase(undefined, { env: buildTestEnv(cfg, dbFresh) });
     try {
       await freshRunner.connect();
-      const freshApply = await freshRunner.runSchemaMigration({ dryRun: false });
+      const freshApply = await freshRunner.runSchemaMigration({
+        dryRun: false,
+        onDdlExecuted: (sql, ctx) =>
+          freshTracker?.recordExecutedDdl(sql, `TestA_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+      });
       assert(
         freshApply.success && freshApply.appliedVersions.length === 25,
         `Expected 25 applied migrations, got ${freshApply.appliedVersions.length}`
@@ -621,52 +664,67 @@ export async function verifyMariadb025Hardening(
       const rbKeyRow = await adapter.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [rbKey]);
       assert(rolledBack && !rbKeyRow, 'Expected rollback to remove uncommitted financial_idempotency_keys row');
 
-      const sqlModeRow = await adapter.queryOne<any>('SELECT @@SESSION.sql_mode AS sql_mode');
-      let sessionSqlMode = String(sqlModeRow?.sql_mode || '');
-      if (!/STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode)) {
-        const strictMode = sessionSqlMode ? `${sessionSqlMode},STRICT_TRANS_TABLES` : 'STRICT_TRANS_TABLES';
-        await adapter.execute(`SET SESSION sql_mode = ?`, [strictMode]);
-        const verifiedModeRow = await adapter.queryOne<any>('SELECT @@SESSION.sql_mode AS sql_mode');
-        sessionSqlMode = String(verifiedModeRow?.sql_mode || '');
-      }
-      assert(
-        /STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode),
-        `Expected MariaDB strict SQL mode to be active, got '${sessionSqlMode}'`
-      );
-
+      // Execute strict SQL mode VARCHAR(48) tests on a single pinned connection and restore prior sql_mode cleanly
+      const strictConn = await freshPool.getConnection();
+      let priorSqlMode: string | null = null;
+      let changedSqlMode = false;
+      let sessionSqlMode = '';
       const wdrId = generateId('wdr_p3');
-      await adapter.execute(
-        `INSERT INTO wallet_withdrawal_requests (
-           id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key
-         ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
-        [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
-      );
-
-      await adapter.execute(
-        `UPDATE wallet_withdrawal_requests SET status = 'REVERSAL_RECONCILIATION_REQUIRED', reversal_status = 'RECONCILIATION_REQUIRED' WHERE id = ?`,
-        [wdrId]
-      );
-      const updatedWdr = await adapter.queryOne<any>(
-        'SELECT status, reversal_status FROM wallet_withdrawal_requests WHERE id = ?',
-        [wdrId]
-      );
-      assert(
-        updatedWdr?.status === 'REVERSAL_RECONCILIATION_REQUIRED' &&
-          updatedWdr?.reversal_status === 'RECONCILIATION_REQUIRED',
-        `Expected exact non-truncated REVERSAL_RECONCILIATION_REQUIRED readback, got ${JSON.stringify(updatedWdr)}`
-      );
-
       const wdrEventId = generateId('wwe_p3');
-      await adapter.execute(
-        `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
-         VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
-        [wdrEventId, wdrId, u1, u1]
-      );
+      try {
+        const [sqlModeRows]: any = await strictConn.query('SELECT @@SESSION.sql_mode AS sql_mode');
+        sessionSqlMode = String(sqlModeRows?.[0]?.sql_mode || '');
+        priorSqlMode = sessionSqlMode;
+        if (!/STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode)) {
+          const strictMode = sessionSqlMode ? `${sessionSqlMode},STRICT_TRANS_TABLES` : 'STRICT_TRANS_TABLES';
+          await strictConn.query(`SET SESSION sql_mode = ?`, [strictMode]);
+          changedSqlMode = true;
+          const [verifiedModeRows]: any = await strictConn.query('SELECT @@SESSION.sql_mode AS sql_mode');
+          sessionSqlMode = String(verifiedModeRows?.[0]?.sql_mode || '');
+        }
+        assert(
+          /STRICT_(TRANS|ALL)_TABLES/i.test(sessionSqlMode),
+          `Expected MariaDB strict SQL mode to be active, got '${sessionSqlMode}'`
+        );
 
-      await adapter.execute(
-        `UPDATE wallet_withdrawal_requests SET status = 'COMPLETED', reversal_status = 'NONE' WHERE id = ?`,
-        [wdrId]
-      );
+        await strictConn.query(
+          `INSERT INTO wallet_withdrawal_requests (
+             id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key
+           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
+          [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
+        );
+
+        await strictConn.query(
+          `UPDATE wallet_withdrawal_requests SET status = 'REVERSAL_RECONCILIATION_REQUIRED', reversal_status = 'RECONCILIATION_REQUIRED' WHERE id = ?`,
+          [wdrId]
+        );
+        const [updatedWdrRows]: any = await strictConn.query(
+          'SELECT status, reversal_status FROM wallet_withdrawal_requests WHERE id = ?',
+          [wdrId]
+        );
+        const updatedWdr = updatedWdrRows?.[0];
+        assert(
+          updatedWdr?.status === 'REVERSAL_RECONCILIATION_REQUIRED' &&
+            updatedWdr?.reversal_status === 'RECONCILIATION_REQUIRED',
+          `Expected exact non-truncated REVERSAL_RECONCILIATION_REQUIRED readback, got ${JSON.stringify(updatedWdr)}`
+        );
+
+        await strictConn.query(
+          `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
+           VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
+          [wdrEventId, wdrId, u1, u1]
+        );
+
+        await strictConn.query(
+          `UPDATE wallet_withdrawal_requests SET status = 'COMPLETED', reversal_status = 'NONE' WHERE id = ?`,
+          [wdrId]
+        );
+      } finally {
+        if (changedSqlMode && priorSqlMode !== null) {
+          await strictConn.query('SET SESSION sql_mode = ?', [priorSqlMode]).catch(() => {});
+        }
+        strictConn.release();
+      }
 
       const recon = await verifyWalletLedgerInvariants(u1);
       assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
@@ -693,12 +751,13 @@ export async function verifyMariadb025Hardening(
     // ------------------------------------------------------------------------
     // TEST B: EXISTING-SCHEMA UPGRADE (V1..V24 -> 025) WITH RECORD PRESERVATION
     // ------------------------------------------------------------------------
+    const upgradeTracker = modeBTrackers.get(dbUpgrade);
     const upgradeRunner = new MysqlDatabase(undefined, { env: buildTestEnv(cfg, dbUpgrade) });
     try {
       await upgradeRunner.connect();
       const upgPool = upgradeRunner.getPool()!;
       const upgAdapter = upgradeRunner.getAdapter()!;
-      await applyMigrationsUpToOrder(upgPool, upgradeRunner, 24);
+      await applyMigrationsUpToOrder(upgPool, upgradeRunner, 24, upgradeTracker);
 
       const preStatus = await upgradeRunner.verifyMigrationState();
       assert(
@@ -750,7 +809,11 @@ export async function verifyMariadb025Hardening(
         [wdr2, `WDR-PRE25-${ts}`, w2, u2, `PRE25-WDR-${ts}`]
       );
 
-      const apply025 = await upgradeRunner.runSchemaMigration({ dryRun: false });
+      const apply025 = await upgradeRunner.runSchemaMigration({
+        dryRun: false,
+        onDdlExecuted: (sql, ctx) =>
+          upgradeTracker?.recordExecutedDdl(sql, `TestB_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+      });
       assert(
         apply025.success &&
           apply025.appliedVersions.length === 1 &&
@@ -816,11 +879,12 @@ export async function verifyMariadb025Hardening(
     // ------------------------------------------------------------------------
     // TEST C: INTERRUPTED MIGRATION 025 & RECOVERY
     // ------------------------------------------------------------------------
+    const interruptTracker = modeBTrackers.get(dbInterrupt);
     const interruptRunner = new MysqlDatabase(undefined, { env: buildTestEnv(cfg, dbInterrupt) });
     try {
       await interruptRunner.connect();
       const rawPool = interruptRunner.getPool()!;
-      await applyMigrationsUpToOrder(rawPool, interruptRunner, 24);
+      await applyMigrationsUpToOrder(rawPool, interruptRunner, 24, interruptTracker);
 
       let interruptedOnce = false;
       const wrappedPool: any = {
@@ -851,7 +915,11 @@ export async function verifyMariadb025Hardening(
 
       let caughtInterruption: MigrationExecutionError | null = null;
       try {
-        await failRunner.runSchemaMigration({ dryRun: false });
+        await failRunner.runSchemaMigration({
+          dryRun: false,
+          onDdlExecuted: (sql, ctx) =>
+            interruptTracker?.recordExecutedDdl(sql, `TestC_Fail_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+        });
       } catch (err: any) {
         if (err instanceof MigrationExecutionError) {
           caughtInterruption = err;
@@ -886,7 +954,12 @@ export async function verifyMariadb025Hardening(
       }
       assert(blockedWithoutFlag, 'Runner must halt without --resume-partial when partial run exists');
 
-      const recovered = await interruptRunner.runSchemaMigration({ dryRun: false, allowPartialResume: true });
+      const recovered = await interruptRunner.runSchemaMigration({
+        dryRun: false,
+        allowPartialResume: true,
+        onDdlExecuted: (sql, ctx) =>
+          interruptTracker?.recordExecutedDdl(sql, `TestC_Resume_${ctx.phase}${ctx.version ? `_${ctx.version}` : ''}`),
+      });
       assert(
         recovered.success &&
           recovered.verification.isUpToDate &&
@@ -945,59 +1018,120 @@ export async function verifyMariadb025Hardening(
     setDatabaseClient(prevDbClient);
 
     if (isModeB) {
-      // NEVER drop pre-provisioned cPanel databases; only drop verifier-created objects
-      // after emptiness was verified prior to test execution.
+      // NEVER drop pre-provisioned cPanel databases; pass positive ownership inventories
+      // into cleanup so only verified verifier-created objects are removed.
       if (preProvisionedEmptinessVerified) {
         const allowedSet = new Set(targetDatabases.map((d) => d.toLowerCase()));
         const remainingMap: Record<string, number> = {};
+        const ownershipSummary: Record<string, ModeBObjectOwnershipInventory> = {};
+        const cleanupResultsMap: Record<string, unknown> = {};
         let totalDroppedObjects = 0;
         let allZero = true;
         let allStillExist = true;
+        let allCleanPassed = true;
+        let allOwnershipComplete = true;
+        let anyUnexpectedObjects = false;
 
         for (const dbName of targetDatabases) {
+          const tracker = modeBTrackers.get(dbName);
+          const ownershipInv = tracker
+            ? tracker.toInventory()
+            : {
+                database: dbName,
+                initialInventoryCaptured: false,
+                initialObjectCount: -1,
+                ownershipComplete: false,
+                incompleteReasons: [`Missing Mode B ownership tracker for '${dbName}'.`],
+                tables: [],
+                views: [],
+                triggers: [],
+                procedures: [],
+                functions: [],
+                events: [],
+                totalTrackedObjects: 0,
+                createdEvents: [],
+              };
+          ownershipSummary[dbName] = ownershipInv;
+          if (!ownershipInv.ownershipComplete || !ownershipInv.initialInventoryCaptured) {
+            allOwnershipComplete = false;
+          }
+
           const conn = modeBConnections.get(dbName);
           if (!conn) {
             allZero = false;
             allStillExist = false;
+            allCleanPassed = false;
             remainingMap[dbName] = -1;
             continue;
           }
           try {
-            const cleanRes = await cleanupPreProvisionedDatabaseObjects(conn, dbName, allowedSet);
+            const cleanRes = await cleanupPreProvisionedDatabaseObjects(
+              conn,
+              dbName,
+              allowedSet,
+              ownershipInv
+            );
             (report.cleanedDatabases as string[]).push(dbName);
             totalDroppedObjects += cleanRes.droppedObjectsCount;
             remainingMap[dbName] = cleanRes.remainingObjectsCount;
-            if (cleanRes.remainingObjectsCount !== 0) {
-              allZero = false;
-              report.overallStatus = 'FAILED';
-              (report.findings as string[]).push(
-                `Pre-provisioned database '${dbName}' cleanup incomplete: ${cleanRes.remainingObjectsCount} objects remain.`
-              );
+            cleanupResultsMap[dbName] = {
+              cleanupPassed: cleanRes.cleanupPassed,
+              ownershipVerified: cleanRes.ownershipVerified,
+              ownershipComplete: cleanRes.ownershipComplete,
+              droppedObjectsCount: cleanRes.droppedObjectsCount,
+              remainingObjectsCount: cleanRes.remainingObjectsCount,
+              unexpectedRemainingCount: cleanRes.unexpectedObjectsRemaining.totalObjects,
+              unexpectedRemovedCount: cleanRes.unexpectedObjectsRemoved.totalObjects,
+              sessionStateRestored: cleanRes.sessionStateRestored,
+              databaseStillExists: cleanRes.databaseStillExists,
+            };
+            if (cleanRes.unexpectedObjectsBeforeCleanup.totalObjects > 0 || cleanRes.unexpectedObjectsRemaining.totalObjects > 0) {
+              anyUnexpectedObjects = true;
             }
-            if (!cleanRes.databaseStillExists) {
-              allStillExist = false;
+            if (!cleanRes.cleanupPassed || cleanRes.remainingObjectsCount !== 0 || !cleanRes.databaseStillExists || !cleanRes.sessionStateRestored) {
+              allCleanPassed = false;
+              if (cleanRes.remainingObjectsCount !== 0) allZero = false;
+              if (!cleanRes.databaseStillExists) allStillExist = false;
               report.overallStatus = 'FAILED';
-              (report.findings as string[]).push(
-                `Pre-provisioned database '${dbName}' unexpectedly missing from information_schema.SCHEMATA after cleanup.`
-              );
+              report.status = 'FAILED';
+              for (const errMsg of cleanRes.errors) {
+                (report.findings as string[]).push(errMsg);
+              }
             }
           } catch (cleanErr) {
             allZero = false;
             allStillExist = false;
+            allCleanPassed = false;
             remainingMap[dbName] = -1;
             report.overallStatus = 'FAILED';
+            report.status = 'FAILED';
             (report.findings as string[]).push(
               `Failed cleaning objects in pre-provisioned database '${dbName}': ${sanitizeMessage(cleanErr, cfg.password)}`
             );
           }
         }
+        report.ownershipTracking = ownershipSummary;
+        report.ownershipTrackingComplete = allOwnershipComplete;
+        report.unexpectedObjectsDetected = anyUnexpectedObjects;
+        report.cleanupResults = cleanupResultsMap;
         report.droppedObjectsCount = totalDroppedObjects;
         report.remainingObjectsAfterCleanup = remainingMap;
         report.preProvisionedDatabasesStillExist = allStillExist;
         report.cleanupVerified =
-          allZero && allStillExist && (report.cleanedDatabases as string[]).length === targetDatabases.length;
+          allCleanPassed &&
+          allOwnershipComplete &&
+          !anyUnexpectedObjects &&
+          allZero &&
+          allStillExist &&
+          (report.cleanedDatabases as string[]).length === targetDatabases.length;
       } else {
         report.cleanupVerified = false;
+        report.ownershipTrackingComplete = false;
+      }
+
+      if (report.overallStatus === 'PASSED' && report.cleanupVerified !== true) {
+        report.overallStatus = 'FAILED';
+        report.status = 'FAILED';
       }
 
       for (const conn of modeBConnections.values()) {
