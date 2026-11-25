@@ -4598,14 +4598,14 @@ apiRouter.get('/admin/overview', requireAnyPermission(['dashboard.view', 'financ
       db.queryOne<any>(
         `SELECT COUNT(*) as count
          FROM fraud_flags ff
-         JOIN users u ON ff.target_user_id = u.id
-         WHERE ff.status = 'OPEN' AND COALESCE(u.is_demo, 0) = 0`
+         LEFT JOIN users u ON ff.target_user_id = u.id
+         WHERE ff.status = 'OPEN' AND (u.id IS NULL OR COALESCE(u.is_demo, 0) = 0)`
       ),
       db.queryOne<any>(
         `SELECT COUNT(*) as count
          FROM disputes d
-         JOIN users u ON d.user_id = u.id
-         WHERE d.status = 'SUBMITTED' AND COALESCE(u.is_demo, 0) = 0`
+         LEFT JOIN users u ON d.user_id = u.id
+         WHERE d.status = 'SUBMITTED' AND (u.id IS NULL OR COALESCE(u.is_demo, 0) = 0)`
       ),
     ]);
 
