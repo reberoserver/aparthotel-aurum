@@ -149,43 +149,139 @@ export function assertSafeStagingTarget(
   return cfg;
 }
 
-const READ_ONLY_LEADING_VERB_RE = /^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b/i;
-const MUTATION_VERB_RE =
-  /\b(INSERT|UPDATE|DELETE|REPLACE|DROP|TRUNCATE|ALTER|CREATE|RENAME|GRANT|REVOKE|LOCK|UNLOCK|CALL|DO|HANDLER|LOAD|MERGE|SET)\b/i;
+type SqlToken = { value: string; kind: 'word' | 'symbol' };
 
-function stripSqlCommentsAndLiterals(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n\r]*/g, ' ')
-    .replace(/#[^\n\r]*/g, ' ')
-    .replace(/'(?:\\.|''|[^'])*'/g, "''")
-    .replace(/"(?:\\.|""|[^"])*"/g, '""')
-    .replace(/`[^`]*`/g, '``');
+function tokenizeReadOnlySql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (/\\s/.test(ch)) { i += 1; continue; }
+
+    // Ordinary comments are ignored. MariaDB executable comments are rejected.
+    if (ch === '/' && sql[i + 1] === '*') {
+      if (sql[i + 2] === '!') {
+        throw new Error('[AURUM-READONLY-GUARD] MariaDB executable comments are forbidden.');
+      }
+      const end = sql.indexOf('*/', i + 2);
+      if (end < 0) throw new Error('[AURUM-READONLY-GUARD] Unterminated SQL comment rejected.');
+      i = end + 2;
+      continue;
+    }
+    if (ch === '#' || (ch === '-' && sql[i + 1] === '-' && (i + 2 >= sql.length || /\\s/.test(sql[i + 2])))) {
+      while (i < sql.length && sql[i] !== '\\n' && sql[i] !== '\\r') i += 1;
+      continue;
+    }
+
+    // Quoted strings and identifiers are opaque. Delimiters are doubled to escape themselves.
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i += 1;
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) { i += 2; continue; }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) throw new Error('[AURUM-READONLY-GUARD] Unterminated quoted SQL value rejected.');
+      tokens.push({ value: '<quoted>', kind: 'symbol' });
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      const begin = i++;
+      while (i < sql.length && /[A-Za-z0-9_$]/.test(sql[i])) i += 1;
+      tokens.push({ value: sql.slice(begin, i).toUpperCase(), kind: 'word' });
+      continue;
+    }
+
+    if (ch === ';') {
+      tokens.push({ value: ';', kind: 'symbol' });
+      i += 1;
+      continue;
+    }
+    if (ch === '@') {
+      tokens.push({ value: '@', kind: 'symbol' });
+      i += sql[i + 1] === '@' ? 2 : 1;
+      continue;
+    }
+    tokens.push({ value: ch, kind: 'symbol' });
+    i += 1;
+  }
+  return tokens;
 }
 
 /**
- * Strictly validates that an inspected SQL query contains only a single read-only statement.
+ * Validates one read-only SQL statement. This is deliberately conservative:
+ * ambiguous syntax and database-specific executable comments fail closed.
  */
 export function assertReadOnlySql(sql: string): void {
   const raw = String(sql ?? '').trim();
-  if (!raw) {
-    throw new Error('[AURUM-READONLY-GUARD] Empty SQL query rejected.');
-  }
+  if (!raw) throw new Error('[AURUM-READONLY-GUARD] Empty SQL query rejected.');
 
-  const sanitized = stripSqlCommentsAndLiterals(raw).trim();
-  const withoutTrailingSemi = sanitized.replace(/;\s*$/, '').trim();
+  const tokens = tokenizeReadOnlySql(raw);
+  if (!tokens.length) throw new Error('[AURUM-READONLY-GUARD] Empty SQL query rejected.');
 
-  if (withoutTrailingSemi.includes(';')) {
+  const semicolons = tokens.filter((token) => token.value === ';').length;
+  if (semicolons > 1 || (semicolons === 1 && tokens[tokens.length - 1].value !== ';')) {
     throw new Error('[AURUM-READONLY-GUARD] Multi-statement SQL rejected in read-only inspector.');
   }
-  if (!READ_ONLY_LEADING_VERB_RE.test(withoutTrailingSemi)) {
-    throw new Error(
-      `[AURUM-READONLY-GUARD] Only SELECT/SHOW/DESCRIBE/EXPLAIN queries are allowed (got: ${withoutTrailingSemi.slice(0, 40)}).`
-    );
+  const statement = semicolons ? tokens.slice(0, -1) : tokens;
+  if (!statement.length) throw new Error('[AURUM-READONLY-GUARD] Empty SQL query rejected.');
+
+  const first = statement[0].value;
+  const allowed = ['SELECT', 'WITH', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN'];
+  if (!allowed.includes(first)) {
+    throw new Error(`[AURUM-READONLY-GUARD] Only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN queries are allowed (got: ${first}).`);
   }
-  if (MUTATION_VERB_RE.test(withoutTrailingSemi)) {
-    throw new Error(
-      `[AURUM-READONLY-GUARD] Forbidden write/DDL keyword detected in read-only SQL.`
-    );
+
+  const words = statement.filter((token) => token.kind === 'word').map((token) => token.value);
+  if (first === 'WITH' && !words.includes('SELECT')) {
+    throw new Error('[AURUM-READONLY-GUARD] WITH queries must terminate in SELECT.');
+  }
+  if (first === 'EXPLAIN' && !['SELECT', 'WITH', 'SHOW', 'DESCRIBE', 'DESC'].includes(statement[1]?.value || '')) {
+    throw new Error('[AURUM-READONLY-GUARD] EXPLAIN is allowed only for read-only statements.');
+  }
+
+  const forbidden = new Set([
+    'INSERT', 'UPDATE', 'DELETE', 'DROP', 'TRUNCATE', 'ALTER', 'CREATE',
+    'RENAME', 'GRANT', 'REVOKE', 'LOCK', 'UNLOCK', 'CALL', 'DO',
+    'HANDLER', 'LOAD', 'MERGE', 'SET', 'REPLACE',
+  ]);
+  for (let index = 0; index < statement.length; index += 1) {
+    const token = statement[index];
+    if (token.kind !== 'word') continue;
+    if (token.value === 'REPLACE' && statement[index + 1]?.value === '(') continue;
+    if (forbidden.has(token.value)) {
+      // SHOW CREATE is a metadata read, not a CREATE statement.
+      if (first === 'SHOW' && token.value === 'CREATE') continue;
+      throw new Error('[AURUM-READONLY-GUARD] Forbidden write/DDL keyword detected in read-only SQL.');
+    }
+  }
+
+  for (let index = 0; index < statement.length; index += 1) {
+    const current = statement[index]?.value;
+    const next = statement[index + 1]?.value;
+    const after = statement[index + 2]?.value;
+    if (current === 'INTO' && ['OUTFILE', 'DUMPFILE'].includes(next || '')) {
+      throw new Error('[AURUM-READONLY-GUARD] File-writing SELECT clauses are forbidden.');
+    }
+    if (current === 'INTO' && next === '<quoted>') {
+      throw new Error('[AURUM-READONLY-GUARD] SELECT INTO is forbidden.');
+    }
+    if (current === '@') throw new Error('[AURUM-READONLY-GUARD] SQL user/system variables are forbidden.');
+    if (current === 'FOR' && ['UPDATE', 'SHARE'].includes(next || '')) {
+      throw new Error('[AURUM-READONLY-GUARD] Row-locking SELECT clauses are forbidden.');
+    }
+    if (current === 'LOCK' && next === 'IN' && after === 'SHARE') {
+      throw new Error('[AURUM-READONLY-GUARD] Row-locking SELECT clauses are forbidden.');
+    }
+    if (['SLEEP', 'BENCHMARK', 'GET_LOCK', 'RELEASE_LOCK', 'LOAD_FILE'].includes(current) && next === '(') {
+      throw new Error('[AURUM-READONLY-GUARD] Side-effect or file-access functions are forbidden.');
+    }
   }
 }
