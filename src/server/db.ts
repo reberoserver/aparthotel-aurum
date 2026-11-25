@@ -3770,7 +3770,13 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
   const archiveLegacyTable = async (tableName: 'referral_campaigns' | 'referrals') => {
     const info = await targetDb.queryAll<any>(`PRAGMA table_info(${tableName})`);
     const available = new Set(info.map((column: any) => String(column.name || '').toLowerCase()));
-    if (!available.has('id')) return;
+    const required = tableName === 'referral_campaigns'
+      ? ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf']
+      : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf'];
+    const missing = required.filter((column) => !available.has(column));
+    if (missing.length > 0) {
+      throw new Error(`[AURUM-REFERRAL-ARCHIVE] Cannot certify SQLite V24 history archive for ${tableName}; missing source column(s): ${missing.join(', ')}. Restore/verify a pre-V24 backup before proceeding.`);
+    }
     const pick = (name: string) => available.has(name) ? '`' + name + '`' : 'NULL';
     const minReward = tableName === 'referral_campaigns' ? pick('min_qualifying_task_reward_rwf') : 'NULL';
     await targetDb.exec(
