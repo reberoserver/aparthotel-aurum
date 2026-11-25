@@ -3769,8 +3769,9 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
   `);
   const archiveState = await targetDb.queryOne<any>(
     `SELECT source_id FROM referral_legacy_history_archive
-     WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
+     WHERE source_table = '__ARCHIVE_STATE__' AND source_id IN ('V24_ARCHIVE_COMPLETE', 'V24_ARCHIVE_INCOMPLETE') LIMIT 1`
   );
+  let archiveComplete = !archiveState || archiveState.source_id === 'V24_ARCHIVE_COMPLETE';
   const archiveLegacyTable = async (tableName: 'referral_campaigns' | 'referrals') => {
     const info = await targetDb.queryAll<any>(`PRAGMA table_info(${tableName})`);
     const available = new Set(info.map((column: any) => String(column.name || '').toLowerCase()));
@@ -3780,9 +3781,7 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
     const missing = required.filter((column) => !available.has(column));
     if (missing.length > 0) {
       const rowCount = await targetDb.queryOne<any>(`SELECT COUNT(*) AS cnt FROM ${tableName}`);
-      if (Number(rowCount?.cnt || 0) > 0) {
-        throw new Error(`[AURUM-REFERRAL-ARCHIVE] Cannot certify SQLite V24 history archive for ${tableName}; source rows exist but legacy columns are missing (${missing.join(', ')}). Restore/verify a pre-V24 backup before proceeding.`);
-      }
+      if (Number(rowCount?.cnt || 0) > 0) archiveComplete = false;
       return;
     }
     const pick = (name: string) => available.has(name) ? '`' + name + '`' : 'NULL';
@@ -3800,10 +3799,12 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
     await archiveLegacyTable('referral_campaigns');
     await archiveLegacyTable('referrals');
   }
-  await targetDb.execute(
-    `INSERT OR IGNORE INTO referral_legacy_history_archive
-     (source_table, source_id) VALUES ('__ARCHIVE_STATE__', 'V24_ARCHIVE_COMPLETE')`
-  );
+  if (!archiveState) {
+    await targetDb.execute(
+      `INSERT OR IGNORE INTO referral_legacy_history_archive
+       (source_table, source_id) VALUES ('__ARCHIVE_STATE__', '${archiveComplete ? 'V24_ARCHIVE_COMPLETE' : 'V24_ARCHIVE_INCOMPLETE'}')`
+    );
+  }
 
   // Enforce the clean USD policy on any pre-existing development rows without
   // converting legacy amounts. Only the canonical campaign receives defaults.
