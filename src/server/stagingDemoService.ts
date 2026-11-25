@@ -259,19 +259,21 @@ export async function loadStagingFixturesReport(
 
   const clientDepositCols = columns.get('client_deposits') || new Set<string>();
   const clientFundingCols = columns.get('client_funding_accounts') || new Set<string>();
-  const externalClientsAvailable = externalClientCols.has('id') && externalClientCols.has('is_demo');
+  const externalClientsAvailable = externalClientCols.has('id') && externalClientCols.has('user_id') && usersCols.has('is_demo');
   const demoClientDepositsRow = externalClientsAvailable && clientDepositCols.has('client_id')
     ? await executor.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM client_deposits cd
          JOIN external_clients ec ON cd.client_id = ec.id
-         WHERE COALESCE(ec.is_demo, 0) = 1`
+         JOIN users u ON ec.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
       )
     : null;
   const demoClientFundingAccountsRow = externalClientsAvailable && clientFundingCols.has('client_id')
     ? await executor.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM client_funding_accounts cfa
          JOIN external_clients ec ON cfa.client_id = ec.id
-         WHERE COALESCE(ec.is_demo, 0) = 1`
+         JOIN users u ON ec.user_id = u.id
+         WHERE COALESCE(u.is_demo, 0) = 1`
       )
     : null;
   const commissionCols = columns.get('referral_purchase_commissions') || new Set<string>();
