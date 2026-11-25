@@ -697,6 +697,60 @@ export class MysqlDatabase {
   }
 
   /**
+   * Preserve V22 referral review evidence immediately before V24 removes its legacy columns.
+   * Already-applied V24 databases require a verified pre-V24 backup/export; this cannot reconstruct lost values.
+   */
+  private async archiveLegacyReferralEvidenceBeforeV24(
+    conn: PoolConnection,
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
+  ): Promise<void> {
+    const createSql = `CREATE TABLE IF NOT EXISTS referral_legacy_history_archive (
+      source_table VARCHAR(40) NOT NULL,
+      source_id VARCHAR(128) NOT NULL,
+      currency VARCHAR(16) NULL,
+      currency_review_status VARCHAR(64) NULL,
+      currency_review_notes TEXT NULL,
+      bonus_amount_rwf BIGINT NULL,
+      min_qualifying_task_reward_rwf BIGINT NULL,
+      archived_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (source_table, source_id),
+      INDEX idx_referral_legacy_archive_currency (currency),
+      INDEX idx_referral_legacy_archive_review (currency_review_status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
+    await conn.query(createSql);
+    onDdlExecuted?.(createSql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
+
+    const [columnRows] = await conn.query(`SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('referral_campaigns', 'referrals')`);
+    const columns = new Map<string, Set<string>>();
+    for (const row of (Array.isArray(columnRows) ? columnRows : []) as any[]) {
+      const table = String(row.table_name || row.TABLE_NAME || '').toLowerCase();
+      if (!columns.has(table)) columns.set(table, new Set<string>());
+      columns.get(table)!.add(String(row.column_name || row.COLUMN_NAME || '').toLowerCase());
+    }
+
+    const archiveTable = async (table: 'referral_campaigns' | 'referrals') => {
+      const available = columns.get(table);
+      if (!available?.has('id')) return;
+      const pick = (name: string, sqlType: string) => available.has(name) ? '`' + name + '`' : 'CAST(NULL AS ' + sqlType + ')';
+      const sql = 'INSERT IGNORE INTO referral_legacy_history_archive (' +
+        'source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf) ' +
+        'SELECT ' +
+        "'" + table + "', CAST(id AS CHAR), " +
+        pick('currency', 'CHAR(16)') + ', ' +
+        pick('currency_review_status', 'CHAR(64)') + ', ' +
+        pick('currency_review_notes', 'CHAR(1)') + ', ' +
+        pick('bonus_amount_rwf', 'SIGNED') + ', ' +
+        (table === 'referral_campaigns' ? pick('min_qualifying_task_reward_rwf', 'SIGNED') : 'CAST(NULL AS SIGNED)') +
+        ' FROM `' + table + '`';
+      await conn.query(sql);
+      onDdlExecuted?.(sql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
+    };
+    await archiveTable('referral_campaigns');
+    await archiveTable('referrals');
+  }
+  /**
    * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
    * Halts immediately before DDL if any applied migration has a changed SHA-256 checksum
    * or if an unrecovered partial/failed migration run is detected (unless allowPartialResume is set).
@@ -841,6 +895,10 @@ export class MysqlDatabase {
           }
           console.log(`[AURUM-MYSQL] Migration ${step.version} already applied and checksum verified.`);
           continue;
+        }
+
+        if (fileRel.endsWith('024_clean_usd_referral_schema.sql')) {
+          await this.archiveLegacyReferralEvidenceBeforeV24(conn, onDdlExecuted);
         }
 
         const statements = this.splitSqlStatements(sqlContent);
