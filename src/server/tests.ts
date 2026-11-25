@@ -18,6 +18,7 @@ import {
   initSqliteSchema,
   translateSqlToMysql,
   SqliteAdapter,
+  openSqliteSyncOrWasm,
   toSqlDateTime,
 } from './db.ts';
 import { PesapalAdapter, pesapalAdapter } from './pesapalAdapter.ts';
@@ -66,21 +67,12 @@ export async function runAutomatedTestSuite(): Promise<{
   translationCompleteness?: TranslationCompletenessReport;
 }> {
   const results: TestResult[] = [];
-  const sqliteModuleName = 'node:' + 'sqlite';
-  let DatabaseSync: any;
-  try {
-    const sqliteMod = await import(/* @vite-ignore */ sqliteModuleName);
-    DatabaseSync = sqliteMod.DatabaseSync;
-  } catch {
-    throw new Error('Isolated SQLite test runner requires Node.js >= 22.5 (node:sqlite). Run against dedicated staging MySQL in Node 20.x.');
-  }
-
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
   const testDbPath = path.join(dataDir, `test_disposable_${Date.now()}.db`);
-  const rawTestDb = new DatabaseSync(testDbPath);
+  const rawTestDb = await openSqliteSyncOrWasm(testDbPath);
 
   rawTestDb.exec('PRAGMA journal_mode = MEMORY;');
   rawTestDb.exec('PRAGMA foreign_keys = ON;');
@@ -10994,6 +10986,7 @@ export async function runAutomatedTestSuite(): Promise<{
             tokens: [
               'CREATE TABLE IF NOT EXISTS financial_idempotency_keys',
               'MODIFY COLUMN status VARCHAR(48)',
+              'MODIFY COLUMN to_status VARCHAR(48)',
               'ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64)',
               'ADD COLUMN IF NOT EXISTS reversal_submitted_by VARCHAR(64)',
               'ADD COLUMN IF NOT EXISTS reversal_verified_by VARCHAR(64)',
@@ -12653,7 +12646,7 @@ export async function runAutomatedTestSuite(): Promise<{
       // USD-12: Fresh Startup Seed & RBAC Endpoints Create Zero Demo Roles, Permissions, Users, Tasks, or Flags
       await test('USD-12', 'DEMO_BACKEND_CLEAN', 'Fresh Seed & Live RBAC/System APIs Contain Zero Demo Roles, Users, Tasks, or Feature Flags', async () => {
         const cleanPath = path.join(os.tmpdir(), `aurum_clean_seed_${Date.now()}.db`);
-        const rawCleanDb = new DatabaseSync(cleanPath);
+        const rawCleanDb = await openSqliteSyncOrWasm(cleanPath);
         rawCleanDb.exec('PRAGMA journal_mode = MEMORY;');
         rawCleanDb.exec('PRAGMA foreign_keys = ON;');
         const cleanDb = new SqliteAdapter(rawCleanDb);
@@ -12707,7 +12700,7 @@ export async function runAutomatedTestSuite(): Promise<{
       // USD-13: Clean USD-only referral schema and database enforcement
       await test('USD-13', 'USD_ONLY_REFERRAL_SCHEMA', 'Referral tables contain only USD-cent amounts and reject non-USD currencies', async () => {
         const upgPath = path.resolve(os.tmpdir(), `aurum_v24_usd_schema_${Date.now()}.db`);
-        const rawUpgDb = new DatabaseSync(upgPath);
+        const rawUpgDb = await openSqliteSyncOrWasm(upgPath);
         rawUpgDb.exec('PRAGMA journal_mode = MEMORY;');
         rawUpgDb.exec('PRAGMA foreign_keys = OFF;');
         const upgDb = new SqliteAdapter(rawUpgDb);

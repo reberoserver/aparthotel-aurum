@@ -15,9 +15,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { execSync, execFileSync } from 'node:child_process';
 
 const ROOT = process.cwd();
+
+export const REQUIRED_WALLET_AUDIT_IDS = [
+  'AUDIT-01',
+  'AUDIT-02',
+  'AUDIT-03',
+  'AUDIT-04',
+  'AUDIT-05',
+  'AUDIT-06',
+  'AUDIT-07',
+];
 
 function parseArgs(argv) {
   const opts = {
@@ -148,6 +159,119 @@ function updateChangelog({ version, releaseDate, summary }) {
   fs.writeFileSync(changelogPath, updated, 'utf8');
 }
 
+export function parseTestRunnerJsonSummary(rawTestOutput) {
+  const output = String(rawTestOutput || '');
+  const marker = output.lastIndexOf('{\n  "total":');
+  const nlBrace = output.lastIndexOf('\n{');
+  const jsonStart = marker >= 0 ? marker : nlBrace >= 0 ? nlBrace + 1 : output.indexOf('{');
+  if (jsonStart < 0) {
+    throw new Error('Test runner did not emit JSON summary.');
+  }
+  return JSON.parse(output.slice(jsonStart));
+}
+
+export function evaluateReleaseGate(testResult) {
+  if (!testResult || typeof testResult !== 'object') {
+    throw new Error('Release blocked: missing or invalid test runner JSON report.');
+  }
+
+  const total = Number(testResult.total ?? 0);
+  const passed = Number(testResult.passed ?? 0);
+  const failed = Number(testResult.failed ?? 0);
+  const notExecuted = Number(testResult.notExecuted ?? 0);
+  const results = Array.isArray(testResult.results) ? testResult.results : [];
+
+  if (!Number.isFinite(total) || total <= 0) {
+    throw new Error(`Release blocked: invalid total test count (${testResult.total}).`);
+  }
+
+  const nonPassingRows = results.filter((r) => !r || r.status !== 'PASSED' || !r.passed);
+  const notExecutedRows = results.filter((r) => r && r.status === 'NOT_EXECUTED');
+  if (failed !== 0 || notExecuted !== 0 || passed !== total || nonPassingRows.length > 0) {
+    const sampleIds = nonPassingRows.slice(0, 8).map((r) => `${r?.id || 'UNKNOWN'}:${r?.status || 'UNKNOWN'}`);
+    throw new Error(
+      `Release blocked: verification incomplete or failed (${passed}/${total} passed, ${failed} failed, ${Math.max(notExecuted, notExecutedRows.length)} not executed; non-passing=${sampleIds.join(', ') || 'none'}).`
+    );
+  }
+
+  for (const auditId of REQUIRED_WALLET_AUDIT_IDS) {
+    const found = results.find((r) => r && r.id === auditId);
+    if (!found || found.status !== 'PASSED' || !found.passed) {
+      throw new Error(
+        `Release blocked: wallet security audit test ${auditId} failed, was skipped, or was not executed (status=${found?.status || 'MISSING'}).`
+      );
+    }
+  }
+
+  const walletAuditMeta = testResult.walletAuditSummary || {};
+  if (
+    Number(walletAuditMeta.failed || 0) > 0 ||
+    Number(walletAuditMeta.skipped || 0) > 0 ||
+    Number(walletAuditMeta.passed || 0) < REQUIRED_WALLET_AUDIT_IDS.length ||
+    Number(walletAuditMeta.total || 0) < REQUIRED_WALLET_AUDIT_IDS.length
+  ) {
+    throw new Error(
+      `Release blocked: wallet security audit suite reported failures, skips, or missing tests: ${JSON.stringify(walletAuditMeta)}`
+    );
+  }
+
+  const runtimeCfgMeta = testResult.runtimeConfigSummary || {};
+  if (
+    Number(runtimeCfgMeta.total || 0) < 16 ||
+    Number(runtimeCfgMeta.failed || 0) > 0 ||
+    Number(runtimeCfgMeta.skipped || 0) > 0 ||
+    Number(runtimeCfgMeta.passed || 0) !== Number(runtimeCfgMeta.total || 0)
+  ) {
+    throw new Error(
+      `Release blocked: runtime config security test suite failed, was skipped, or had unexpected count: ${JSON.stringify(runtimeCfgMeta)}`
+    );
+  }
+
+  const releaseGateMeta = testResult.releaseGateSummary;
+  if (
+    releaseGateMeta &&
+    (Number(releaseGateMeta.total || 0) < 1 ||
+      Number(releaseGateMeta.failed || 0) > 0 ||
+      Number(releaseGateMeta.skipped || 0) > 0 ||
+      Number(releaseGateMeta.passed || 0) !== Number(releaseGateMeta.total || 0))
+  ) {
+    throw new Error(
+      `Release blocked: release gate verification suite failed or was skipped: ${JSON.stringify(releaseGateMeta)}`
+    );
+  }
+
+  const liveMariaDbTest = results.find((r) => r && r.id === 'TEST-163') || null;
+  const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN') : 'MISSING';
+  const liveMariaDbMessage = liveMariaDbTest
+    ? String(liveMariaDbTest.details || liveMariaDbTest.message || '')
+    : '';
+  const liveMariaDbVerified = liveMariaDbStatus === 'PASSED' && Boolean(liveMariaDbTest?.passed);
+  if (!liveMariaDbVerified) {
+    throw new Error(
+      `Release blocked: required live MariaDB verification stage TEST-163 was not executed or failed (status=${liveMariaDbStatus}).`
+    );
+  }
+
+  const verMatch = /MariaDB\s+([^\s(;]+)/i.exec(liveMariaDbMessage);
+  const liveMariaDbVersion = verMatch ? verMatch[1] : null;
+
+  return {
+    total,
+    passed,
+    failed,
+    notExecuted,
+    isolationVerified: Boolean(testResult.isolationVerified),
+    walletAuditSummary: walletAuditMeta,
+    runtimeConfigSummary: runtimeCfgMeta,
+    releaseGateSummary: releaseGateMeta || null,
+    liveMariaDbStatus,
+    liveMariaDbVerified,
+    liveMariaDbVersion,
+    liveMariaDbMessage,
+    timestamp: testResult.timestamp,
+  };
+}
+
 function runChecksAndBuild() {
   console.log('[AURUM-RELEASE] 1/5 Running TypeScript lint (npm run lint)...');
   execSync('npm run lint', { cwd: ROOT, stdio: 'inherit' });
@@ -159,46 +283,11 @@ function runChecksAndBuild() {
     encoding: 'utf8',
     maxBuffer: 25 * 1024 * 1024,
   });
-  const marker = rawTestOutput.lastIndexOf('{\n  "total":');
-  const jsonStart = marker >= 0 ? marker : rawTestOutput.lastIndexOf('\n{') >= 0 ? rawTestOutput.lastIndexOf('\n{') + 1 : rawTestOutput.indexOf('{');
-  if (jsonStart < 0) {
-    throw new Error('Test runner did not emit JSON summary.');
-  }
-  const testResult = JSON.parse(rawTestOutput.slice(jsonStart));
-  const notExecuted = Number(testResult.notExecuted || 0);
-  if (testResult.failed !== 0 || testResult.passed + notExecuted !== testResult.total) {
-    throw new Error(
-      `Test suite failed: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed.`
-    );
-  }
-
-  const requiredWalletAuditIds = ['AUDIT-01', 'AUDIT-02', 'AUDIT-03', 'AUDIT-04', 'AUDIT-05'];
-  for (const auditId of requiredWalletAuditIds) {
-    const found = Array.isArray(testResult.results)
-      ? testResult.results.find((r) => r && r.id === auditId)
-      : null;
-    if (!found || found.status !== 'PASSED' || !found.passed) {
-      throw new Error(
-        `Wallet security audit test ${auditId} failed, was skipped, or was not executed (status=${found?.status || 'MISSING'}).`
-      );
-    }
-  }
-  const walletAuditMeta = testResult.walletAuditSummary || {};
-  if (Number(walletAuditMeta.failed || 0) > 0 || Number(walletAuditMeta.skipped || 0) > 0) {
-    throw new Error(
-      `Wallet security audit suite reported failures or unexpected skips: ${JSON.stringify(walletAuditMeta)}`
-    );
-  }
-
-  const runtimeCfgMeta = testResult.runtimeConfigSummary || {};
-  if (Number(runtimeCfgMeta.total || 0) < 16 || Number(runtimeCfgMeta.failed || 0) > 0 || Number(runtimeCfgMeta.skipped || 0) > 0) {
-    throw new Error(
-      `Runtime config security test suite failed or was skipped: ${JSON.stringify(runtimeCfgMeta)}`
-    );
-  }
+  const testResult = parseTestRunnerJsonSummary(rawTestOutput);
+  const summary = evaluateReleaseGate(testResult);
 
   console.log(
-    `[AURUM-RELEASE] Tests verified: ${testResult.passed}/${testResult.total} passed, ${testResult.failed} failed, ${notExecuted} not executed (Wallet Audit: ${requiredWalletAuditIds.length}/5 PASSED, Runtime Config: ${runtimeCfgMeta.passed}/${runtimeCfgMeta.total} PASSED).`
+    `[AURUM-RELEASE] Tests verified: ${summary.passed}/${summary.total} passed, 0 failed, 0 not executed (Wallet Audit: ${REQUIRED_WALLET_AUDIT_IDS.length}/${REQUIRED_WALLET_AUDIT_IDS.length} PASSED, Runtime Config: ${summary.runtimeConfigSummary.passed}/${summary.runtimeConfigSummary.total} PASSED, Live MariaDB: PASSED).`
   );
 
   console.log('[AURUM-RELEASE] 3/5 Running production client + server build (npm run build)...');
@@ -210,31 +299,7 @@ function runChecksAndBuild() {
     throw new Error('Production build missing dist/index.html or dist-server/server.cjs.');
   }
 
-  const liveMariaDbTest = Array.isArray(testResult.results)
-    ? testResult.results.find((r) => r && r.id === 'TEST-163') || null
-    : null;
-  const liveMariaDbStatus = liveMariaDbTest ? String(liveMariaDbTest.status || 'UNKNOWN') : 'NOT_FOUND';
-  const liveMariaDbMessage = liveMariaDbTest
-    ? String(liveMariaDbTest.details || liveMariaDbTest.message || '')
-    : '';
-  const liveMariaDbVerified = liveMariaDbStatus === 'PASSED';
-  const verMatch = /MariaDB\s+([^\s(;]+)/i.exec(liveMariaDbMessage);
-  const liveMariaDbVersion = liveMariaDbVerified && verMatch ? verMatch[1] : null;
-
-  return {
-    total: testResult.total,
-    passed: testResult.passed,
-    failed: testResult.failed,
-    notExecuted,
-    isolationVerified: Boolean(testResult.isolationVerified),
-    walletAuditSummary: walletAuditMeta,
-    runtimeConfigSummary: runtimeCfgMeta,
-    liveMariaDbStatus,
-    liveMariaDbVerified,
-    liveMariaDbVersion,
-    liveMariaDbMessage,
-    timestamp: testResult.timestamp,
-  };
+  return summary;
 }
 
 function buildManifestMarkdown(ctx) {
@@ -511,35 +576,88 @@ function main() {
     opts.summary ||
     `AURUM v${nextVersion}: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V2, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.`;
 
-  console.log(`[AURUM-RELEASE] Preparing release v${nextVersion} (previous: v${previousVersion})...`);
-  updatePackageManifests(nextVersion);
-  writeVersionTs({ version: nextVersion, previousVersion, releaseDate, latestMigration });
-  const migrationChecksums = updateMigrationChecksums();
-  updateChangelog({ version: nextVersion, releaseDate, summary });
-
-  const testSummary = runChecksAndBuild();
-
-  // Write initial release-metadata & manifest before zipping so both inside-ZIP manifest and metadata match version/tests/migrations
-  const initialMeta = {
-    version: nextVersion,
-    previousVersion,
-    releaseDate,
-    latestMigration,
-    summary,
-    buildStatus: 'PASSED',
-    lintStatus: 'PASSED',
-    testSummary,
-    packages: {
-      cpanel: { fileName: `aurum-cpanel-release-v${nextVersion}.zip` },
-      development: { fileName: `aurum-development-complete-v${nextVersion}.zip` },
-      migrations: { fileName: `aurum-db-migrations-v${nextVersion}.zip` },
-    },
-    history: prevMeta?.history || [],
-  };
-  fs.writeFileSync(prevMetaPath, JSON.stringify(initialMeta, null, 2) + '\n', 'utf8');
-  fs.writeFileSync(
+  const trackedFiles = [
+    path.join(ROOT, 'package.json'),
+    path.join(ROOT, 'package-lock.json'),
+    path.join(ROOT, 'src', 'version.ts'),
+    path.join(ROOT, 'CHANGELOG.md'),
+    path.join(ROOT, 'db', 'MIGRATION_CHECKSUMS.sha256'),
+    path.join(ROOT, 'release-metadata.json'),
     path.join(ROOT, 'RELEASE_MANIFEST.md'),
-    buildManifestMarkdown({
+  ];
+  const fileBackups = trackedFiles.map((filePath) => ({
+    filePath,
+    existed: fs.existsSync(filePath),
+    content: fs.existsSync(filePath) ? fs.readFileSync(filePath) : null,
+  }));
+
+  try {
+    console.log(`[AURUM-RELEASE] Preparing release v${nextVersion} (previous: v${previousVersion})...`);
+    updatePackageManifests(nextVersion);
+    writeVersionTs({ version: nextVersion, previousVersion, releaseDate, latestMigration });
+    const migrationChecksums = updateMigrationChecksums();
+    updateChangelog({ version: nextVersion, releaseDate, summary });
+
+    const testSummary = runChecksAndBuild();
+
+    // Write initial release-metadata & manifest before zipping so both inside-ZIP manifest and metadata match version/tests/migrations
+    const initialMeta = {
+      version: nextVersion,
+      previousVersion,
+      releaseDate,
+      latestMigration,
+      summary,
+      buildStatus: 'PASSED',
+      lintStatus: 'PASSED',
+      testSummary,
+      packages: {
+        cpanel: { fileName: `aurum-cpanel-release-v${nextVersion}.zip` },
+        development: { fileName: `aurum-development-complete-v${nextVersion}.zip` },
+        migrations: { fileName: `aurum-db-migrations-v${nextVersion}.zip` },
+      },
+      history: prevMeta?.history || [],
+    };
+    fs.writeFileSync(prevMetaPath, JSON.stringify(initialMeta, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(
+      path.join(ROOT, 'RELEASE_MANIFEST.md'),
+      buildManifestMarkdown({
+        version: nextVersion,
+        previousVersion,
+        releaseDate,
+        latestMigration,
+        summary,
+        testSummary,
+        migrationChecksums,
+        packageRecords: null,
+      }),
+      'utf8'
+    );
+
+    fs.mkdirSync(releaseDir, { recursive: true });
+    console.log(`[AURUM-RELEASE] 4/5 Generating versioned ZIP archives in releases/v${nextVersion}/...`);
+    const zipPaths = buildZipArchives(nextVersion, releaseDir);
+
+    console.log('[AURUM-RELEASE] 5/5 Verifying ZIP integrity, contents & computing SHA-256 checksums...');
+    verifyArchives(nextVersion, zipPaths);
+
+    const packageRecords = [
+      { key: 'cpanel', fileName: path.basename(zipPaths.cpanelZip), fullPath: zipPaths.cpanelZip },
+      { key: 'development', fileName: path.basename(zipPaths.devZip), fullPath: zipPaths.devZip },
+      { key: 'migrations', fileName: path.basename(zipPaths.sqlZip), fullPath: zipPaths.sqlZip },
+    ].map((item) => ({
+      key: item.key,
+      fileName: item.fileName,
+      bytes: fs.statSync(item.fullPath).size,
+      sha256: sha256File(item.fullPath),
+    }));
+
+    fs.writeFileSync(
+      path.join(releaseDir, 'CHECKSUMS.sha256'),
+      packageRecords.map((p) => `${p.sha256}  ${p.fileName}`).join('\n') + '\n',
+      'utf8'
+    );
+
+    const finalManifest = buildManifestMarkdown({
       version: nextVersion,
       previousVersion,
       releaseDate,
@@ -547,69 +665,48 @@ function main() {
       summary,
       testSummary,
       migrationChecksums,
-      packageRecords: null,
-    }),
-    'utf8'
-  );
+      packageRecords,
+    });
+    fs.writeFileSync(path.join(releaseDir, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
+    fs.writeFileSync(path.join(ROOT, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
 
-  fs.mkdirSync(releaseDir, { recursive: true });
-  console.log(`[AURUM-RELEASE] 4/5 Generating versioned ZIP archives in releases/v${nextVersion}/...`);
-  const zipPaths = buildZipArchives(nextVersion, releaseDir);
+    const historyEntry = {
+      version: nextVersion,
+      releaseDate,
+      summary,
+      packages: Object.fromEntries(
+        packageRecords.map((p) => [p.key, { fileName: p.fileName, sizeBytes: p.bytes, sha256: p.sha256 }])
+      ),
+    };
+    const updatedHistory = [
+      historyEntry,
+      ...(prevMeta?.history || []).filter((h) => h.version !== nextVersion),
+    ];
+    const finalMeta = {
+      ...initialMeta,
+      packages: historyEntry.packages,
+      history: updatedHistory,
+    };
+    fs.writeFileSync(prevMetaPath, JSON.stringify(finalMeta, null, 2) + '\n', 'utf8');
 
-  console.log('[AURUM-RELEASE] 5/5 Verifying ZIP integrity, contents & computing SHA-256 checksums...');
-  verifyArchives(nextVersion, zipPaths);
-
-  const packageRecords = [
-    { key: 'cpanel', fileName: path.basename(zipPaths.cpanelZip), fullPath: zipPaths.cpanelZip },
-    { key: 'development', fileName: path.basename(zipPaths.devZip), fullPath: zipPaths.devZip },
-    { key: 'migrations', fileName: path.basename(zipPaths.sqlZip), fullPath: zipPaths.sqlZip },
-  ].map((item) => ({
-    key: item.key,
-    fileName: item.fileName,
-    bytes: fs.statSync(item.fullPath).size,
-    sha256: sha256File(item.fullPath),
-  }));
-
-  fs.writeFileSync(
-    path.join(releaseDir, 'CHECKSUMS.sha256'),
-    packageRecords.map((p) => `${p.sha256}  ${p.fileName}`).join('\n') + '\n',
-    'utf8'
-  );
-
-  const finalManifest = buildManifestMarkdown({
-    version: nextVersion,
-    previousVersion,
-    releaseDate,
-    latestMigration,
-    summary,
-    testSummary,
-    migrationChecksums,
-    packageRecords,
-  });
-  fs.writeFileSync(path.join(releaseDir, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
-  fs.writeFileSync(path.join(ROOT, 'RELEASE_MANIFEST.md'), finalManifest, 'utf8');
-
-  const historyEntry = {
-    version: nextVersion,
-    releaseDate,
-    summary,
-    packages: Object.fromEntries(
-      packageRecords.map((p) => [p.key, { fileName: p.fileName, sizeBytes: p.bytes, sha256: p.sha256 }])
-    ),
-  };
-  const updatedHistory = [
-    historyEntry,
-    ...(prevMeta?.history || []).filter((h) => h.version !== nextVersion),
-  ];
-  const finalMeta = {
-    ...initialMeta,
-    packages: historyEntry.packages,
-    history: updatedHistory,
-  };
-  fs.writeFileSync(prevMetaPath, JSON.stringify(finalMeta, null, 2) + '\n', 'utf8');
-
-  console.log('\n[AURUM-RELEASE] SUCCESS');
-  console.log(JSON.stringify({ version: nextVersion, previousVersion, releaseDate, packages: packageRecords }, null, 2));
+    console.log('\n[AURUM-RELEASE] SUCCESS');
+    console.log(JSON.stringify({ version: nextVersion, previousVersion, releaseDate, packages: packageRecords }, null, 2));
+  } catch (err) {
+    for (const snap of fileBackups) {
+      try {
+        if (snap.existed && snap.content !== null) {
+          fs.writeFileSync(snap.filePath, snap.content);
+        } else if (!snap.existed && fs.existsSync(snap.filePath)) {
+          fs.unlinkSync(snap.filePath);
+        }
+      } catch {
+        // best-effort rollback
+      }
+    }
+    throw err;
+  }
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
+}

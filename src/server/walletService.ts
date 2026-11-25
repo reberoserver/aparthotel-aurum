@@ -2418,18 +2418,11 @@ export function createWalletRouter(deps: {
         return res.status(404).json({ error: 'No payment evidence file attached to this deposit request.' });
       }
 
-      const safeFileName = path.basename(String(dep.evidence_file_path));
-      const resolvedPath = path.resolve(DEPOSIT_EVIDENCE_ROOT, safeFileName);
-      if (!resolvedPath.startsWith(DEPOSIT_EVIDENCE_ROOT + path.sep) || !fs.existsSync(resolvedPath)) {
-        return res.status(404).json({ error: 'Deposit evidence file could not be located on secure storage.' });
-      }
-      const fileBuf = fs.readFileSync(resolvedPath);
-      if (dep.evidence_sha256) {
-        const actualSha = crypto.createHash('sha256').update(fileBuf).digest('hex');
-        if (actualSha !== dep.evidence_sha256) {
-          return res.status(500).json({ error: 'Evidence integrity check failed (SHA-256 mismatch).' });
-        }
-      }
+      const { fileBuf, safeFileName } = verifyStoredEvidenceIntegrity({
+        rootDir: DEPOSIT_EVIDENCE_ROOT,
+        relativeFilePath: dep.evidence_file_path,
+        expectedSha256: dep.evidence_sha256,
+      });
       const safeOrigName = String(dep.evidence_original_name || safeFileName).replace(/[^A-Za-z0-9._-]/g, '_');
       res.setHeader('Content-Type', dep.evidence_mime_type || 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -4936,18 +4929,11 @@ export function createWalletRouter(deps: {
       if (!dep || !dep.evidence_file_path) {
         return res.status(404).json({ error: 'Deposit payment evidence not found.' });
       }
-      const safeFileName = path.basename(String(dep.evidence_file_path));
-      const resolvedPath = path.resolve(DEPOSIT_EVIDENCE_ROOT, safeFileName);
-      if (!resolvedPath.startsWith(DEPOSIT_EVIDENCE_ROOT + path.sep) || !fs.existsSync(resolvedPath)) {
-        return res.status(404).json({ error: 'Deposit evidence file could not be located on secure storage.' });
-      }
-      const fileBuf = fs.readFileSync(resolvedPath);
-      if (dep.evidence_sha256) {
-        const actualSha = crypto.createHash('sha256').update(fileBuf).digest('hex');
-        if (actualSha !== dep.evidence_sha256) {
-          return res.status(500).json({ error: 'Evidence integrity check failed (SHA-256 mismatch).' });
-        }
-      }
+      const { fileBuf, safeFileName } = verifyStoredEvidenceIntegrity({
+        rootDir: DEPOSIT_EVIDENCE_ROOT,
+        relativeFilePath: dep.evidence_file_path,
+        expectedSha256: dep.evidence_sha256,
+      });
       const safeOrigName = String(dep.evidence_original_name || safeFileName).replace(/[^A-Za-z0-9._-]/g, '_');
       res.setHeader('Content-Type', dep.evidence_mime_type || 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');

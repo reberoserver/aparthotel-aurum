@@ -15,6 +15,7 @@ import mysql from 'mysql2/promise';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { openSqliteSyncOrWasm } from './db.ts';
 
 export interface MigrationOptions {
   dryRun?: boolean;
@@ -117,9 +118,7 @@ export async function runEnterpriseMigration(
   const backupFile = path.join(backupDir, 'aurum.db');
   const backupVerified = fs.existsSync(backupFile);
 
-  const sqliteModuleName = 'node:' + 'sqlite';
-  const { DatabaseSync } = await import(/* @vite-ignore */ sqliteModuleName);
-  const sqlite = new DatabaseSync(sqliteDbPath);
+  const sqlite = await openSqliteSyncOrWasm(sqliteDbPath);
 
   // Verify SQLite database integrity PRAGMA
   try {

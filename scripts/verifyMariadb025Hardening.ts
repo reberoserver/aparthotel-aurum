@@ -249,6 +249,23 @@ async function verifyMigration025Schema(pool: mysql.Pool, dbName: string) {
   assert(idxNames.has('idx_wwdr_reversal_status'), 'Missing index idx_wwdr_reversal_status');
   assert(idxNames.has('idx_wwdr_reversal_ext_ref'), 'Missing index idx_wwdr_reversal_ext_ref');
 
+  const [wweCols]: any = await pool.query(
+    `SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'wallet_withdrawal_events'
+       AND COLUMN_NAME IN ('action', 'from_status', 'to_status')`,
+    [dbName]
+  );
+  const wweColMap = new Map<string, any>(wweCols.map((c: any) => [String(c.COLUMN_NAME), c]));
+  for (const colName of ['action', 'from_status', 'to_status']) {
+    const colInfo = wweColMap.get(colName);
+    const colMaxLen = Number(colInfo?.CHARACTER_MAXIMUM_LENGTH || 0);
+    assert(
+      colMaxLen >= 48,
+      `wallet_withdrawal_events.${colName} length (${colMaxLen}) is too narrow; expected >= 48`
+    );
+  }
+
   return { wdrStatusCol: statusCol };
 }
 

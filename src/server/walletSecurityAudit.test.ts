@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
+import os from 'node:os';
 import {
   generateId,
   getDatabaseClient,
   hashPassword,
   initSqliteSchema,
+  openSqliteSyncOrWasm,
   setDatabaseClient,
   SqliteAdapter,
   toSqlDateTime,
@@ -27,12 +29,10 @@ const SAMPLE_PNG_DATA_URI =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditability', async (t) => {
-  const sqliteMod = await import(/* @vite-ignore */ 'node:sqlite');
-  const DatabaseSync = sqliteMod.DatabaseSync;
   const dataDir = path.resolve(process.cwd(), 'data');
   fs.mkdirSync(dataDir, { recursive: true });
   const testDbPath = path.join(dataDir, `audit_phase4_${Date.now()}.db`);
-  const rawDb = new DatabaseSync(testDbPath);
+  const rawDb = await openSqliteSyncOrWasm(testDbPath);
   rawDb.exec('PRAGMA journal_mode = MEMORY;');
   rawDb.exec('PRAGMA foreign_keys = ON;');
   const testDb = new SqliteAdapter(rawDb);
@@ -149,6 +149,8 @@ test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditabi
   const admin2 = await seedActor('adm2', 'ROLE_FINANCE_ADMIN');
   const memberA = await seedActor('mema', 'ROLE_MEMBER');
   const memberB = await seedActor('memb', 'ROLE_MEMBER');
+  const pureClient = await seedActor('cli1', 'ROLE_CLIENT');
+  const taskReviewer = await seedActor('trev', 'ROLE_REVIEWER');
 
   await t.test('AUDIT-01: Concurrent distinct withdrawals cannot overdraft or produce negative balance', async () => {
     // Seed exactly $20.00 (2000 cents) into memberA
@@ -448,4 +450,276 @@ test('AURUM Phase 4 Wallet Security Audit — Concurrency, Validation & Auditabi
     assert.equal(verDetails.providerApiConfirmed, false);
     assert.equal((await verifyWalletLedgerInvariants(memberB.id)).isBalanced, true);
   });
+
+  await t.test('AUDIT-06: RBAC, IDOR, withdrawal idempotency, dual-control self-approval, and tampered evidence rejection', async () => {
+    const ts = Date.now();
+
+    // 1. Unauthenticated requests rejected with 401 across member & admin wallet endpoints
+    assert.equal((await apiCall('GET', '/wallet/summary')).status, 401);
+    assert.equal((await apiCall('POST', '/wallet/withdrawals/request', { body: { amount: 1000, destinationPhone: '+243810000111' } })).status, 401);
+    assert.equal((await apiCall('GET', '/admin/wallets/overview')).status, 401);
+    assert.equal((await apiCall('GET', '/admin/wallets/treasury-reconciliation')).status, 401);
+    assert.equal((await apiCall('POST', `/admin/wallets/${memberB.id}/topup`, { body: { amount: 500, classification: 'REFUND', reason: 'Unauth topup' } })).status, 401);
+
+    // 2. Pure client & Member & Task Reviewer RBAC denial (403)
+    assert.equal((await apiCall('GET', '/wallet/summary', { token: pureClient.token })).status, 403);
+    assert.equal((await apiCall('GET', '/admin/wallets/overview', { token: memberA.token })).status, 403);
+    assert.equal((await apiCall('GET', '/admin/wallets/overview', { token: taskReviewer.token })).status, 403);
+    assert.equal((await apiCall('GET', '/admin/wallets/ledger/export', { token: taskReviewer.token })).status, 403);
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/${memberB.id}/freeze`, {
+        token: taskReviewer.token,
+        body: { reason: 'Unauthorized freeze test' },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/${memberB.id}/topup`, {
+        token: taskReviewer.token,
+        body: { amount: 500, classification: 'REFUND', reason: 'Task reviewer unauthorized topup' },
+      })).status,
+      403
+    );
+
+    // Custom admin with wallets.view + payouts.approve only cannot run reconcile / submit reversal
+    const viewOnlyAdmin = await seedActor(`vwadm_${ts}`, 'ROLE_REVIEWER');
+    await testDb.execute(
+      `INSERT OR IGNORE INTO user_permissions (id, user_id, permission_id, effect, granted_by)
+       VALUES (?, ?, 'perm_wallets_view', 'GRANT', ?)`,
+      [generateId('up'), viewOnlyAdmin.id, admin1.id]
+    );
+    await testDb.execute(
+      `INSERT OR IGNORE INTO user_permissions (id, user_id, permission_id, effect, granted_by)
+       VALUES (?, ?, 'perm_payouts_approve', 'GRANT', ?)`,
+      [generateId('up'), viewOnlyAdmin.id, admin1.id]
+    );
+    invalidateUserPermissionsCache(viewOnlyAdmin.id);
+
+    // 3. Cross-member IDOR attempts
+    const memATx = await testDb.queryOne<any>('SELECT id FROM wallet_transactions WHERE user_id = ? LIMIT 1', [memberA.id]);
+    const memAWdr = await testDb.queryOne<any>("SELECT id FROM wallet_withdrawal_requests WHERE user_id = ? AND status = 'PENDING' LIMIT 1", [memberA.id]);
+    assert.ok(memATx?.id && memAWdr?.id);
+    assert.equal((await apiCall('GET', `/wallet/summary?userId=${encodeURIComponent(memberA.id)}`, { token: memberB.token })).status, 403);
+    assert.equal((await apiCall('GET', `/wallet/transactions/${encodeURIComponent(memATx.id)}`, { token: memberB.token })).status, 404);
+    assert.equal((await apiCall('POST', `/wallet/withdrawals/${encodeURIComponent(memAWdr.id)}/cancel`, { token: memberB.token, body: { reason: 'IDOR cancel test' } })).status, 404);
+    assert.equal((await apiCall('GET', `/wallet/statements/download?userId=${encodeURIComponent(memberA.id)}&periodType=MONTHLY&format=CSV`, { token: memberB.token })).status, 403);
+
+    // Seed deposit with evidence for memberA and confirm memberB cannot read it
+    const depId = generateId('wdep');
+    await testDb.execute(
+      `INSERT INTO wallet_deposit_requests (
+         id, request_reference, wallet_id, user_id, amount, currency, payment_method, external_reference,
+         external_reference_normalized, evidence_required, status, idempotency_key
+       ) VALUES (?, ?, (SELECT id FROM wallets WHERE user_id = ?), ?, 1000, 'USD', 'CASH_OFFICE_USD', ?, ?, 0, 'PENDING_REVIEW', ?)`,
+      [depId, `DEP-IDOR-${ts}`, memberA.id, memberA.id, `EXT-DEP-IDOR-${ts}`, `EXT-DEP-IDOR-${ts}`, `IDEM-DEP-IDOR-${ts}`]
+    );
+    assert.equal((await apiCall('GET', `/wallet/deposits/${encodeURIComponent(depId)}/evidence`, { token: memberB.token })).status, 403);
+
+    // 4. Withdrawal idempotency replay, payload conflict, and cross-owner conflict
+    // Ensure memberB has >= $20 available
+    const topB = await apiCall('POST', `/admin/wallets/${memberB.id}/topup`, {
+      token: admin1.token,
+      body: { amount: 2000, classification: 'REFUND', reason: 'Seed for withdrawal idempotency & reversal audit', idempotencyKey: `AUD6-TOP-${ts}` },
+    });
+    assert.equal(topB.status, 201);
+
+    const wKey = `AUD6-WDR-IDEM-${ts}`;
+    const wFirst = await apiCall('POST', '/wallet/withdrawals/request', {
+      token: memberB.token,
+      body: { amount: 1000, destinationPhone: memberB.phone, idempotencyKey: wKey },
+    });
+    assert.equal(wFirst.status, 201);
+    const wId = wFirst.data.withdrawal.id as string;
+
+    const wReplay = await apiCall('POST', '/wallet/withdrawals/request', {
+      token: memberB.token,
+      body: { amount: 1000, destinationPhone: memberB.phone, idempotencyKey: wKey },
+    });
+    assert.equal(wReplay.status, 200);
+    assert.equal(wReplay.data.idempotentReplay, true);
+    assert.equal(wReplay.data.withdrawal.id, wId);
+
+    const wDiffPayload = await apiCall('POST', '/wallet/withdrawals/request', {
+      token: memberB.token,
+      body: { amount: 1100, destinationPhone: memberB.phone, idempotencyKey: wKey },
+    });
+    assert.equal(wDiffPayload.status, 409);
+
+    const wCrossOwner = await apiCall('POST', '/wallet/withdrawals/request', {
+      token: memberA.token,
+      body: { amount: 1000, destinationPhone: memberA.phone, idempotencyKey: wKey },
+    });
+    assert.equal(wCrossOwner.status, 409);
+
+    const wRows = await testDb.queryAll<any>('SELECT id FROM wallet_withdrawal_requests WHERE idempotency_key = ?', [wKey]);
+    assert.equal(wRows.length, 1);
+
+    // 5. Settlement & reversal dual-control, permission segregation, and tampered evidence rejection
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+        token: admin1.token,
+        body: { action: 'APPROVE', notes: 'Approve for dual-control audit' },
+      })).status,
+      200
+    );
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+        token: admin1.token,
+        body: {
+          action: 'START_PROCESSING',
+          payoutChannel: 'USD_BANK_TRANSFER_MANUAL',
+          externalReference: `AUD6-OUT-${ts}`,
+          evidenceReference: `AUD6-SLIP-${ts}`,
+          notes: 'Processed by admin1',
+        },
+      })).status,
+      200
+    );
+    // Same admin1 cannot self-confirm settlement
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+        token: admin1.token,
+        body: { action: 'CONFIRM_SETTLEMENT', notes: 'Self-settlement must be blocked' },
+      })).status,
+      403
+    );
+    // Independent admin2 confirms settlement
+    assert.equal(
+      (await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+        token: admin2.token,
+        body: { action: 'CONFIRM_SETTLEMENT', notes: 'Confirmed independently by admin2' },
+      })).status,
+      200
+    );
+
+    // viewOnlyAdmin has payouts.approve but lacks finance.reconcile -> blocked 403 on SUBMIT_PAYOUT_REVERSAL
+    const noReconSub = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: viewOnlyAdmin.token,
+      body: {
+        action: 'SUBMIT_PAYOUT_REVERSAL',
+        reversalReference: `AUD6-RET-${ts}`,
+        evidenceReference: `AUD6-EV-${ts}`,
+        evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+        reversalEvidenceBase64: SAMPLE_PNG_DATA_URI,
+        reversalEvidenceFileName: 'unauth.png',
+        reversalEvidenceMimeType: 'image/png',
+        notes: 'Admin without finance.reconcile must fail',
+      },
+    });
+    assert.equal(noReconSub.status, 403);
+    assert.equal(noReconSub.data?.code, 'RBAC_PERMISSION_DENIED');
+
+    // admin1 submits reversal
+    const subRes = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin1.token,
+      body: {
+        action: 'SUBMIT_PAYOUT_REVERSAL',
+        reversalReference: `AUD6-RET-${ts}`,
+        evidenceReference: `AUD6-EV-${ts}`,
+        evidenceVerificationSource: 'MANUALLY_VERIFIED_EVIDENCE',
+        reversalEvidenceBase64: SAMPLE_PNG_DATA_URI,
+        reversalEvidenceFileName: 'aud6.png',
+        reversalEvidenceMimeType: 'image/png',
+        notes: 'Submitted by admin1 for tamper & dual control checks',
+      },
+    });
+    assert.equal(subRes.status, 202);
+    const wMeta = await testDb.queryOne<any>('SELECT reversal_evidence_file_path FROM wallet_withdrawal_requests WHERE id = ?', [wId]);
+    const evDiskPath = path.resolve(process.cwd(), 'uploads', 'reversal-evidence', path.basename(wMeta.reversal_evidence_file_path));
+    createdEvidenceFiles.push(evDiskPath);
+
+    // Submitter admin1 cannot self-verify or self-reject pending reversal
+    const selfVerify = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin1.token,
+      body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Self-verify reversal blocked' },
+    });
+    assert.equal(selfVerify.status, 403);
+    assert.equal(selfVerify.data?.code, 'DUAL_CONTROL_VIOLATION');
+
+    const selfReject = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin1.token,
+      body: { action: 'REJECT_PAYOUT_REVERSAL', notes: 'Self-reject reversal blocked' },
+    });
+    assert.equal(selfReject.status, 403);
+    assert.equal(selfReject.data?.code, 'DUAL_CONTROL_VIOLATION');
+
+    // Corrupt evidence on disk -> download and verify both reject with 409 EVIDENCE_SHA256_MISMATCH
+    fs.writeFileSync(evDiskPath, Buffer.from('corrupted-evidence-bytes'));
+    const dlTampered = await apiCall('GET', `/admin/wallets/withdrawals/${wId}/reversal-evidence`, { token: admin2.token });
+    assert.equal(dlTampered.status, 409);
+    assert.equal(dlTampered.data?.code, 'EVIDENCE_SHA256_MISMATCH');
+
+    const verifyTampered = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin2.token,
+      body: { action: 'VERIFY_PAYOUT_REVERSAL', notes: 'Tampered evidence verification blocked' },
+    });
+    assert.equal(verifyTampered.status, 409);
+    assert.equal(verifyTampered.data?.code, 'EVIDENCE_SHA256_MISMATCH');
+
+    // admin2 escalates to REVERSAL_RECONCILIATION_REQUIRED (32 chars), admin1 cannot self-resolve, admin2 resolves back to COMPLETED
+    const rejRes = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin2.token,
+      body: { action: 'REJECT_PAYOUT_REVERSAL', notes: 'Tampered file escalated to reconciliation' },
+    });
+    assert.equal(rejRes.status, 200);
+    const reconRow = await testDb.queryOne<any>('SELECT status FROM wallet_withdrawal_requests WHERE id = ?', [wId]);
+    assert.equal(reconRow?.status, 'REVERSAL_RECONCILIATION_REQUIRED');
+
+    const selfKeep = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin1.token,
+      body: { action: 'RESOLVE_REVERSAL_KEEP_COMPLETED', notes: 'Original submitter cannot self-close reconciliation' },
+    });
+    assert.equal(selfKeep.status, 403);
+    assert.equal(selfKeep.data?.code, 'DUAL_CONTROL_VIOLATION');
+
+    const resolveKeep = await apiCall('POST', `/admin/wallets/withdrawals/${wId}/decision`, {
+      token: admin2.token,
+      body: { action: 'RESOLVE_REVERSAL_KEEP_COMPLETED', notes: 'Confirmed payout remained settled after reconciliation' },
+    });
+    assert.equal(resolveKeep.status, 200);
+    assert.equal((await verifyWalletLedgerInvariants(memberB.id)).isBalanced, true);
+  });
+
+  await t.test('AUDIT-07: Node 20.x pure-WASM sql.js fallback supports full schema, transactions, rollbacks & persistence', async () => {
+    const tmpSqlJsPath = path.join(os.tmpdir(), `aurum_sqljs_compat_${Date.now()}.db`);
+    try {
+      const wasmHandle = await openSqliteSyncOrWasm(tmpSqlJsPath, { forceSqlJs: true });
+      assert.equal(wasmHandle.driver, 'sql.js');
+      wasmHandle.exec('PRAGMA foreign_keys = ON;');
+      const wasmAdapter = new SqliteAdapter(wasmHandle);
+      await initSqliteSchema(wasmAdapter);
+
+      await wasmAdapter.transaction(async (trx) => {
+        await trx.execute(
+          `INSERT INTO roles (id, name, description) VALUES ('ROLE_SQLJS_TEST', 'SQLJS Test', 'Node 20 compat')`
+        );
+      });
+
+      // Verify rollback isolates failed mutations cleanly
+      await assert.rejects(
+        () =>
+          wasmAdapter.transaction(async (trx) => {
+            await trx.execute(
+              `INSERT INTO roles (id, name, description) VALUES ('ROLE_SQLJS_RB', 'Rollback Test', 'Should roll back')`
+            );
+            throw new Error('INTENTIONAL_SQLJS_ROLLBACK');
+          }),
+        /INTENTIONAL_SQLJS_ROLLBACK/
+      );
+
+      await wasmAdapter.close();
+
+      // Reopen persisted file with sql.js and verify committed row survived & rolled-back row did not
+      const reopened = await openSqliteSyncOrWasm(tmpSqlJsPath, { forceSqlJs: true });
+      const reopenedAdapter = new SqliteAdapter(reopened);
+      const committed = await reopenedAdapter.queryOne<any>(`SELECT id FROM roles WHERE id = 'ROLE_SQLJS_TEST'`);
+      const rolledBack = await reopenedAdapter.queryOne<any>(`SELECT id FROM roles WHERE id = 'ROLE_SQLJS_RB'`);
+      assert.equal(committed?.id, 'ROLE_SQLJS_TEST');
+      assert.equal(rolledBack, null);
+      await reopenedAdapter.close();
+    } finally {
+      if (fs.existsSync(tmpSqlJsPath)) fs.unlinkSync(tmpSqlJsPath);
+    }
+  });
 });
+

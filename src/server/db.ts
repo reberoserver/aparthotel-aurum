@@ -392,7 +392,8 @@ export async function getActiveDatabaseIdentity(
       serverIdentity: 'unknown',
     };
   }
-  const filePath = mainEntry.file ? String(mainEntry.file).trim() : ':memory:';
+  const fallbackFilePath = String((targetDb as any)?.sqlite?.__aurumDbFilePath || '').trim();
+  const filePath = mainEntry.file ? String(mainEntry.file).trim() : fallbackFilePath || ':memory:';
   const resolvedPath = filePath === ':memory:' ? ':memory:' : path.resolve(filePath);
   const databaseName =
     filePath === ':memory:'
@@ -413,26 +414,199 @@ export async function getActiveDatabaseIdentity(
   };
 }
 
+export interface SqliteSyncStatementLike {
+  get(...params: any[]): any;
+  all(...params: any[]): any[];
+  run(...params: any[]): { changes: number; lastInsertRowid?: number | bigint };
+}
+
+export interface SqliteSyncHandle {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteSyncStatementLike;
+  close(): void;
+  readonly driver?: 'node:sqlite' | 'sql.js';
+  readonly __aurumDbFilePath?: string;
+}
+
+let cachedSqlJsStaticPromise: Promise<any> | null = null;
+
+async function getSqlJsStatic(): Promise<any> {
+  if (!cachedSqlJsStaticPromise) {
+    const modName = 'sql.' + 'js';
+    cachedSqlJsStaticPromise = import(/* @vite-ignore */ modName).then(async (mod: any) => {
+      const initSqlJs = mod?.default || mod;
+      const wasmDir = path.dirname(path.resolve(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'));
+      return initSqlJs({
+        locateFile: (file: string) => path.join(wasmDir, file),
+      });
+    });
+  }
+  return cachedSqlJsStaticPromise;
+}
+
+function normalizeSqlJsParams(params: any[]): any[] {
+  return params.map((p) => {
+    if (p === undefined) return null;
+    if (typeof p === 'bigint') return Number(p);
+    return p;
+  });
+}
+
+async function createSqlJsSyncHandle(dbPath: string): Promise<SqliteSyncHandle> {
+  const SQL = await getSqlJsStatic();
+  const isMemory = !dbPath || dbPath === ':memory:';
+  const resolvedPath = isMemory ? ':memory:' : path.resolve(dbPath);
+
+  let initialData: Uint8Array | undefined;
+  if (!isMemory && fs.existsSync(resolvedPath)) {
+    const stat = fs.statSync(resolvedPath);
+    if (stat.size > 0) {
+      initialData = new Uint8Array(fs.readFileSync(resolvedPath));
+    }
+  }
+
+  const rawDb = initialData ? new SQL.Database(initialData) : new SQL.Database();
+  let closed = false;
+
+  const flushToDisk = () => {
+    if (isMemory || closed) return;
+    const parentDir = path.dirname(resolvedPath);
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true });
+    }
+    const bytes = rawDb.export();
+    const tmpPath = `${resolvedPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, Buffer.from(bytes));
+    fs.renameSync(tmpPath, resolvedPath);
+  };
+
+  return {
+    driver: 'sql.js',
+    __aurumDbFilePath: resolvedPath,
+    exec(sql: string): void {
+      if (closed) throw new Error('Database handle is already closed.');
+      rawDb.exec(sql);
+      if (!isMemory && /^\s*COMMIT\s*;?\s*$/i.test(sql)) {
+        flushToDisk();
+      }
+    },
+    prepare(sql: string): SqliteSyncStatementLike {
+      return {
+        get(...params: any[]): any {
+          if (closed) throw new Error('Database handle is already closed.');
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlJsParams(params);
+            if (bound.length > 0) stmt.bind(bound);
+            if (!stmt.step()) return undefined;
+            return stmt.getAsObject();
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params: any[]): any[] {
+          if (closed) throw new Error('Database handle is already closed.');
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlJsParams(params);
+            if (bound.length > 0) stmt.bind(bound);
+            const rows: any[] = [];
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+        run(...params: any[]): { changes: number; lastInsertRowid?: number | bigint } {
+          if (closed) throw new Error('Database handle is already closed.');
+          const stmt = rawDb.prepare(sql);
+          try {
+            const bound = normalizeSqlJsParams(params);
+            if (bound.length > 0) stmt.bind(bound);
+            stmt.step();
+          } finally {
+            stmt.free();
+          }
+          const changes = rawDb.getRowsModified();
+          let lastInsertRowid: number | undefined;
+          const idStmt = rawDb.prepare('SELECT last_insert_rowid() AS id');
+          try {
+            if (idStmt.step()) {
+              const obj = idStmt.getAsObject() as any;
+              if (obj && obj.id !== undefined && obj.id !== null) {
+                lastInsertRowid = Number(obj.id);
+              }
+            }
+          } finally {
+            idStmt.free();
+          }
+          return { changes, lastInsertRowid };
+        },
+      };
+    },
+    close(): void {
+      if (closed) return;
+      try {
+        flushToDisk();
+      } finally {
+        closed = true;
+        rawDb.close();
+      }
+    },
+  };
+}
+
 /**
- * Dynamically initializes local SQLite database via computed module specifier so
- * Node.js 20.x cPanel production bundles never statically require `node:sqlite`.
+ * Opens an embedded synchronous SQLite database handle using `node:sqlite` on Node >= 22.5
+ * or pure-WASM `sql.js` on Node 20.x hosts (never statically imports `node:sqlite`).
+ */
+export async function openSqliteSyncOrWasm(
+  dbPath: string,
+  options?: { forceSqlJs?: boolean }
+): Promise<SqliteSyncHandle> {
+  const preferSqlJs =
+    Boolean(options?.forceSqlJs) ||
+    String(process.env.AURUM_SQLITE_DRIVER || '').trim().toLowerCase() === 'sqljs';
+
+  if (!preferSqlJs) {
+    const sqliteModuleName = 'node:' + 'sqlite';
+    try {
+      const sqliteMod = await import(/* @vite-ignore */ sqliteModuleName);
+      const DatabaseSync = sqliteMod.DatabaseSync;
+      const handle = new DatabaseSync(dbPath) as SqliteSyncHandle;
+      return handle;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || err || '');
+      const isUnsupportedBuiltin =
+        code === 'ERR_UNKNOWN_BUILTIN_MODULE' ||
+        /No such built-in module|Cannot find module 'node:sqlite'/i.test(msg);
+      if (!isUnsupportedBuiltin) {
+        throw err;
+      }
+    }
+  }
+
+  try {
+    return await createSqlJsSyncHandle(dbPath);
+  } catch (err: any) {
+    throw new Error(
+      `Embedded SQLite could not initialize via node:sqlite or sql.js WASM fallback. Configure DATABASE_DRIVER=mysql or ensure sql.js devDependency is installed. (${err?.message || err})`
+    );
+  }
+}
+
+/**
+ * Dynamically initializes local SQLite database via computed module specifier or sql.js WASM fallback
+ * so Node.js 20.x environments work cleanly without native `node:sqlite`.
  */
 export async function initSqliteDevDatabase(customPath?: string): Promise<IDatabaseClient> {
   const cfg = validateRuntimeConfig(process.env);
   if (!cfg.sqlitePermitted) {
     throw new Error(
       `[AURUM-FATAL] SQLite initialization is strictly forbidden in ${cfg.aurumEnv} mode (DATABASE_DRIVER=${cfg.databaseDriver}).`
-    );
-  }
-
-  const sqliteModuleName = 'node:' + 'sqlite';
-  let DatabaseSync: any;
-  try {
-    const sqliteMod = await import(/* @vite-ignore */ sqliteModuleName);
-    DatabaseSync = sqliteMod.DatabaseSync;
-  } catch (err: any) {
-    throw new Error(
-      `Embedded SQLite requires Node.js >= 22.5 (node:sqlite). Configure DATABASE_DRIVER=mysql and MYSQL_* credentials in .env for Node 20 hosts. (${err?.message || err})`
     );
   }
 
@@ -454,7 +628,7 @@ export async function initSqliteDevDatabase(customPath?: string): Promise<IDatab
     dbPath = path.join(fallbackDir, 'aurum.db');
   }
 
-  const rawSqlite = new DatabaseSync(dbPath);
+  const rawSqlite = await openSqliteSyncOrWasm(dbPath);
   rawSqlite.exec('PRAGMA journal_mode = WAL;');
   rawSqlite.exec('PRAGMA foreign_keys = ON;');
 

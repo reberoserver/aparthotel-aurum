@@ -55,6 +55,11 @@ ALTER TABLE wallet_withdrawal_requests
 CREATE INDEX IF NOT EXISTS idx_wwdr_reversal_status ON wallet_withdrawal_requests(reversal_status, status);
 CREATE INDEX IF NOT EXISTS idx_wwdr_reversal_ext_ref ON wallet_withdrawal_requests(reversal_external_reference);
 
+ALTER TABLE wallet_withdrawal_events
+  MODIFY COLUMN action VARCHAR(48) NOT NULL,
+  MODIFY COLUMN from_status VARCHAR(48) NOT NULL,
+  MODIFY COLUMN to_status VARCHAR(48) NOT NULL;
+
 ALTER TABLE wallet_deposit_requests
   ADD COLUMN IF NOT EXISTS idempotency_payload_hash VARCHAR(64) NULL AFTER idempotency_key;
 
