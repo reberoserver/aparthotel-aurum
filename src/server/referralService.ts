@@ -390,8 +390,8 @@ async function attachArchivedReferralHistory(
     // Older schemas still expose the original fields directly. If V24 removed them
     // and no archive exists, stop payout decisions rather than silently assume USD.
     if (
-      Object.prototype.hasOwnProperty.call(referral, 'currency_review_status') ||
-      Object.prototype.hasOwnProperty.call(referral, 'bonus_amount_rwf')
+      ['currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf']
+        .every((field) => Object.prototype.hasOwnProperty.call(referral, field))
     ) return referral;
     throw Object.assign(
       new Error('Referral historical currency-review archive is unavailable. Verify a pre-V24 backup before making payout decisions.'),
