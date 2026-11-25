@@ -3753,12 +3753,47 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
     await targetDb.exec('ALTER TABLE referrals ADD COLUMN bonus_amount_usd_cents INTEGER');
   }
 
+  // Preserve legacy referral evidence before any obsolete V22/V24 columns are removed.
+  await targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS referral_legacy_history_archive (
+      source_table TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      currency TEXT,
+      currency_review_status TEXT,
+      currency_review_notes TEXT,
+      bonus_amount_rwf INTEGER,
+      min_qualifying_task_reward_rwf INTEGER,
+      archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (source_table, source_id)
+    );
+  `);
+  const archiveLegacyTable = async (tableName: 'referral_campaigns' | 'referrals') => {
+    const info = await targetDb.queryAll<any>(`PRAGMA table_info(${tableName})`);
+    const available = new Set(info.map((column: any) => String(column.name || '').toLowerCase()));
+    if (!available.has('id')) return;
+    const pick = (name: string) => available.has(name) ? '`' + name + '`' : 'NULL';
+    const minReward = tableName === 'referral_campaigns' ? pick('min_qualifying_task_reward_rwf') : 'NULL';
+    await targetDb.exec(
+      'INSERT OR IGNORE INTO referral_legacy_history_archive ' +
+      '(source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf) ' +
+      'SELECT ' + "'" + tableName + "', CAST(id AS TEXT), " +
+      pick('currency') + ', ' + pick('currency_review_status') + ', ' +
+      pick('currency_review_notes') + ', ' + pick('bonus_amount_rwf') + ', ' + minReward +
+      ' FROM `' + tableName + '`'
+    );
+  };
+  await archiveLegacyTable('referral_campaigns');
+  await archiveLegacyTable('referrals');
+  await targetDb.execute(
+    `INSERT OR IGNORE INTO referral_legacy_history_archive
+     (source_table, source_id) VALUES ('__ARCHIVE_STATE__', 'V24_ARCHIVE_COMPLETE')`
+  );
+
   // Enforce the clean USD policy on any pre-existing development rows without
   // converting legacy amounts. Only the canonical campaign receives defaults.
   await targetDb.exec(`
     UPDATE referral_campaigns
-    SET currency = 'USD',
-        bonus_amount_usd_cents = CASE
+    SET bonus_amount_usd_cents = CASE
           WHEN id = 'ref_camp_usd_default' OR code = 'AURUM_ONE_LEVEL_USD'
             THEN COALESCE(bonus_amount_usd_cents, 200)
           ELSE bonus_amount_usd_cents
@@ -3769,12 +3804,11 @@ export async function initSqliteSchema(targetDb: IDatabaseClient): Promise<void>
           ELSE min_qualifying_task_reward_usd_cents
         END,
         is_active = CASE
+          WHEN UPPER(TRIM(COALESCE(currency, ''))) != 'USD' THEN 0
           WHEN id = 'ref_camp_usd_default' OR code = 'AURUM_ONE_LEVEL_USD' THEN is_active
           WHEN bonus_amount_usd_cents IS NULL OR min_qualifying_task_reward_usd_cents IS NULL THEN 0
           ELSE is_active
         END;
-
-    UPDATE referrals SET currency = 'USD';
 
     INSERT OR IGNORE INTO referral_campaigns (
       id, code, name, name_fr, name_en, description, description_fr, description_en,
