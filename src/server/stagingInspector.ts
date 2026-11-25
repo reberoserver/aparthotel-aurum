@@ -421,22 +421,30 @@ export async function runLiveMysqlReadOnlyStagingInspection(
     dateStrings: true,
   });
 
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
   try {
+    // The inspector uses one pinned connection inside a server-enforced read-only transaction.
+    await connection.query('SET SESSION TRANSACTION READ ONLY');
+    await connection.query('START TRANSACTION READ ONLY');
+    transactionStarted = true;
     const executor: ReadOnlyQueryExecutor = {
       async queryAll<T = any>(sql: string, params: any[] = []): Promise<T[]> {
         assertReadOnlySql(sql);
-        const [rows] = await pool.query(sql, params);
+        const [rows] = await connection.query({ sql, timeout: cfg.mysql.connectTimeoutMs }, params);
         return (Array.isArray(rows) ? rows : []) as T[];
       },
       async queryOne<T = any>(sql: string, params: any[] = []): Promise<T | null> {
         assertReadOnlySql(sql);
-        const [rows] = await pool.query(sql, params);
+        const [rows] = await connection.query({ sql, timeout: cfg.mysql.connectTimeoutMs }, params);
         const arr = Array.isArray(rows) ? rows : [];
         return (arr[0] ?? null) as T | null;
       },
     };
     return await inspectStagingDatabaseReadOnly(executor, env, appRoot);
   } finally {
+    if (transactionStarted) await connection.rollback().catch(() => {});
+    connection.release();
     await pool.end().catch(() => {});
   }
 }
