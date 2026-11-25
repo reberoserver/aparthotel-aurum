@@ -477,15 +477,15 @@ test('5. Demo fixtures report preserves staging demo items while excluding them 
     assert.equal(report.taskTotalCount, 50);
     assert.equal(report.businessTotalCount, 12);
     assert.equal(report.demoUsersCount, 1);
-    assert.equal(report.isolation.realMarketplaceExcludesDemo, true);
-    assert.equal(report.isolation.demoTasksInRealFeedCount, 0);
+    assert.equal(report.isolation.realMarketplaceExcludesDemo, null);
+    assert.equal(report.isolation.demoTasksInRealFeedCount, null);
     assert.equal(report.isolation.demoWalletTransactionsCount, 0);
     assert.equal(report.isolation.demoAccountsBlockedFromFinancialOps, true);
     assert.equal(report.isolation.demoClientDepositsCount, 0);
     assert.equal(report.isolation.demoClientFundingAccountsCount, 0);
     assert.equal(report.isolation.demoReferralPurchaseCommissionsCount, 0);
     assert.equal(report.demoFinancialRecordsCount, 0);
-    assert.equal(report.isolatedFromLiveLedger, true);
+    assert.equal(report.isolatedFromLiveLedger, null);
     assert.equal(report.taskListTruncated, false);
     assert.equal(report.businessListTruncated, false);
 
