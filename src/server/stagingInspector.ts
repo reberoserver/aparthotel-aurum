@@ -39,6 +39,8 @@ export interface StagingInspectionReport {
     referralsHasLegacyRwfColumns: boolean;
     referralCampaignsColumns: string[];
     referralsColumns: string[];
+    referralLegacyHistoryArchiveTableExists: boolean;
+    referralLegacyHistoryArchiveCertified: boolean;
     withdrawalsHasV25ProofColumns: boolean;
     hasFinancialIdempotencyKeysTable: boolean;
   };
@@ -110,6 +112,7 @@ export async function inspectStagingDatabaseReadOnly(
   const schemaMigrationsExists = existingTables.has('schema_migrations');
   const schemaMigrationRunsExists = existingTables.has('schema_migration_runs');
   const hasFinancialIdempotencyKeysTable = existingTables.has('financial_idempotency_keys');
+  const referralLegacyHistoryArchiveTableExists = existingTables.has('referral_legacy_history_archive');
 
   // 2. Migration & checksum verification (strictly read-only, never creates tables)
   const plan = new MysqlDatabase(undefined, { env }).getMigrationPlan();
@@ -188,6 +191,14 @@ export async function inspectStagingDatabaseReadOnly(
     refCampColSet.has('bonus_amount_rwf') && refCampColSet.has('currency_review_status');
   const referralsHasLegacyRwfColumns =
     refColSet.has('bonus_amount_rwf') && refColSet.has('currency_review_status');
+  const archiveStateRow = referralLegacyHistoryArchiveTableExists
+    ? await safeQueryOne<any>(
+        `SELECT source_id FROM referral_legacy_history_archive
+         WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
+      )
+    : null;
+  const referralLegacyHistoryArchiveCertified = Boolean(archiveStateRow);
+
   const requiredV25ProofColumns = [
     'reversal_status',
     'reversal_submitted_by',
@@ -354,6 +365,8 @@ export async function inspectStagingDatabaseReadOnly(
       referralsHasLegacyRwfColumns,
       referralCampaignsColumns,
       referralsColumns,
+      referralLegacyHistoryArchiveTableExists,
+      referralLegacyHistoryArchiveCertified,
       withdrawalsHasV25ProofColumns,
       hasFinancialIdempotencyKeysTable,
     },
