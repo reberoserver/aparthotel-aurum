@@ -412,7 +412,7 @@ export async function verifyMariadb025Hardening(
 
     if (isModeB) {
       for (const dbName of targetDatabases) {
-        await assertPreProvisionedDatabaseEmpty(modeBConnections.get(dbName)!, dbName);
+        await assertPreProvisionedDatabaseEmpty(modeBConnections.get(dbName)!, dbName, env);
       }
       preProvisionedEmptinessVerified = true;
     } else {

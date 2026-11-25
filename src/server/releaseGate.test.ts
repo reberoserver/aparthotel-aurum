@@ -16,6 +16,7 @@ import {
   parseTestRunnerJsonSummary,
 } from '../../scripts/release.mjs';
 import {
+  assertModeBDatabaseIsolation,
   assertPreProvisionedDatabaseEmpty,
   cleanupPreProvisionedDatabaseObjects,
   MariaDbDisposableConfigError,
@@ -665,11 +666,20 @@ test('RELGATE-08: Mode A vs Mode B explicit mode separation refuses silent switc
   }
 });
 
-test('RELGATE-09: Mode B rejects non-empty pre-provisioned databases and verifies zero-object cleanup without dropping DB', async () => {
-  // 1. Non-empty DB must block before verification starts
+test('RELGATE-09: Mode B enforces strict DB isolation, rejects non-empty DBs, and cleans objects without dropping DB', async () => {
+  // 1. Non-empty DB must block before verification starts (even with valid isolation grants)
   const nonEmptyConn: SqlQueryable = {
     async query(sql: string) {
       if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_test_fresh' }], []];
+      if (sql.includes('SHOW GRANTS')) {
+        return [
+          [
+            { 'Grants for newsycpt_test@localhost': "GRANT USAGE ON *.* TO 'newsycpt_test'@'localhost'" },
+            { 'Grants for newsycpt_test@localhost': "GRANT ALL PRIVILEGES ON `newsycpt_test_fresh`.* TO 'newsycpt_test'@'localhost'" },
+          ],
+          [],
+        ];
+      }
       if (sql.includes('information_schema.TABLES')) {
         return [[{ TABLE_NAME: 'existing_customer_rows', TABLE_TYPE: 'BASE TABLE' }], []];
       }
@@ -681,7 +691,7 @@ test('RELGATE-09: Mode B rejects non-empty pre-provisioned databases and verifie
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'BLOCKED'
   );
 
-  // 2. Connection database mismatch must fail closed
+  // 2. Connection database mismatch or missing isolation grants must fail closed
   const mismatchConn: SqlQueryable = {
     async query(sql: string) {
       if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_paid' }], []];
@@ -690,6 +700,44 @@ test('RELGATE-09: Mode B rejects non-empty pre-provisioned databases and verifie
   };
   await assert.rejects(
     () => assertPreProvisionedDatabaseEmpty(mismatchConn, 'newsycpt_test_fresh'),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
+  );
+
+  const prodGrantConn: SqlQueryable = {
+    async query(sql: string) {
+      if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_test_fresh' }], []];
+      if (sql.includes('SHOW GRANTS')) {
+        return [
+          [
+            { 'Grants for newsycpt_test@localhost': "GRANT ALL PRIVILEGES ON `newsycpt_paid`.* TO 'newsycpt_test'@'localhost'" },
+          ],
+          [],
+        ];
+      }
+      return [[], []];
+    },
+  };
+  await assert.rejects(
+    () => assertModeBDatabaseIsolation(prodGrantConn, 'newsycpt_test_fresh'),
+    (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
+  );
+
+  const globalGrantConn: SqlQueryable = {
+    async query(sql: string) {
+      if (sql.includes('SELECT DATABASE()')) return [[{ db_name: 'newsycpt_test_fresh' }], []];
+      if (sql.includes('SHOW GRANTS')) {
+        return [
+          [
+            { 'Grants for newsycpt_test@localhost': "GRANT ALL PRIVILEGES ON *.* TO 'newsycpt_test'@'localhost'" },
+          ],
+          [],
+        ];
+      }
+      return [[], []];
+    },
+  };
+  await assert.rejects(
+    () => assertModeBDatabaseIsolation(globalGrantConn, 'newsycpt_test_fresh'),
     (err: unknown) => err instanceof MariaDbDisposableConfigError && err.verifierStatus === 'FAILED'
   );
 

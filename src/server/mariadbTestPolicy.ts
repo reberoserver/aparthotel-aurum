@@ -227,7 +227,7 @@ export function validateMariaDbTestUsername(
       if (!suffix || !APPROVED_CPANEL_TEST_USER_SUFFIX_PATTERN.test(suffix)) {
         return {
           valid: false,
-          reason: `Refusing cPanel-prefixed DB user '${user}': suffix '${suffix || ''}' does not match approved test-user convention (<cpanel>_test*, <cpanel>_aurum_test*, <cpanel>_verify*, <cpanel>_disposable*, <cpanel>_m25_test*).`,
+          reason: `Refusing cPanel-prefixed DB user '${user}': suffix '${suffix || ''}' does not match approved test-user convention (<cpanel>_test, <cpanel>_test_<suffix>, <cpanel>_aurum_test_<suffix>, <cpanel>_verify_<suffix>, <cpanel>_disposable_<suffix>, <cpanel>_m25_test_<suffix>).`,
           isCpanelPrefixed: true,
         };
       }
@@ -619,21 +619,91 @@ export async function inspectDatabaseObjects(
   };
 }
 
-export async function assertPreProvisionedDatabaseEmpty(
+export async function assertModeBDatabaseIsolation(
   conn: SqlQueryable,
-  dbName: string
-): Promise<DatabaseObjectInventory> {
+  dbName: string,
+  env: Record<string, string | undefined> = {}
+): Promise<void> {
   assertSafeIdentifier(dbName, 'database');
 
   const curRows = extractRows(await conn.query('SELECT DATABASE() AS db_name'));
   const activeDb = String(curRows[0]?.db_name || '').trim();
-  if (activeDb && activeDb.toLowerCase() !== dbName.toLowerCase()) {
+  if (!activeDb || activeDb.toLowerCase() !== dbName.toLowerCase()) {
     throw new MariaDbDisposableConfigError(
-      `[MARIADB-025-ABORT] Connection database mismatch: expected '${dbName}', got '${activeDb}'. Refusing to operate without proven isolation.`,
+      `[MARIADB-025-ABORT] Connection database mismatch: expected '${dbName}', got '${activeDb || 'NULL'}'. Refusing to operate without proven isolation.`,
       3,
       'FAILED'
     );
   }
+
+  let grantRows: any[];
+  try {
+    grantRows = extractRows(await conn.query('SHOW GRANTS FOR CURRENT_USER()'));
+  } catch (err: any) {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-ABORT] Cannot prove Mode B database isolation (SHOW GRANTS FOR CURRENT_USER() failed: ${err?.message || err}). Failing closed.`,
+      3,
+      'FAILED'
+    );
+  }
+
+  if (!Array.isArray(grantRows) || grantRows.length === 0) {
+    throw new MariaDbDisposableConfigError(
+      `[MARIADB-025-ABORT] Cannot prove Mode B database isolation: SHOW GRANTS FOR CURRENT_USER() returned no rows.`,
+      3,
+      'FAILED'
+    );
+  }
+
+  const protectedDbs = new Set<string>(FORBIDDEN_DB_NAMES);
+  for (const key of ['MYSQL_DATABASE', 'MYSQL_PROD_DATABASE', 'MYSQL_STAGING_DATABASE']) {
+    const val = String(env[key] || '').trim().toLowerCase();
+    if (val) protectedDbs.add(val);
+  }
+  for (const part of String(env.AURUM_STAGING_DB_ALLOWLIST || '').split(/[;,]/)) {
+    const clean = part.trim().toLowerCase();
+    if (clean) protectedDbs.add(clean);
+  }
+
+  for (const row of grantRows) {
+    const grantLine = String(Object.values(row || {})[0] || '').trim();
+    if (!grantLine) continue;
+
+    // MariaDB always emits "GRANT USAGE ON *.* TO ..." with zero schema privileges;
+    // reject any global privilege grant beyond USAGE.
+    const globalMatch = /^GRANT\s+(.+?)\s+ON\s+\*\.\*\s+TO\s+/i.exec(grantLine);
+    if (globalMatch) {
+      const privs = globalMatch[1].trim().toUpperCase();
+      if (privs !== 'USAGE') {
+        throw new MariaDbDisposableConfigError(
+          `[MARIADB-025-ABORT] Mode B database user holds global *.* privileges ('${privs}') which breaks cPanel database isolation. Use a least-privilege user scoped strictly to the 3 test databases.`,
+          3,
+          'FAILED'
+        );
+      }
+      continue;
+    }
+
+    const schemaMatch = /\s+ON\s+`?([^`.\s]+)`?\./i.exec(grantLine);
+    if (schemaMatch) {
+      const grantedSchema = schemaMatch[1].replace(/\\_/g, '_').replace(/\\%/g, '%').toLowerCase();
+      if (protectedDbs.has(grantedSchema) || FORBIDDEN_DB_PATTERN.test(grantedSchema)) {
+        throw new MariaDbDisposableConfigError(
+          `[MARIADB-025-ABORT] Mode B test user has privileges on protected/operational schema '${schemaMatch[1]}'. Refusing to run without strict database isolation.`,
+          3,
+          'FAILED'
+        );
+      }
+    }
+  }
+}
+
+export async function assertPreProvisionedDatabaseEmpty(
+  conn: SqlQueryable,
+  dbName: string,
+  env: Record<string, string | undefined> = {}
+): Promise<DatabaseObjectInventory> {
+  await assertModeBDatabaseIsolation(conn, dbName, env);
 
   const inv = await inspectDatabaseObjects(conn, dbName);
   if (inv.totalObjects > 0) {
