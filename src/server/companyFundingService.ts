@@ -1214,7 +1214,7 @@ export function createCompanyFundingRouter(deps: {
            FROM company_fund_transactions t
            LEFT JOIN users u ON t.actor_id = u.id
            LEFT JOIN tasks tsk ON t.task_id = tsk.id
-           WHERE t.fund_id = ?
+           WHERE t.fund_id = ? AND (t.task_id IS NULL OR COALESCE(tsk.is_demo, 0) = 0)
            ORDER BY t.created_at DESC`,
           [fundId]
         ),
