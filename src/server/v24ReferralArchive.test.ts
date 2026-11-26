@@ -8,6 +8,8 @@ import { MysqlDatabase } from './dbMysql.ts';
 import {
   computeV24ArchiveRecordsDigest,
   inspectV24ArchiveState,
+  normalizeExactNullableBigInt,
+  parseV24CertificationMetadata,
   recoverAndCertifyV24Archive,
   V24ArchiveError,
   V24_ARCHIVE_COMPLETE_ID,
@@ -56,6 +58,8 @@ interface MockV24DbOptions {
   referrals?: Record<string, any>[];
   archiveRows?: Record<string, any>[];
   interruptOnDropStatementIndex?: number | null;
+  interruptOnArchiveInsertIndex?: number | null;
+  forceFailSqlGuard?: boolean;
 }
 
 function createV24MockPool(opts: MockV24DbOptions = {}) {
@@ -133,18 +137,50 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
 
   const executedDropStatements: string[] = [];
   let dropCount = 0;
-  let interruptArmed = opts.interruptOnDropStatementIndex !== undefined && opts.interruptOnDropStatementIndex !== null;
+  let archiveDataInsertCount = 0;
+  let interruptArmed =
+    opts.interruptOnDropStatementIndex !== undefined && opts.interruptOnDropStatementIndex !== null;
+  let archiveInsertInterruptArmed =
+    opts.interruptOnArchiveInsertIndex !== undefined && opts.interruptOnArchiveInsertIndex !== null;
+
+  const projectSqlValue = (rawVal: any, col: string, useCastChar: boolean): any => {
+    if (rawVal === undefined || rawVal === null) return null;
+    if (useCastChar && (col === 'bonus_amount_rwf' || col === 'min_qualifying_task_reward_rwf')) {
+      return typeof rawVal === 'bigint' ? rawVal.toString(10) : String(rawVal);
+    }
+    return rawVal;
+  };
 
   const evaluateSqlGuard = () => {
+    if (opts.forceFailSqlGuard) {
+      const err: any = new Error('Simulated SQL guard rejection: Subquery returns more than 1 row');
+      err.code = 'ER_SUBQUERY_NO_1_ROW';
+      err.errno = 1242;
+      throw err;
+    }
     if (!archiveTableExists) {
       const err: any = new Error("Table 'aurum_test.referral_legacy_history_archive' doesn't exist");
       err.code = 'ER_NO_SUCH_TABLE';
       err.errno = 1146;
       throw err;
     }
-    const hasComplete = archiveRows.some(
+    const completeMarker = archiveRows.find(
       (r) => r.source_table === V24_ARCHIVE_STATE_TABLE && r.source_id === V24_ARCHIVE_COMPLETE_ID
     );
+    const archivedCampsCount = archiveRows.filter((r) => r.source_table === 'referral_campaigns').length;
+    const archivedRefsCount = archiveRows.filter((r) => r.source_table === 'referrals').length;
+    const meta = completeMarker
+      ? parseV24CertificationMetadata(completeMarker.currency_review_notes)
+      : null;
+    const completeMarkerValid =
+      Boolean(completeMarker) &&
+      completeMarker!.currency === 'CERTIFIED' &&
+      completeMarker!.currency_review_status === 'VERIFIED' &&
+      meta !== null &&
+      String(completeMarker!.bonus_amount_rwf ?? '') === String(archivedCampsCount) &&
+      String(completeMarker!.min_qualifying_task_reward_rwf ?? '') === String(archivedRefsCount) &&
+      meta.campaignsCount === archivedCampsCount &&
+      meta.referralsCount === archivedRefsCount;
     const hasIncomplete = archiveRows.some(
       (r) => r.source_table === V24_ARCHIVE_STATE_TABLE && r.source_id === V24_ARCHIVE_INCOMPLETE_ID
     );
@@ -154,7 +190,7 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
     const missingRef = referrals.some(
       (r) => !archiveRows.some((a) => a.source_table === 'referrals' && String(a.source_id) === String(r.id))
     );
-    if (!hasComplete || hasIncomplete || missingCamp || missingRef) {
+    if (!completeMarkerValid || hasIncomplete || missingCamp || missingRef) {
       const err: any = new Error('Subquery returns more than 1 row');
       err.code = 'ER_SUBQUERY_NO_1_ROW';
       err.errno = 1242;
@@ -291,6 +327,7 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
         err.errno = 1146;
         throw err;
       }
+      const useCastChar = /CAST\s*\(\s*`?bonus_amount_rwf`?\s+AS\s+CHAR\s*\)/i.test(trimmed);
       let out = [...archiveRows];
       if (/WHERE source_table IN/i.test(trimmed)) {
         out = out.filter((r) => r.source_table === 'referral_campaigns' || r.source_table === 'referrals');
@@ -298,16 +335,28 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
       out.sort((a, b) =>
         `${a.source_table}:${a.source_id}`.localeCompare(`${b.source_table}:${b.source_id}`)
       );
-      return [out.map((r) => ({ ...r })), []];
+      return [
+        out.map((r) => ({
+          ...r,
+          bonus_amount_rwf: projectSqlValue(r.bonus_amount_rwf, 'bonus_amount_rwf', useCastChar),
+          min_qualifying_task_reward_rwf: projectSqlValue(
+            r.min_qualifying_task_reward_rwf,
+            'min_qualifying_task_reward_rwf',
+            useCastChar
+          ),
+        })),
+        [],
+      ];
     }
 
     if (/^SELECT .* FROM `?referral_campaigns`?/is.test(trimmed)) {
+      const useCastChar = /CAST\s*\(\s*`?bonus_amount_rwf`?\s+AS\s+CHAR\s*\)/i.test(trimmed);
       const sorted = [...campaigns].sort((a, b) => String(a.id).localeCompare(String(b.id)));
       return [
         sorted.map((row) => {
           const projected: Record<string, any> = {};
           for (const col of campaignCols) {
-            projected[col] = row[col] ?? null;
+            projected[col] = projectSqlValue(row[col], col, useCastChar);
           }
           return projected;
         }),
@@ -323,12 +372,13 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
       if (/COUNT\(\*\)/i.test(trimmed)) {
         return [[{ cnt: referrals.length }], []];
       }
+      const useCastChar = /CAST\s*\(\s*`?bonus_amount_rwf`?\s+AS\s+CHAR\s*\)/i.test(trimmed);
       const sorted = [...referrals].sort((a, b) => String(a.id).localeCompare(String(b.id)));
       return [
         sorted.map((row) => {
           const projected: Record<string, any> = {};
           for (const col of referralCols) {
-            projected[col] = row[col] ?? null;
+            projected[col] = projectSqlValue(row[col], col, useCastChar);
           }
           return projected;
         }),
@@ -372,6 +422,19 @@ function createV24MockPool(opts: MockV24DbOptions = {}) {
         bonus_amount_rwf,
         min_qualifying_task_reward_rwf,
       ] = params;
+
+      if (
+        source_table !== V24_ARCHIVE_STATE_TABLE &&
+        archiveInsertInterruptArmed
+      ) {
+        archiveDataInsertCount++;
+        if (archiveDataInsertCount === opts.interruptOnArchiveInsertIndex) {
+          archiveInsertInterruptArmed = false;
+          const err: any = new Error('Simulated crash during archive row insertion');
+          err.code = 'PROTOCOL_CONNECTION_LOST';
+          throw err;
+        }
+      }
 
       if (currency !== null && currency !== undefined && String(currency).length > archiveCurrencyMaxLen) {
         const err: any = new Error(`Data too long for column 'currency' (max ${archiveCurrencyMaxLen})`);
@@ -718,14 +781,14 @@ test('V24-01: Normal pre-V24 upgrade archives RWF/CDF/USD/NULL/UNKNOWN/conflict 
     (r) => r.source_table === 'referrals' && r.source_id === 'ref-rwf-1'
   );
   assert.equal(refRwf?.currency, 'RWF');
-  assert.equal(refRwf?.bonus_amount_rwf, 2000);
+  assert.equal(refRwf?.bonus_amount_rwf, '2000');
   assert.equal(refRwf?.currency_review_status, 'LEGACY_READ_ONLY');
 
   const refUnknown = state.archiveRows.find(
     (r) => r.source_table === 'referrals' && r.source_id === 'ref-unknown-1'
   );
   assert.equal(refUnknown?.currency, 'UNKNOWN');
-  assert.equal(refUnknown?.bonus_amount_rwf, 0);
+  assert.equal(refUnknown?.bonus_amount_rwf, '0');
   assert.equal(refUnknown?.currency_review_notes, 'Missing reward currency source in V22');
 });
 
@@ -1386,3 +1449,537 @@ test('V24-14: stagingInspector.ts reports accurate read-only V24 archive states 
   assert.equal(r5.schemaCapabilities.v24ArchiveStatus.classification, 'V24_APPLIED_ARCHIVE_UNCERTIFIED');
   assert.equal(r5.schemaCapabilities.referralLegacyHistoryArchiveCertified, false);
 });
+
+test('V24-15: Exact BIGINT decimal-string preservation (0, NULL, negative/positive, safe-int boundary, MAX/MIN BIGINT, and floating-point collision proof)', async () => {
+  // 1. Strict validator edge cases
+  assert.equal(normalizeExactNullableBigInt(null), null);
+  assert.equal(normalizeExactNullableBigInt(undefined), null);
+  assert.equal(normalizeExactNullableBigInt(0), '0');
+  assert.equal(normalizeExactNullableBigInt(-0), '0');
+  assert.equal(normalizeExactNullableBigInt('0'), '0');
+  assert.equal(normalizeExactNullableBigInt('-0'), '0');
+  assert.equal(normalizeExactNullableBigInt('002000'), '2000');
+  assert.equal(normalizeExactNullableBigInt('-002000'), '-2000');
+  assert.equal(normalizeExactNullableBigInt(-5000n), '-5000');
+  assert.equal(normalizeExactNullableBigInt('9007199254740991'), '9007199254740991'); // MAX_SAFE_INTEGER
+  assert.equal(normalizeExactNullableBigInt('9007199254740992'), '9007199254740992'); // 2^53
+  assert.equal(normalizeExactNullableBigInt('9007199254740993'), '9007199254740993'); // 2^53 + 1
+  assert.equal(normalizeExactNullableBigInt('-9007199254740991'), '-9007199254740991');
+  assert.equal(normalizeExactNullableBigInt('-9007199254740992'), '-9007199254740992');
+  assert.equal(normalizeExactNullableBigInt('-9007199254740993'), '-9007199254740993');
+  assert.equal(normalizeExactNullableBigInt('9223372036854775807'), '9223372036854775807'); // Max signed BIGINT
+  assert.equal(normalizeExactNullableBigInt('-9223372036854775808'), '-9223372036854775808'); // Min signed BIGINT
+  assert.notEqual(normalizeExactNullableBigInt('0'), normalizeExactNullableBigInt(null));
+
+  // Reject invalid, fractional, exponential, whitespace, malformed, unsafe JS numbers, and out-of-range
+  for (const invalid of [
+    '',
+    ' ',
+    ' 2000 ',
+    '12.34',
+    '12.0',
+    12.5,
+    '1e5',
+    '1E10',
+    '+2000',
+    '0x10',
+    '1_000',
+    '1,000',
+    'abc',
+    NaN,
+    Infinity,
+    -Infinity,
+    9007199254740992, // unsafe JS number (>= 2^53)
+    '9223372036854775808', // > MAX signed BIGINT
+    '-9223372036854775809', // < MIN signed BIGINT
+    true,
+    {},
+  ]) {
+    assert.throws(() => normalizeExactNullableBigInt(invalid, 'test_field'), /AURUM-REFERRAL-ARCHIVE/);
+  }
+
+  // 2. Digest stability across equivalent representations (safe number, string, padded string, BigInt)
+  const makeRow = (bonus: any, minRew: any) => [
+    {
+      source_table: 'referral_campaigns',
+      source_id: 'camp-equiv',
+      currency: 'RWF',
+      currency_review_status: 'VERIFIED',
+      currency_review_notes: 'Equivalence check',
+      bonus_amount_rwf: bonus,
+      min_qualifying_task_reward_rwf: minRew,
+    },
+  ];
+  const d1 = computeV24ArchiveRecordsDigest(makeRow(2000, 0) as any, []);
+  const d2 = computeV24ArchiveRecordsDigest(makeRow('2000', '0') as any, []);
+  const d3 = computeV24ArchiveRecordsDigest(makeRow(2000n, -0) as any, []);
+  const d4 = computeV24ArchiveRecordsDigest(makeRow('002000', '-0') as any, []);
+  assert.equal(d1, d2);
+  assert.equal(d2, d3);
+  assert.equal(d3, d4);
+
+  // NULL vs 0 produces distinct digest
+  const dNull = computeV24ArchiveRecordsDigest(makeRow(2000, null) as any, []);
+  assert.notEqual(d1, dNull);
+
+  // 3. Proof that two distinct large integers that round to the SAME JS number (9007199254740992 vs 9007199254740993)
+  //    never compare equal in digest OR source/archive comparison!
+  assert.equal(Number('9007199254740992') === Number('9007199254740993'), true);
+  const digestA = computeV24ArchiveRecordsDigest(makeRow('9007199254740992', '-9223372036854775808') as any, []);
+  const digestB = computeV24ArchiveRecordsDigest(makeRow('9007199254740993', '-9223372036854775808') as any, []);
+  assert.notEqual(digestA, digestB);
+
+  const collisionCamps = [
+    {
+      id: 'camp-max-bigint',
+      currency: 'RWF',
+      currency_review_status: 'LEGACY_READ_ONLY',
+      currency_review_notes: 'Boundary integers',
+      bonus_amount_rwf: '9223372036854775807',
+      min_qualifying_task_reward_rwf: '-9223372036854775808',
+    },
+    {
+      id: 'camp-zero-vs-null',
+      currency: 'RWF',
+      currency_review_status: 'LEGACY_READ_ONLY',
+      currency_review_notes: 'Zero vs Null',
+      bonus_amount_rwf: '0',
+      min_qualifying_task_reward_rwf: null,
+    },
+  ];
+  const collisionRefs = [
+    {
+      id: 'ref-collision-boundary',
+      currency: 'RWF',
+      currency_review_status: 'LEGACY_READ_ONLY',
+      currency_review_notes: '2^53 + 1 exact precision',
+      bonus_amount_rwf: '9007199254740993',
+    },
+    {
+      id: 'ref-negative-safe-boundary',
+      currency: 'CDF',
+      currency_review_status: 'LEGACY_READ_ONLY',
+      currency_review_notes: 'Negative below -MAX_SAFE_INTEGER',
+      bonus_amount_rwf: '-9007199254740992',
+    },
+  ];
+
+  // Equal large values archive and verify cleanly as exact strings
+  {
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: collisionCamps,
+      referrals: collisionRefs,
+      archiveTableExists: false,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+    const res = await runner.runSchemaMigration({ dryRun: false });
+    assert.equal(res.success, true);
+
+    const archMax = state.archiveRows.find((r) => r.source_id === 'camp-max-bigint');
+    assert.equal(archMax?.bonus_amount_rwf, '9223372036854775807');
+    assert.equal(archMax?.min_qualifying_task_reward_rwf, '-9223372036854775808');
+
+    const archZeroNull = state.archiveRows.find((r) => r.source_id === 'camp-zero-vs-null');
+    assert.equal(archZeroNull?.bonus_amount_rwf, '0');
+    assert.equal(archZeroNull?.min_qualifying_task_reward_rwf, null);
+
+    const archCollision = state.archiveRows.find((r) => r.source_id === 'ref-collision-boundary');
+    assert.equal(archCollision?.bonus_amount_rwf, '9007199254740993');
+    const archNeg = state.archiveRows.find((r) => r.source_id === 'ref-negative-safe-boundary');
+    assert.equal(archNeg?.bonus_amount_rwf, '-9007199254740992');
+  }
+
+  // Distinct colliding values (9007199254740992 in archive vs 9007199254740993 in source) MUST conflict!
+  {
+    const tamperedArchive = buildCertifiedV24ArchiveRows(collisionCamps, collisionRefs);
+    const refArch = tamperedArchive.find((r) => r.source_id === 'ref-collision-boundary')!;
+    refArch.bonus_amount_rwf = '9007199254740992';
+    // Even recomputing digest for the altered archive row must NOT hide source/archive inequality
+    const certRow = tamperedArchive.find((r) => r.source_id === V24_ARCHIVE_COMPLETE_ID)!;
+    const archCamps = tamperedArchive.filter((r) => r.source_table === 'referral_campaigns');
+    const archRefs = tamperedArchive.filter((r) => r.source_table === 'referrals');
+    certRow.currency_review_notes = JSON.stringify({
+      version: 2,
+      campaignsCount: archCamps.length,
+      referralsCount: archRefs.length,
+      recordsDigest: computeV24ArchiveRecordsDigest(archCamps as any, archRefs as any),
+      certifiedAt: '2026-11-25 10:00:00',
+    });
+
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: collisionCamps,
+      referrals: collisionRefs,
+      archiveTableExists: true,
+      archiveRows: tamperedArchive,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false }),
+      (err: unknown) => {
+        assert.ok(err instanceof V24ArchiveError);
+        assert.equal(err.code, 'V24_ARCHIVE_CONFLICT');
+        assert.equal(err.report.conflicts.length, 1);
+        assert.equal(err.report.conflicts[0].archivedValue, '9007199254740992');
+        assert.equal(err.report.conflicts[0].sourceValue, '9007199254740993');
+        return true;
+      }
+    );
+    assert.equal(state.executedDropStatements.length, 0);
+  }
+});
+
+test('V24-16: Empty archive table, missing completion marker, invalid/missing marker metadata, and wrong marker counts cannot certify or run DROP DDL', async () => {
+  const sqlPath = path.resolve(process.cwd(), 'db', 'migrations', '024_clean_usd_referral_schema.sql');
+  const guardStmt = (new MysqlDatabase() as any).splitSqlStatements(fs.readFileSync(sqlPath, 'utf8'))[0] as string;
+
+  // 1. Empty archive table recovers cleanly when legacy columns remain intact
+  {
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: true,
+      archiveRows: [],
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+    const pre = await runner.inspectV24ArchiveState();
+    assert.equal(pre.classification, 'ARCHIVE_INCOMPLETE_RECOVERABLE');
+    assert.equal(pre.canProceedWithV24Ddl, false);
+    const res = await runner.runSchemaMigration({ dryRun: false });
+    assert.equal(res.success, true);
+    assert.equal(res.verification.v24ArchiveStatus?.classification, 'V24_APPLIED_ARCHIVE_VERIFIED');
+  }
+
+  // 2. All rows archived, missing V24_ARCHIVE_COMPLETE marker -> recoverable if cols intact, backup required if cols dropped
+  {
+    const rowsNoMarker = buildCertifiedV24ArchiveRows(SAMPLE_CAMPAIGNS, SAMPLE_REFERRALS).filter(
+      (r) => r.source_id !== V24_ARCHIVE_COMPLETE_ID
+    );
+    const intactState = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: true,
+      archiveRows: rowsNoMarker,
+    });
+    const intactRunner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    intactRunner.attachPoolForTesting(intactState.pool);
+    const pre = await intactRunner.inspectV24ArchiveState();
+    assert.equal(pre.classification, 'ARCHIVE_INCOMPLETE_RECOVERABLE');
+    assert.equal(pre.canProceedWithV24Ddl, false);
+    const res = await intactRunner.runSchemaMigration({ dryRun: false });
+    assert.equal(res.success, true);
+
+    const droppedState = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      campaignCols: ['id', 'currency', 'bonus_amount_usd_cents', 'created_at'],
+      archiveTableExists: true,
+      archiveRows: rowsNoMarker,
+    });
+    const droppedRunner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    droppedRunner.attachPoolForTesting(droppedState.pool);
+    await assert.rejects(
+      () => droppedRunner.runSchemaMigration({ dryRun: false, allowPartialResume: true }),
+      (err: unknown) => err instanceof V24ArchiveError && err.code === 'V24_ARCHIVE_BACKUP_REQUIRED'
+    );
+    assert.equal(droppedState.executedDropStatements.length, 0);
+  }
+
+  // 3. Bare V24_ARCHIVE_COMPLETE marker with NULL/invalid/v1 metadata NEVER counts as certified!
+  for (const badNotes of [null, '', 'plain text marker', JSON.stringify({ version: 1, recordsDigest: 'a'.repeat(64) })]) {
+    const bareMarkerRows = buildCertifiedV24ArchiveRows(SAMPLE_CAMPAIGNS, SAMPLE_REFERRALS);
+    const marker = bareMarkerRows.find((r) => r.source_id === V24_ARCHIVE_COMPLETE_ID)!;
+    marker.currency_review_notes = badNotes as any;
+
+    // 3a. SQL guard MUST fail on bare/invalid marker metadata
+    {
+      const state = createV24MockPool({
+        campaigns: SAMPLE_CAMPAIGNS,
+        referrals: SAMPLE_REFERRALS,
+        archiveTableExists: true,
+        archiveRows: bareMarkerRows.map((r) => ({ ...r })),
+      });
+      const conn = await state.pool.getConnection();
+      await assert.rejects(() => conn.query(guardStmt), (err: any) => err?.errno === 1242);
+    }
+
+    // 3b. Pre-V24 intact cols: cannot proceed with DDL directly (`canProceedWithV24Ddl = false`), recovers & re-certifies v2 metadata
+    {
+      const state = createV24MockPool({
+        appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+        campaigns: SAMPLE_CAMPAIGNS,
+        referrals: SAMPLE_REFERRALS,
+        archiveTableExists: true,
+        archiveRows: bareMarkerRows.map((r) => ({ ...r })),
+      });
+      const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+      runner.attachPoolForTesting(state.pool);
+      const report = await runner.inspectV24ArchiveState();
+      assert.equal(report.classification, 'ARCHIVE_INCOMPLETE_RECOVERABLE');
+      assert.equal(report.canProceedWithV24Ddl, false);
+      assert.equal(report.certificationMetadata, null);
+
+      const conn = await state.pool.getConnection();
+      const rec = await recoverAndCertifyV24Archive(conn);
+      assert.equal(rec.action, 'RECOVERED_AND_CERTIFIED');
+      assert.equal(rec.report.digestVerified, true);
+    }
+
+    // 3c. Pre-V24 dropped cols: MUST require backup restoration and execute ZERO DROP DDL
+    {
+      const state = createV24MockPool({
+        appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+        campaigns: SAMPLE_CAMPAIGNS,
+        referrals: SAMPLE_REFERRALS,
+        campaignCols: ['id', 'currency', 'bonus_amount_usd_cents', 'created_at'],
+        archiveTableExists: true,
+        archiveRows: bareMarkerRows.map((r) => ({ ...r })),
+      });
+      const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+      runner.attachPoolForTesting(state.pool);
+      const report = await runner.inspectV24ArchiveState();
+      assert.equal(report.classification, 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED');
+      assert.equal(report.requiresBackupRestoration, true);
+      await assert.rejects(
+        () => runner.runSchemaMigration({ dryRun: false, allowPartialResume: true }),
+        (err: unknown) => err instanceof V24ArchiveError && err.code === 'V24_ARCHIVE_BACKUP_REQUIRED'
+      );
+      assert.equal(state.executedDropStatements.length, 0);
+    }
+
+    // 3d. Post-V24 recorded in schema_migrations: MUST classify V24_APPLIED_ARCHIVE_UNCERTIFIED
+    {
+      const state = createV24MockPool({
+        appliedOrders: Array.from({ length: 24 }, (_, i) => i + 1),
+        campaigns: SAMPLE_CAMPAIGNS.map(({ currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf, ...rest }) => rest),
+        referrals: SAMPLE_REFERRALS.map(({ currency_review_status, currency_review_notes, bonus_amount_rwf, ...rest }) => rest),
+        campaignCols: ['id', 'code', 'currency', 'bonus_amount_usd_cents', 'created_at'],
+        referralCols: ['id', 'campaign_id', 'currency', 'bonus_amount_usd_cents', 'created_at'],
+        archiveTableExists: true,
+        archiveRows: bareMarkerRows.map((r) => ({ ...r })),
+      });
+      const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+      runner.attachPoolForTesting(state.pool);
+      const report = await runner.inspectV24ArchiveState();
+      assert.equal(report.classification, 'V24_APPLIED_ARCHIVE_UNCERTIFIED');
+      assert.equal(report.requiresBackupRestoration, true);
+    }
+  }
+
+  // 4. Wrong row counts in marker columns / metadata MUST fail both digest verification and SQL guard
+  {
+    const badCountRows = buildCertifiedV24ArchiveRows(SAMPLE_CAMPAIGNS, SAMPLE_REFERRALS);
+    const marker = badCountRows.find((r) => r.source_id === V24_ARCHIVE_COMPLETE_ID)!;
+    const meta = JSON.parse(marker.currency_review_notes);
+    meta.referralsCount = 99;
+    marker.currency_review_notes = JSON.stringify(meta);
+    marker.min_qualifying_task_reward_rwf = 99;
+
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: true,
+      archiveRows: badCountRows,
+    });
+    const conn = await state.pool.getConnection();
+    await assert.rejects(() => conn.query(guardStmt), (err: any) => err?.errno === 1242);
+
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+    const status = await runner.verifyMigrationState();
+    assert.equal(status.v24ArchiveStatus?.digestVerified, false);
+    assert.equal(status.v24ArchiveStatus?.classification, 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED');
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false, allowPartialResume: true }),
+      (err: unknown) => err instanceof V24ArchiveError && err.code === 'V24_ARCHIVE_BACKUP_REQUIRED'
+    );
+    assert.equal(state.executedDropStatements.length, 0);
+  }
+});
+
+test('V24-17: Destructive DDL recovery across all 7 DROP COLUMN boundaries, mid-archival crash safety, SQL guard failure, and connection-scoped certification enforcement', async () => {
+  // 1. Test ALL 7 destructive DDL interruption boundaries (DROP COLUMN #1 through #7)
+  for (let dropIdx = 1; dropIdx <= 7; dropIdx++) {
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: false,
+      interruptOnDropStatementIndex: dropIdx,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false }),
+      (err: any) => err?.name === 'MigrationExecutionError'
+    );
+    assert.equal(state.executedDropStatements.length, dropIdx - 1, `Boundary ${dropIdx}: drops prior to crash`);
+    assert.equal(state.appliedVersions.has(V24_MIGRATION_VERSION), false);
+    assert.equal(state.migrationRuns.get(V24_MIGRATION_VERSION)?.status, 'FAILED');
+
+    // Without --resume-partial must halt
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false }),
+      /Partial\/failed migration run detected/i
+    );
+
+    // --resume-partial performs full archive inspection + certification before finishing remaining DDL
+    const resumed = await runner.runSchemaMigration({ dryRun: false, allowPartialResume: true });
+    assert.equal(resumed.success, true, `Boundary ${dropIdx}: resume succeeds`);
+    assert.equal(resumed.verification.v24ArchiveStatus?.classification, 'V24_APPLIED_ARCHIVE_VERIFIED');
+    assert.equal(state.campaignCols.has('bonus_amount_rwf'), false);
+    assert.equal(state.referralCols.has('bonus_amount_rwf'), false);
+  }
+
+  // 2. Crash mid-archival (after inserting 2nd source row, before digest certification)
+  //    MUST leave V24_ARCHIVE_INCOMPLETE, MUST NOT leave V24_ARCHIVE_COMPLETE, MUST block DDL,
+  //    and subsequent recovery MUST NOT duplicate already-inserted rows and MUST certify cleanly!
+  {
+    const staleCompleteRows = buildCertifiedV24ArchiveRows([SAMPLE_CAMPAIGNS[0]], []);
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: true,
+      archiveRows: staleCompleteRows,
+      interruptOnArchiveInsertIndex: 2,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false }),
+      /Simulated crash during archive row insertion/i
+    );
+    assert.equal(state.executedDropStatements.length, 0, 'Zero DROP DDL may run after archival crash');
+    assert.equal(
+      state.archiveRows.some((r) => r.source_id === V24_ARCHIVE_INCOMPLETE_ID),
+      true,
+      'Explicit V24_ARCHIVE_INCOMPLETE marker must be recorded during mid-archive crash'
+    );
+    assert.equal(
+      state.archiveRows.some((r) => r.source_id === V24_ARCHIVE_COMPLETE_ID),
+      false,
+      'Stale V24_ARCHIVE_COMPLETE marker must be removed before archival inserts'
+    );
+
+    const midReport = await runner.inspectV24ArchiveState();
+    assert.equal(midReport.classification, 'ARCHIVE_INCOMPLETE_RECOVERABLE');
+    assert.equal(midReport.canProceedWithV24Ddl, false);
+    assert.equal(midReport.hasIncompleteMarker, true);
+    assert.equal(midReport.hasCompleteMarker, false);
+
+    // Retry cleanly without duplicating previously inserted rows
+    const recovered = await runner.runSchemaMigration({ dryRun: false });
+    assert.equal(recovered.success, true);
+    assert.equal(
+      state.archiveRows.some((r) => r.source_id === V24_ARCHIVE_INCOMPLETE_ID),
+      false
+    );
+    assert.equal(recovered.verification.v24ArchiveStatus?.classification, 'V24_APPLIED_ARCHIVE_VERIFIED');
+    assert.equal(recovered.verification.v24ArchiveStatus?.campaigns.archivedRowsCount, SAMPLE_CAMPAIGNS.length);
+    assert.equal(recovered.verification.v24ArchiveStatus?.referrals.archivedRowsCount, SAMPLE_REFERRALS.length);
+  }
+
+  // 3. SQL preflight guard failure prevents DROP COLUMN from executing in runSchemaMigration
+  {
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: false,
+      forceFailSqlGuard: true,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false }),
+      (err: any) => err?.name === 'MigrationExecutionError' && err.details.statementIndex === 1
+    );
+    assert.equal(state.executedDropStatements.length, 0);
+  }
+
+  // 4. Programmatic connection-scoped certification enforcement:
+  //    Even if certified marker rows exist in the DB, an uncertified connection CANNOT execute
+  //    V24 destructive DDL, and a failed certification clears connection certification.
+  {
+    const certifiedRows = buildCertifiedV24ArchiveRows(SAMPLE_CAMPAIGNS, SAMPLE_REFERRALS);
+    const state = createV24MockPool({
+      appliedOrders: Array.from({ length: 23 }, (_, i) => i + 1),
+      campaigns: SAMPLE_CAMPAIGNS,
+      referrals: SAMPLE_REFERRALS,
+      archiveTableExists: true,
+      archiveRows: certifiedRows,
+    });
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    runner.attachPoolForTesting(state.pool);
+    const uncertifiedConn = await state.pool.getConnection();
+
+    assert.equal(runner.isConnectionCertifiedForV24Ddl(uncertifiedConn), false);
+    await assert.rejects(
+      () =>
+        runner.executeV24MigrationStatement(
+          uncertifiedConn,
+          'ALTER TABLE referrals DROP COLUMN IF EXISTS bonus_amount_rwf'
+        ),
+      /programmatic archive certification has not completed on this migration connection/i
+    );
+    assert.equal(state.executedDropStatements.length, 0);
+
+    // Certifying conn1 does NOT certify a different conn2
+    const conn2 = await state.pool.getConnection();
+    await runner.prepareV24ReferralArchive(uncertifiedConn);
+    assert.equal(runner.isConnectionCertifiedForV24Ddl(uncertifiedConn), true);
+    assert.equal(runner.isConnectionCertifiedForV24Ddl(conn2), false);
+    await assert.rejects(
+      () =>
+        runner.executeV24MigrationStatement(
+          conn2,
+          'ALTER TABLE referrals DROP COLUMN IF EXISTS bonus_amount_rwf'
+        ),
+      /programmatic archive certification has not completed on this migration connection/i
+    );
+
+    // If archive becomes tampered before re-certifying uncertifiedConn, certification fails & is cleared
+    const marker = state.archiveRows.find((r) => r.source_id === V24_ARCHIVE_COMPLETE_ID)!;
+    marker.currency_review_notes = JSON.stringify({
+      ...JSON.parse(marker.currency_review_notes),
+      recordsDigest: 'f'.repeat(64),
+    });
+    await assert.rejects(
+      () => runner.prepareV24ReferralArchive(uncertifiedConn),
+      (err: unknown) => err instanceof V24ArchiveError && err.code === 'V24_ARCHIVE_BACKUP_REQUIRED'
+    );
+    assert.equal(runner.isConnectionCertifiedForV24Ddl(uncertifiedConn), false);
+    assert.equal(state.executedDropStatements.length, 0);
+  }
+
+  // 5. OkPacket/ResultSetHeader-style `[ {}, [] ]` mock query tuples MUST never misclassify
+  //    pre-V4/pre-V24 schemas as V24_APPLIED_ARCHIVE_UNCERTIFIED
+  {
+    const okPacketConn = {
+      query: async (sql: string) => {
+        if (/^SHOW TABLES LIKE 'schema_migrations'/i.test(sql.trim())) {
+          return [[{ Tables_in_db: 'schema_migrations' }], []];
+        }
+        return [{}, []];
+      },
+    };
+    const report = await inspectV24ArchiveState(okPacketConn);
+    assert.equal(report.v24RecordedInSchemaMigrations, false);
+    assert.equal(report.classification, 'NOT_APPLICABLE_PRE_V4');
+    assert.equal(report.requiresBackupRestoration, false);
+  }
+});
+

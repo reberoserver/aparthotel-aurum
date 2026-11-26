@@ -159,6 +159,10 @@ export class MysqlDatabase {
   private options?: MysqlDatabaseOptions;
   private isConnected = false;
   private adapter: MysqlAdapter | null = null;
+  private certifiedV24Connections = new WeakMap<
+    object,
+    { report: V24ArchiveInspectionReport; certifiedAt: number }
+  >();
 
   constructor(config?: Partial<MysqlConfig>, options?: MysqlDatabaseOptions) {
     this.overrides = config;
@@ -251,6 +255,9 @@ export class MysqlDatabase {
         connectionLimit: cfg.connectionLimit,
         queueLimit: 0,
         charset: 'UTF8MB4_UNICODE_CI',
+        // Retained for existing DECIMAL numeric callers; V24 historical BIGINT columns are read via
+        // SQL `CAST(... AS CHAR)` and written as validated decimal strings so 64-bit integers never
+        // pass through JS Number() or lose precision.
         decimalNumbers: true,
         connectTimeout: cfg.connectTimeout,
         timezone: 'Z',
@@ -740,15 +747,74 @@ export class MysqlDatabase {
     }
   }
 
+  public isConnectionCertifiedForV24Ddl(conn: PoolConnection): boolean {
+    if (!conn || typeof conn !== 'object') return false;
+    const entry = this.certifiedV24Connections.get(conn);
+    if (!entry) return false;
+    const r = entry.report;
+    return (
+      r.classification === 'ARCHIVE_COMPLETE_VERIFIED' &&
+      r.canProceedWithV24Ddl === true &&
+      r.digestVerified === true &&
+      r.hasCompleteMarker === true &&
+      r.hasIncompleteMarker === false &&
+      r.certificationMetadata !== null &&
+      r.conflicts.length === 0 &&
+      r.campaigns.unarchivedRowIds.length === 0 &&
+      r.referrals.unarchivedRowIds.length === 0
+    );
+  }
+
+  public assertConnectionCertifiedForV24Ddl(conn: PoolConnection, statement?: string): void {
+    if (!this.isConnectionCertifiedForV24Ddl(conn)) {
+      throw new Error(
+        `[AURUM-REFERRAL-ARCHIVE] Refusing V24 destructive DDL: programmatic archive certification has not completed on this migration connection.${statement ? ` Blocked statement: ${statement.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`
+      );
+    }
+  }
+
+  public async executeV24MigrationStatement(conn: PoolConnection, stmt: string): Promise<any> {
+    this.assertConnectionCertifiedForV24Ddl(conn, stmt);
+    return await conn.query(stmt);
+  }
+
+  private async runAndRecordV24CertificationOnConnection(
+    conn: PoolConnection,
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
+  ): Promise<V24ArchiveRecoveryResult> {
+    this.certifiedV24Connections.delete(conn);
+    const result = await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+    const r = result.report;
+    if (
+      r.classification !== 'ARCHIVE_COMPLETE_VERIFIED' ||
+      r.canProceedWithV24Ddl !== true ||
+      r.digestVerified !== true ||
+      !r.hasCompleteMarker ||
+      r.hasIncompleteMarker ||
+      r.certificationMetadata === null ||
+      r.conflicts.length > 0 ||
+      r.campaigns.unarchivedRowIds.length > 0 ||
+      r.referrals.unarchivedRowIds.length > 0
+    ) {
+      throw new V24ArchiveError(
+        'V24_ARCHIVE_CERTIFICATION_FAILED',
+        `[AURUM-REFERRAL-ARCHIVE] Refusing V24 DDL: archive certification invariants not satisfied (${r.classification}). ${r.reasons.join(' ')}`,
+        r
+      );
+    }
+    this.certifiedV24Connections.set(conn, { report: r, certifiedAt: Date.now() });
+    return result;
+  }
+
   /**
    * Execute safe, idempotent, conflict-aware archival & certification of V22 referral evidence
-   * immediately before V24 removes legacy columns.
+   * immediately before V24 removes legacy columns, and bind certification to `conn`.
    */
   public async prepareV24ReferralArchive(
     conn: PoolConnection,
     onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
   ): Promise<V24ArchiveRecoveryResult> {
-    return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+    return await this.runAndRecordV24CertificationOnConnection(conn, onDdlExecuted);
   }
 
   /**
@@ -763,8 +829,9 @@ export class MysqlDatabase {
     }
     const conn = await this.pool.getConnection();
     try {
-      return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+      return await this.runAndRecordV24CertificationOnConnection(conn, onDdlExecuted);
     } finally {
+      this.certifiedV24Connections.delete(conn);
       conn.release();
     }
   }
@@ -778,7 +845,7 @@ export class MysqlDatabase {
     conn: PoolConnection,
     onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
   ): Promise<V24ArchiveRecoveryResult> {
-    return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+    return await this.runAndRecordV24CertificationOnConnection(conn, onDdlExecuted);
   }
   /**
    * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
@@ -945,8 +1012,14 @@ export class MysqlDatabase {
           continue;
         }
 
-        if (fileRel.endsWith('024_clean_usd_referral_schema.sql')) {
+        const isV24Migration =
+          fileRel.endsWith('024_clean_usd_referral_schema.sql') ||
+          step.version === V24_MIGRATION_VERSION;
+
+        if (isV24Migration) {
+          this.certifiedV24Connections.delete(conn);
           await this.archiveLegacyReferralEvidenceBeforeV24(conn, onDdlExecuted);
+          this.assertConnectionCertifiedForV24Ddl(conn);
         }
 
         const statements = this.splitSqlStatements(sqlContent);
@@ -973,7 +1046,11 @@ export class MysqlDatabase {
           for (let i = 0; i < statements.length; i++) {
             const stmt = statements[i];
             try {
-              await conn.query(stmt);
+              if (isV24Migration) {
+                await this.executeV24MigrationStatement(conn, stmt);
+              } else {
+                await conn.query(stmt);
+              }
               onDdlExecuted?.(stmt, { phase: 'migration', version: step.version, order: step.order });
               stepCount++;
               await conn.query(
@@ -1052,6 +1129,7 @@ export class MysqlDatabase {
         verification: postCheck,
       };
     } finally {
+      this.certifiedV24Connections.delete(conn);
       conn.release();
     }
   }

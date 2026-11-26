@@ -64,7 +64,7 @@ AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `
 | `db/migrations/021_usd_only_and_remove_demo.sql` | `f4650676dd40038cbf9c29aaceba59d4f4bab9e28a2c5af5191ba7633056a99a` |
 | `db/migrations/022_usd_referral_accounting_and_hardening.sql` | `ed763637886aac7a77776eaac83b76363c204cf5341d8054d5de99d5c5b4cd34` |
 | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | `6039eb4393af5e380d6c85a0c9f67f411039f8004c8d7fccbf807ef26932558e` |
-| `db/migrations/024_clean_usd_referral_schema.sql` | `252a251b702ab2b9a8a8f3b6186bcf327c01af74d31304b6eb108ed6769fe3a1` |
+| `db/migrations/024_clean_usd_referral_schema.sql` | `9ade1c14811ef76aff728fcd0425d00e332c4b75385e4a6525ff21843119a859` |
 | `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | `1d994ff873bae95cc6ff141553320a134b9861fa70837e79c673ded8a1ba0d34` |
 
 ## Deployment Instructions (Staging / Authorized Production Window)
@@ -85,6 +85,7 @@ AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `
 
 ## Known Limitations & Operational Prerequisites
 - **Live MariaDB 11.4.13 verification (`TEST-163` and `verify:mariadb025`) is NOT_EXECUTED** in the build container (`AURUM_MARIADB_TEST_HOST` is not configured). Release gate execution (`npm run release`) remains blocked until live `MariaDB 11.4.13` verification passes in Mode A or cPanel Mode B.
+- **V24 Referral Archive Execution & SQL Guard Limitations:** Migration `024_clean_usd_referral_schema.sql` MUST be executed strictly via `node migrate.js --apply` (`MysqlDatabase.runSchemaMigration` + `recoverAndCertifyV24Archive()`); direct manual SQL execution is PROHIBITED. Programmatic certification preserves exact signed 64-bit `BIGINT` values via `CAST(... AS CHAR)`, verifies SHA-256 digests without trusting bare marker rows, and binds V24 DDL execution to connection-scoped certification (including `--resume-partial`). The inline SQL guard inside `024_clean_usd_referral_schema.sql` is ONLY a secondary marker, metadata-shape/count, and row-coverage guard and does NOT provide independent cryptographic digest verification.
 - Historical CDF/RWF records, legacy campaign `ref_camp_default`, and historical referrals remain preserved read-only without automatic conversion.
 - Demo marketplace, demo navigation, demo accounts, and `ROLE_DEMO_ADMIN` are permanently removed/deactivated (Migrations 021–022).
 - Company Funding 3-way separation of duties requires at least **3 distinct active** `ROLE_FINANCE_ADMIN` / `ROLE_SUPER_ADMIN` accounts in production.

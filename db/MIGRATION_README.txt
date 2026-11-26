@@ -76,12 +76,16 @@ Target Engine: MariaDB 11.4.13-cll-lve / InnoDB (utf8mb4_unicode_ci)
    - Migration 024 removes obsolete RWF referral columns (`currency_review_status`, `currency_review_notes`,
      `bonus_amount_rwf`, `min_qualifying_task_reward_rwf`) while preserving `bonus_amount_usd_cents` and `min_qualifying_task_reward_usd_cents`.
      CRITICAL: Migration 024 MUST be executed ONLY via `node migrate.js --apply` (`MysqlDatabase.runSchemaMigration`).
-     Direct manual SQL execution is prohibited and guarded by an inline SQL preflight check (`referral_legacy_history_archive`
-     must exist with `V24_ARCHIVE_COMPLETE`, no `V24_ARCHIVE_INCOMPLETE`, and every row of `referral_campaigns`/`referrals` archived).
-     Before any V24 DDL executes (including `--resume-partial` retries), `archiveLegacyReferralEvidenceBeforeV24()` verifies
-     surviving columns against `referral_legacy_history_archive`, halts on any conflict without overwriting preserved records,
-     recovers missing rows idempotently only if required legacy columns remain intact, certifies a SHA-256 record digest, and
-     refuses destructive DDL (requiring pre-V24 backup restoration) whenever columns were dropped before certification completed.
+     Direct manual SQL execution is PROHIBITED. The inline SQL preflight guard inside `024_clean_usd_referral_schema.sql`
+     is ONLY a secondary marker (`V24_ARCHIVE_COMPLETE` with `currency='CERTIFIED'` / `currency_review_status='VERIFIED'`),
+     certification-metadata JSON shape/row-count guard (`version=2`, 64-hex `recordsDigest`, matching counts),
+     incomplete-marker absence check, and source-row ID coverage check; SQL alone CANNOT independently verify the
+     row-level SHA-256 digest and could be bypassed if individual `DROP COLUMN` statements were run manually.
+     Before any V24 DDL executes (including `--resume-partial` retries), `recoverAndCertifyV24Archive()` verifies
+     surviving columns against `referral_legacy_history_archive` using exact 64-bit integer strings (`CAST(... AS CHAR)`),
+     halts on any conflict without overwriting preserved records, recovers missing rows idempotently only if required
+     legacy columns remain intact, certifies a canonical SHA-256 record digest bound to the active migration connection,
+     and refuses destructive DDL (requiring pre-V24 backup restoration) whenever columns were dropped or certification fails.
    - Migration 025 adds the central `financial_idempotency_keys` binding registry, canonical `idempotency_payload_hash`
      columns across all financial ledger/request tables, and completed-payout reversal evidence & dual-control proof columns.
    - Requires MariaDB 11.4+ ONLY (`ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, and `CREATE INDEX IF NOT EXISTS` use MariaDB dialect).

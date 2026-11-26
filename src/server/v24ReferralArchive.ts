@@ -5,6 +5,8 @@ export const V24_ARCHIVE_TABLE = 'referral_legacy_history_archive';
 export const V24_ARCHIVE_STATE_TABLE = '__ARCHIVE_STATE__';
 export const V24_ARCHIVE_COMPLETE_ID = 'V24_ARCHIVE_COMPLETE';
 export const V24_ARCHIVE_INCOMPLETE_ID = 'V24_ARCHIVE_INCOMPLETE';
+export const V24_MIN_SIGNED_BIGINT = -9223372036854775808n;
+export const V24_MAX_SIGNED_BIGINT = 9223372036854775807n;
 
 export const V24_CAMPAIGN_DROPPED_COLUMNS = [
   'currency_review_status',
@@ -121,16 +123,28 @@ export interface V24ArchivedRecordRow {
   currency: string | null;
   currency_review_status: string | null;
   currency_review_notes: string | null;
-  bonus_amount_rwf: number | null;
-  min_qualifying_task_reward_rwf: number | null;
+  bonus_amount_rwf: string | number | bigint | null;
+  min_qualifying_task_reward_rwf: string | number | bigint | null;
   archived_at?: string | Date | null;
 }
 
 export function extractQueryRows(queryResult: any): any[] {
-  if (Array.isArray(queryResult) && Array.isArray(queryResult[0])) {
-    return queryResult[0];
+  if (Array.isArray(queryResult)) {
+    if (Array.isArray(queryResult[0])) {
+      return queryResult[0];
+    }
+    if (
+      queryResult.length === 2 &&
+      (queryResult[0] === null ||
+        (typeof queryResult[0] === 'object' && !Array.isArray(queryResult[0]))) &&
+      Array.isArray(queryResult[1])
+    ) {
+      // mysql2 OkPacket / ResultSetHeader tuple ([headerObj, fieldsArr]) has zero result rows
+      return [];
+    }
+    return queryResult;
   }
-  return Array.isArray(queryResult) ? queryResult : [];
+  return [];
 }
 
 function normalizeNullableString(value: unknown): string | null {
@@ -138,10 +152,63 @@ function normalizeNullableString(value: unknown): string | null {
   return String(value);
 }
 
-function normalizeNullableInt(value: unknown): number | null {
-  if (value === null || value === undefined || value === '') return null;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : null;
+/**
+ * Strictly normalizes a signed 64-bit SQL BIGINT value into an exact canonical base-10 string
+ * (or null) without ever routing large integers through IEEE-754 floating-point conversion.
+ *
+ * Rejects empty strings, whitespace, fractional numbers, exponential notation, unsafe JS numbers,
+ * malformed strings, non-integer types, and out-of-range 64-bit signed values.
+ */
+export function normalizeExactNullableBigInt(
+  value: unknown,
+  contextLabel: string = 'BIGINT'
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  let parsed: bigint;
+  if (typeof value === 'bigint') {
+    parsed = value;
+  } else if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      throw new Error(
+        `[AURUM-REFERRAL-ARCHIVE] Invalid non-integer numeric value for ${contextLabel}: ${String(value)}`
+      );
+    }
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(
+        `[AURUM-REFERRAL-ARCHIVE] Refusing unsafe JavaScript floating-point integer for ${contextLabel}: ${String(value)}. Read exact decimal strings from SQL instead.`
+      );
+    }
+    parsed = Object.is(value, -0) ? 0n : BigInt(value);
+  } else if (typeof value === 'string') {
+    if (!/^-?\d+$/.test(value)) {
+      throw new Error(
+        `[AURUM-REFERRAL-ARCHIVE] Invalid decimal integer string for ${contextLabel}: ${JSON.stringify(value)}`
+      );
+    }
+    parsed = BigInt(value);
+  } else {
+    throw new Error(
+      `[AURUM-REFERRAL-ARCHIVE] Unsupported value type (${typeof value}) for ${contextLabel}`
+    );
+  }
+
+  if (parsed < V24_MIN_SIGNED_BIGINT || parsed > V24_MAX_SIGNED_BIGINT) {
+    throw new Error(
+      `[AURUM-REFERRAL-ARCHIVE] Signed 64-bit BIGINT out of range for ${contextLabel}: ${parsed.toString(10)}`
+    );
+  }
+
+  return parsed.toString(10);
+}
+
+function formatV24SelectColumn(col: string): string {
+  if (col === 'bonus_amount_rwf' || col === 'min_qualifying_task_reward_rwf') {
+    return `CAST(\`${col}\` AS CHAR) AS \`${col}\``;
+  }
+  return `\`${col}\``;
 }
 
 function parseSqlTimestampMs(value: unknown): number | null {
@@ -167,17 +234,21 @@ export function computeV24ArchiveRecordsDigest(
   });
 
   const payload = combined
-    .map((r) =>
-      JSON.stringify([
-        r.source_table,
-        r.source_id,
-        normalizeNullableString(r.currency),
-        normalizeNullableString(r.currency_review_status),
-        normalizeNullableString(r.currency_review_notes),
-        normalizeNullableInt(r.bonus_amount_rwf),
-        normalizeNullableInt(r.min_qualifying_task_reward_rwf),
-      ])
-    )
+    .map((r) => {
+      const ctxPrefix = `${r.source_table}#${r.source_id}`;
+      const bonusToken =
+        normalizeExactNullableBigInt(r.bonus_amount_rwf, `${ctxPrefix}.bonus_amount_rwf`) ?? 'null';
+      const minRewardToken =
+        normalizeExactNullableBigInt(
+          r.min_qualifying_task_reward_rwf,
+          `${ctxPrefix}.min_qualifying_task_reward_rwf`
+        ) ?? 'null';
+      return `[${JSON.stringify(r.source_table)},${JSON.stringify(r.source_id)},${JSON.stringify(
+        normalizeNullableString(r.currency)
+      )},${JSON.stringify(normalizeNullableString(r.currency_review_status))},${JSON.stringify(
+        normalizeNullableString(r.currency_review_notes)
+      )},${bonusToken},${minRewardToken}]`;
+    })
     .join('\n');
 
   return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
@@ -196,7 +267,11 @@ export function parseV24CertificationMetadata(
       typeof parsed === 'object' &&
       parsed.version === 2 &&
       typeof parsed.campaignsCount === 'number' &&
+      Number.isSafeInteger(parsed.campaignsCount) &&
+      parsed.campaignsCount >= 0 &&
       typeof parsed.referralsCount === 'number' &&
+      Number.isSafeInteger(parsed.referralsCount) &&
+      parsed.referralsCount >= 0 &&
       typeof parsed.recordsDigest === 'string' &&
       /^[a-f0-9]{64}$/i.test(parsed.recordsDigest)
     ) {
@@ -283,8 +358,11 @@ function compareSourceAndArchived(
       : (['bonus_amount_rwf'] as const);
   for (const col of numCols) {
     if (!availableColumns.has(col)) continue;
-    const srcVal = normalizeNullableInt(src[col]);
-    const archVal = normalizeNullableInt((arch as any)[col]);
+    const srcVal = normalizeExactNullableBigInt(src[col], `${table}#${sourceId}.${col}[source]`);
+    const archVal = normalizeExactNullableBigInt(
+      (arch as any)[col],
+      `${table}#${sourceId}.${col}[archive]`
+    );
     if (srcVal !== archVal) {
       conflicts.push({
         sourceTable: table,
@@ -368,7 +446,9 @@ export async function inspectV24ArchiveState(
         V24_MIGRATION_VERSION,
       ])
     );
-    v24RecordedInSchemaMigrations = migRows.length > 0;
+    v24RecordedInSchemaMigrations = migRows.some(
+      (row) => String(row?.version || '').trim() === V24_MIGRATION_VERSION
+    );
   }
 
   let v24PartialRunStatus: string | null = null;
@@ -450,21 +530,33 @@ export async function inspectV24ArchiveState(
     const archiveRows = extractQueryRows(
       await conn.query(
         `SELECT source_table, source_id, currency, currency_review_status,
-                currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf, archived_at
+                currency_review_notes,
+                CAST(bonus_amount_rwf AS CHAR) AS bonus_amount_rwf,
+                CAST(min_qualifying_task_reward_rwf AS CHAR) AS min_qualifying_task_reward_rwf,
+                archived_at
          FROM ${V24_ARCHIVE_TABLE}
          ORDER BY source_table ASC, source_id ASC`
       )
     );
 
     for (const raw of archiveRows) {
+      const sourceTable = String(raw.source_table || '');
+      const sourceId = String(raw.source_id || '');
+      const rowCtx = `${sourceTable}#${sourceId}`;
       const row: V24ArchivedRecordRow = {
-        source_table: String(raw.source_table || ''),
-        source_id: String(raw.source_id || ''),
+        source_table: sourceTable,
+        source_id: sourceId,
         currency: normalizeNullableString(raw.currency),
         currency_review_status: normalizeNullableString(raw.currency_review_status),
         currency_review_notes: normalizeNullableString(raw.currency_review_notes),
-        bonus_amount_rwf: normalizeNullableInt(raw.bonus_amount_rwf),
-        min_qualifying_task_reward_rwf: normalizeNullableInt(raw.min_qualifying_task_reward_rwf),
+        bonus_amount_rwf: normalizeExactNullableBigInt(
+          raw.bonus_amount_rwf,
+          `${rowCtx}.bonus_amount_rwf[archive]`
+        ),
+        min_qualifying_task_reward_rwf: normalizeExactNullableBigInt(
+          raw.min_qualifying_task_reward_rwf,
+          `${rowCtx}.min_qualifying_task_reward_rwf[archive]`
+        ),
         archived_at: raw.archived_at ?? null,
       };
       if (row.source_table === V24_ARCHIVE_STATE_TABLE) {
@@ -563,7 +655,7 @@ export async function inspectV24ArchiveState(
 
     const sourceRows = extractQueryRows(
       await conn.query(
-        `SELECT ${selectCols.map((c) => `\`${c}\``).join(', ')} FROM \`${table}\` ORDER BY id ASC`
+        `SELECT ${selectCols.map(formatV24SelectColumn).join(', ')} FROM \`${table}\` ORDER BY id ASC`
       )
     );
 
@@ -635,6 +727,11 @@ export async function inspectV24ArchiveState(
   if (!hasCompleteMarker && archiveTableExists) {
     reasons.push(`Archive is missing completion certification marker '${V24_ARCHIVE_COMPLETE_ID}'.`);
   }
+  if (hasCompleteMarker && !certificationMetadata) {
+    reasons.push(
+      `Archive completion marker '${V24_ARCHIVE_COMPLETE_ID}' is missing valid v2 certification metadata.`
+    );
+  }
   if (digestVerified === false) {
     reasons.push(
       `Archive certification digest/count mismatch (expected campaigns=${certificationMetadata?.campaignsCount}, referrals=${certificationMetadata?.referralsCount}; actual campaigns=${campaigns.archivedRowsCount}, referrals=${referrals.archivedRowsCount}).`
@@ -669,7 +766,8 @@ export async function inspectV24ArchiveState(
       !archiveTableExists ||
       !hasCompleteMarker ||
       hasIncompleteMarker ||
-      digestVerified === false ||
+      certificationMetadata === null ||
+      digestVerified !== true ||
       conflicts.length > 0 ||
       campaigns.unarchivedLegacyRowIds.length > 0 ||
       referrals.unarchivedLegacyRowIds.length > 0;
@@ -684,7 +782,10 @@ export async function inspectV24ArchiveState(
     const tableBlocksRecovery = (tbl: V24TableArchiveAssessment): boolean => {
       if (!tbl.tableExists) return true;
       if (tbl.unarchivedRowIds.length > 0 && !tbl.hasAllLegacyColumns) return true;
-      if (!tbl.hasAllLegacyColumns && tbl.totalRows > 0 && (!hasCompleteMarker || hasIncompleteMarker)) {
+      if (
+        !tbl.hasAllLegacyColumns &&
+        (!hasCompleteMarker || hasIncompleteMarker || !certificationMetadata || digestVerified !== true)
+      ) {
         return true;
       }
       return false;
@@ -703,6 +804,8 @@ export async function inspectV24ArchiveState(
       archiveTableExists &&
       hasCompleteMarker &&
       !hasIncompleteMarker &&
+      certificationMetadata !== null &&
+      digestVerified === true &&
       campaigns.unarchivedRowIds.length === 0 &&
       referrals.unarchivedRowIds.length === 0
     ) {
@@ -825,6 +928,38 @@ export async function recoverAndCertifyV24Archive(
     };
   }
 
+  // Remove any stale completion marker and assert explicit IN_PROGRESS incomplete marker
+  // BEFORE inserting any archive records, so any mid-archive crash cannot leave a certified state.
+  if (preReport.hasCompleteMarker) {
+    const deleteStaleCompleteSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+    await conn.query(deleteStaleCompleteSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_COMPLETE_ID]);
+    onDdlExecuted?.(deleteStaleCompleteSql, {
+      phase: 'migration_preflight_archive',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  }
+  if (!preReport.hasIncompleteMarker) {
+    const insertIncompleteSql = `INSERT INTO ${V24_ARCHIVE_TABLE} (
+      source_table, source_id, currency, currency_review_status,
+      currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+    await conn.query(insertIncompleteSql, [
+      V24_ARCHIVE_STATE_TABLE,
+      V24_ARCHIVE_INCOMPLETE_ID,
+      'IN_PROGRESS',
+      'PENDING',
+      'V24 archival and SHA-256 digest certification in progress',
+      null,
+      null,
+    ]);
+    onDdlExecuted?.(insertIncompleteSql, {
+      phase: 'migration_preflight_archive',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  }
+
   let insertedCampaignRows = 0;
   let insertedReferralRows = 0;
 
@@ -854,7 +989,7 @@ export async function recoverAndCertifyV24Archive(
 
     const sourceRows = extractQueryRows(
       await conn.query(
-        `SELECT ${selectCols.map((c) => `\`${c}\``).join(', ')} FROM \`${assessment.table}\` ORDER BY id ASC`
+        `SELECT ${selectCols.map(formatV24SelectColumn).join(', ')} FROM \`${assessment.table}\` ORDER BY id ASC`
       )
     );
     const missingIdSet = new Set(assessment.unarchivedRowIds);
@@ -863,6 +998,19 @@ export async function recoverAndCertifyV24Archive(
     for (const row of sourceRows) {
       const sourceId = String(row.id ?? '');
       if (!missingIdSet.has(sourceId)) continue;
+
+      const rowCtx = `${assessment.table}#${sourceId}`;
+      const bonusStr = normalizeExactNullableBigInt(
+        row.bonus_amount_rwf,
+        `${rowCtx}.bonus_amount_rwf[source]`
+      );
+      const minRewardStr =
+        assessment.table === 'referral_campaigns'
+          ? normalizeExactNullableBigInt(
+              row.min_qualifying_task_reward_rwf,
+              `${rowCtx}.min_qualifying_task_reward_rwf[source]`
+            )
+          : null;
 
       const insertSql = `INSERT INTO ${V24_ARCHIVE_TABLE} (
         source_table, source_id, currency, currency_review_status,
@@ -874,10 +1022,8 @@ export async function recoverAndCertifyV24Archive(
         normalizeNullableString(row.currency),
         normalizeNullableString(row.currency_review_status),
         normalizeNullableString(row.currency_review_notes),
-        normalizeNullableInt(row.bonus_amount_rwf),
-        assessment.table === 'referral_campaigns'
-          ? normalizeNullableInt(row.min_qualifying_task_reward_rwf)
-          : null,
+        bonusStr,
+        minRewardStr,
       ];
       await conn.query(insertSql, params);
       onDdlExecuted?.(insertSql, {
@@ -893,17 +1039,7 @@ export async function recoverAndCertifyV24Archive(
   insertedCampaignRows = await insertMissingForTable(preReport.campaigns);
   insertedReferralRows = await insertMissingForTable(preReport.referrals);
 
-  if (preReport.hasIncompleteMarker) {
-    const deleteIncompleteSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
-    await conn.query(deleteIncompleteSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_INCOMPLETE_ID]);
-    onDdlExecuted?.(deleteIncompleteSql, {
-      phase: 'migration_preflight_archive',
-      version: V24_MIGRATION_VERSION,
-      order: 24,
-    });
-  }
-
-  // Re-read archive rows and compute deterministic certification digest
+  // Re-read archive rows and verify completeness & zero conflicts before certification
   const afterDataReport = await inspectV24ArchiveState(conn);
   if (afterDataReport.conflicts.length > 0) {
     throw new V24ArchiveError(
@@ -923,11 +1059,13 @@ export async function recoverAndCertifyV24Archive(
     );
   }
 
-  // Read exact archive rows for digest computation
+  // Read exact archive rows (CAST BIGINT AS CHAR) for canonical SHA-256 digest computation
   const archiveDataRows = extractQueryRows(
     await conn.query(
       `SELECT source_table, source_id, currency, currency_review_status,
-              currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+              currency_review_notes,
+              CAST(bonus_amount_rwf AS CHAR) AS bonus_amount_rwf,
+              CAST(min_qualifying_task_reward_rwf AS CHAR) AS min_qualifying_task_reward_rwf
        FROM ${V24_ARCHIVE_TABLE}
        WHERE source_table IN ('referral_campaigns', 'referrals')
        ORDER BY source_table ASC, source_id ASC`
@@ -959,10 +1097,19 @@ export async function recoverAndCertifyV24Archive(
     V24_ARCHIVE_STATE_TABLE,
     V24_ARCHIVE_COMPLETE_ID,
     JSON.stringify(certMeta),
-    certMeta.campaignsCount,
-    certMeta.referralsCount,
+    normalizeExactNullableBigInt(certMeta.campaignsCount, 'V24_ARCHIVE_COMPLETE.campaignsCount'),
+    normalizeExactNullableBigInt(certMeta.referralsCount, 'V24_ARCHIVE_COMPLETE.referralsCount'),
   ]);
   onDdlExecuted?.(upsertMarkerSql, {
+    phase: 'migration_preflight_archive',
+    version: V24_MIGRATION_VERSION,
+    order: 24,
+  });
+
+  // Clear INCOMPLETE marker ONLY AFTER complete marker + v2 digest metadata are written
+  const deleteIncompleteSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+  await conn.query(deleteIncompleteSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_INCOMPLETE_ID]);
+  onDdlExecuted?.(deleteIncompleteSql, {
     phase: 'migration_preflight_archive',
     version: V24_MIGRATION_VERSION,
     order: 24,
@@ -971,7 +1118,9 @@ export async function recoverAndCertifyV24Archive(
   const finalReport = await inspectV24ArchiveState(conn);
   if (
     finalReport.classification !== 'ARCHIVE_COMPLETE_VERIFIED' ||
-    !finalReport.canProceedWithV24Ddl
+    !finalReport.canProceedWithV24Ddl ||
+    !finalReport.certificationMetadata ||
+    finalReport.digestVerified !== true
   ) {
     throw new V24ArchiveError(
       'V24_ARCHIVE_CERTIFICATION_FAILED',
@@ -992,7 +1141,9 @@ export async function recoverAndCertifyV24Archive(
       insertedCampaignRows === 0 &&
       insertedReferralRows === 0 &&
       preReport.hasCompleteMarker &&
-      !preReport.hasIncompleteMarker
+      !preReport.hasIncompleteMarker &&
+      Boolean(preReport.certificationMetadata) &&
+      preReport.digestVerified === true
         ? 'ALREADY_CERTIFIED'
         : wasAlreadyPartial
           ? 'RECOVERED_AND_CERTIFIED'
