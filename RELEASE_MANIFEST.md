@@ -62,7 +62,7 @@ AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `
 | `db/migrations/019_department_history_and_campaign_bilingual.sql` | `4255e360618a34700707b4ca678ceb9733d7bf16dce251020e3e330db108016d` |
 | `db/migrations/020_user_management_password_reset_rbac_delegation.sql` | `47dc287e20db0f964c888ab79352e671a07b9dee3e28e89b14983b6021c6ea9b` |
 | `db/migrations/021_usd_only_and_remove_demo.sql` | `f4650676dd40038cbf9c29aaceba59d4f4bab9e28a2c5af5191ba7633056a99a` |
-| `db/migrations/022_usd_referral_accounting_and_hardening.sql` | `ed763637886aac7a77776eaac83b76363c204cf5341d8054d5de99d5c5b4cd34` |
+| `db/migrations/022_usd_referral_accounting_and_hardening.sql` | `ffa5497ea54f7e0a9fb62b258a5036fc6ea487ebd11652427201e8a10c11e380` |
 | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | `6039eb4393af5e380d6c85a0c9f67f411039f8004c8d7fccbf807ef26932558e` |
 | `db/migrations/024_clean_usd_referral_schema.sql` | `9ade1c14811ef76aff728fcd0425d00e332c4b75385e4a6525ff21843119a859` |
 | `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | `1d994ff873bae95cc6ff141553320a134b9861fa70837e79c673ded8a1ba0d34` |

@@ -156,7 +156,7 @@ function tokenizeReadOnlySql(sql: string): SqlToken[] {
   let i = 0;
   while (i < sql.length) {
     const ch = sql[i];
-    if (/\\s/.test(ch)) { i += 1; continue; }
+    if (/\s/.test(ch)) { i += 1; continue; }
 
     // Ordinary comments are ignored. MariaDB executable comments are rejected.
     if (ch === '/' && sql[i + 1] === '*') {
@@ -168,8 +168,8 @@ function tokenizeReadOnlySql(sql: string): SqlToken[] {
       i = end + 2;
       continue;
     }
-    if (ch === '#' || (ch === '-' && sql[i + 1] === '-' && (i + 2 >= sql.length || /\\s/.test(sql[i + 2])))) {
-      while (i < sql.length && sql[i] !== '\\n' && sql[i] !== '\\r') i += 1;
+    if (ch === '#' || (ch === '-' && sql[i + 1] === '-' && (i + 2 >= sql.length || /\s/.test(sql[i + 2])))) {
+      while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i += 1;
       continue;
     }
 
@@ -256,6 +256,7 @@ export function assertReadOnlySql(sql: string): void {
     const token = statement[index];
     if (token.kind !== 'word') continue;
     if (token.value === 'REPLACE' && statement[index + 1]?.value === '(') continue;
+    if (token.value === 'UPDATE' && statement[index - 1]?.value === 'FOR') continue;
     if (forbidden.has(token.value)) {
       // SHOW CREATE is a metadata read, not a CREATE statement.
       if (first === 'SHOW' && token.value === 'CREATE') continue;

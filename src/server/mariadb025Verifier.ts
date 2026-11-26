@@ -677,6 +677,9 @@ export async function verifyMariadb025Hardening(
       const rbKeyRow = await adapter.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [rbKey]);
       assert(rolledBack && !rbKeyRow, 'Expected rollback to remove uncommitted financial_idempotency_keys row');
 
+      const recon = await verifyWalletLedgerInvariants(u1);
+      assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
+
       // Execute strict SQL mode VARCHAR(48) tests on a single pinned connection and restore prior sql_mode cleanly
       const strictConn = await freshPool.getConnection();
       let priorSqlMode: string | null = null;
@@ -703,7 +706,7 @@ export async function verifyMariadb025Hardening(
         await strictConn.query(
           `INSERT INTO wallet_withdrawal_requests (
              id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key
-           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
+           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'PROCESSING', ?)`,
           [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
         );
 
@@ -724,12 +727,12 @@ export async function verifyMariadb025Hardening(
 
         await strictConn.query(
           `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
-           VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
+           VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'PROCESSING', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
           [wdrEventId, wdrId, u1, u1]
         );
 
         await strictConn.query(
-          `UPDATE wallet_withdrawal_requests SET status = 'COMPLETED', reversal_status = 'NONE' WHERE id = ?`,
+          `SELECT status FROM wallet_withdrawal_requests WHERE id = ?`,
           [wdrId]
         );
       } finally {
@@ -738,9 +741,6 @@ export async function verifyMariadb025Hardening(
         }
         strictConn.release();
       }
-
-      const recon = await verifyWalletLedgerInvariants(u1);
-      assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
 
       report.testE_mariadbBehavior = {
         status: 'PASSED',

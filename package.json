@@ -25,7 +25,9 @@
     "lint": "tsc --noEmit",
     "verify:mariadb025": "tsx scripts/verifyMariadb025Hardening.ts --mode=local-disposable --confirm-disposable",
     "verify:mariadb025:cpanel": "tsx scripts/verifyMariadb025Hardening.ts --mode=preprovisioned --confirm-preprovisioned-test-dbs",
-    "release": "node scripts/release.mjs"
+    "release": "node scripts/release.mjs",
+    "test:v24-archive": "AURUM_ENV=test NODE_ENV=test DATABASE_DRIVER=sqlite tsx --test src/server/v24ReferralArchive.test.ts",
+    "test:v22-classification": "AURUM_ENV=test NODE_ENV=test DATABASE_DRIVER=sqlite tsx --test src/server/v22MigrationClassification.test.ts"
   },
   "dependencies": {
     "cookie-parser": "^1.4.7",
