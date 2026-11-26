@@ -677,6 +677,9 @@ export async function verifyMariadb025Hardening(
       const rbKeyRow = await adapter.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [rbKey]);
       assert(rolledBack && !rbKeyRow, 'Expected rollback to remove uncommitted financial_idempotency_keys row');
 
+      const recon = await verifyWalletLedgerInvariants(u1);
+      assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
+
       // Execute strict SQL mode VARCHAR(48) tests on a single pinned connection and restore prior sql_mode cleanly
       const strictConn = await freshPool.getConnection();
       let priorSqlMode: string | null = null;
@@ -738,9 +741,6 @@ export async function verifyMariadb025Hardening(
         }
         strictConn.release();
       }
-
-      const recon = await verifyWalletLedgerInvariants(u1);
-      assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
 
       report.testE_mariadbBehavior = {
         status: 'PASSED',
