@@ -61,3 +61,99 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+  mariadb-11-4-13-verification:
+    name: Live MariaDB 11.4.13 V1–V25 verification (disposable CI only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      mariadb:
+        image: mariadb:11.4.13
+        env:
+          MARIADB_ROOT_PASSWORD: ci_root_only_password
+          MARIADB_ROOT_HOST: "%"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.20.2'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Create isolated disposable verifier account
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_only_password
+        run: |
+          node <<'NODE'
+          const mysql = require('mysql2/promise');
+          (async () => {
+            const conn = await mysql.createConnection({
+              host: '127.0.0.1',
+              port: 3306,
+              user: 'root',
+              password: process.env.MYSQL_ROOT_PASSWORD,
+            });
+            try {
+              await conn.query("CREATE USER 'aurum_test_runner'@'%' IDENTIFIED BY 'ci_disposable_test_password'");
+              await conn.query("GRANT ALL PRIVILEGES ON *.* TO 'aurum_test_runner'@'%' WITH GRANT OPTION");
+              await conn.query('FLUSH PRIVILEGES');
+            } finally {
+              await conn.end();
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE
+
+      - name: Verify exact MariaDB 11.4.13 V1–V25 migrations, preservation, recovery and cleanup
+        env:
+          AURUM_ENV: test
+          NODE_ENV: test
+          AURUM_MARIADB_TEST_HOST: 127.0.0.1
+          AURUM_MARIADB_TEST_PORT: '3306'
+          AURUM_MARIADB_TEST_USER: aurum_test_runner
+          AURUM_MARIADB_TEST_PASSWORD: ci_disposable_test_password
+        run: npm run verify:mariadb025
+
+      - name: Ensure no disposable verifier databases remain
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_only_password
+        run: |
+          node <<'NODE'
+          const mysql = require('mysql2/promise');
+          (async () => {
+            const conn = await mysql.createConnection({
+              host: '127.0.0.1',
+              port: 3306,
+              user: 'root',
+              password: process.env.MYSQL_ROOT_PASSWORD,
+            });
+            try {
+              const [rows] = await conn.query("SHOW DATABASES LIKE 'aurum_p3_%'");
+              if (rows.length) {
+                console.error('Disposable verifier databases remain:', rows);
+                process.exitCode = 1;
+              } else {
+                console.log('Verified: no aurum_p3_* verifier databases remain.');
+              }
+            } finally {
+              await conn.end();
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE
