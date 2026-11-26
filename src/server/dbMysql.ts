@@ -958,9 +958,12 @@ export class MysqlDatabase {
           checksum VARCHAR(64)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `;
-      await conn.query(createSchemaMigrationsSql);
-      onDdlExecuted?.(createSchemaMigrationsSql, { phase: 'schema_migrations_bootstrap' });
-      await conn.query('ALTER TABLE schema_migrations MODIFY COLUMN version VARCHAR(100) NOT NULL');
+      if (!precheck.schemaMigrationsTableExists) {
+        await conn.query(createSchemaMigrationsSql);
+        onDdlExecuted?.(createSchemaMigrationsSql, { phase: 'schema_migrations_bootstrap' });
+      } else if (precheck.pendingVersions.length > 0) {
+        await conn.query('ALTER TABLE schema_migrations MODIFY COLUMN version VARCHAR(100) NOT NULL');
+      }
       const createSchemaMigrationRunsSql = `
         CREATE TABLE IF NOT EXISTS schema_migration_runs (
           version VARCHAR(100) PRIMARY KEY,
@@ -976,8 +979,10 @@ export class MysqlDatabase {
           completed_at TIMESTAMP NULL DEFAULT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `;
-      await conn.query(createSchemaMigrationRunsSql);
-      onDdlExecuted?.(createSchemaMigrationRunsSql, { phase: 'schema_migration_runs_bootstrap' });
+      if (!precheck.schemaMigrationRunsTableExists) {
+        await conn.query(createSchemaMigrationRunsSql);
+        onDdlExecuted?.(createSchemaMigrationRunsSql, { phase: 'schema_migration_runs_bootstrap' });
+      }
 
       let totalStatements = 0;
       const newlyApplied: string[] = [];

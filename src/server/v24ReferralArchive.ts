@@ -228,9 +228,11 @@ export function computeV24ArchiveRecordsDigest(
   archivedCampaigns: V24ArchivedRecordRow[],
   archivedReferrals: V24ArchivedRecordRow[]
 ): string {
+  const compareCodeUnits = (left: string, right: string): number =>
+    left < right ? -1 : left > right ? 1 : 0;
   const combined = [...archivedCampaigns, ...archivedReferrals].sort((a, b) => {
-    const tblCmp = a.source_table.localeCompare(b.source_table);
-    return tblCmp !== 0 ? tblCmp : a.source_id.localeCompare(b.source_id);
+    const tblCmp = compareCodeUnits(a.source_table, b.source_table);
+    return tblCmp !== 0 ? tblCmp : compareCodeUnits(a.source_id, b.source_id);
   });
 
   const payload = combined
@@ -391,7 +393,7 @@ function isLegacyOrPreV24UnarchivedRow(
   if (!opts.hasCompleteMarker || opts.hasIncompleteMarker) {
     return true;
   }
-  if (table === 'referral_campaigns' && opts.archivedTableRowCount === 0) {
+  if (opts.archivedTableRowCount === 0) {
     return true;
   }
   const id = String(src.id || '');
