@@ -1069,7 +1069,7 @@ export async function recoverAndCertifyV24Archive(
               CAST(bonus_amount_rwf AS CHAR) AS bonus_amount_rwf,
               CAST(min_qualifying_task_reward_rwf AS CHAR) AS min_qualifying_task_reward_rwf
        FROM ${V24_ARCHIVE_TABLE}
-       WHERE source_table IN ('referral_campaigns', 'referrals')
+       WHERE source_table COLLATE utf8mb4_unicode_ci IN ('referral_campaigns' COLLATE utf8mb4_unicode_ci, 'referrals' COLLATE utf8mb4_unicode_ci)
        ORDER BY source_table ASC, source_id ASC`
     )
   ) as V24ArchivedRecordRow[];
