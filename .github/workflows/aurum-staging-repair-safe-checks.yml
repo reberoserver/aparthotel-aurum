@@ -50,7 +50,7 @@ jobs:
       - name: Release gate tests
         run: npm run test:release-gate
 
-      - name: Staging compatibility tests (ephemeral CI database only)
+      - name: Staging compatibility tests (SQLite + mocks; not MariaDB)
         run: npm run test:staging-compat
 
       - name: Wallet security audit tests

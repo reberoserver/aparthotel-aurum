@@ -3,6 +3,10 @@
 All notable changes to the AURUM Platform are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) synchronized across `package.json`, `src/version.ts`, `release-metadata.json`, `RELEASE_MANIFEST.md`, and the release ZIP archives.
 
+## [1.3.6] - 2026-11-25
+### Changed
+- AURUM v1.3.6: Wallet security hardening — Migration 025 central idempotency and payout-reversal proof, manual administrator reversal verification, strict legacy missing-hash compatibility without silent backfill, fail-closed production/staging MariaDB policy, safe host allowlist, and synchronized release metadata.
+
 ## [1.3.6] - 2026-11-24
 ### Changed
 - AURUM v1.3.6: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V3, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.
