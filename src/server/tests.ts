@@ -6311,7 +6311,7 @@ export async function runAutomatedTestSuite(): Promise<{
               err.errno = 1005;
               throw err;
             }
-            if (/^(SHOW|SELECT|DESCRIBE|DESC|EXPLAIN|PRAGMA)\\b/i.test(trimmed)) {
+            if (/^(SHOW|SELECT|DESCRIBE|DESC|EXPLAIN|PRAGMA)\b/i.test(trimmed)) {
               return [[], []];
             }
             ddlStatementsExecuted.push(trimmed);
