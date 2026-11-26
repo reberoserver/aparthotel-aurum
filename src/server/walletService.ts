@@ -5279,8 +5279,8 @@ export function createWalletRouter(deps: {
         ),
         db.queryOne<any>(
           `SELECT
-             COALESCE(SUM(CASE WHEN status = 'CREDITED' THEN commission_amount ELSE 0 END), 0) AS credited_amount,
-             COALESCE(SUM(CASE WHEN status = 'REVERSED' THEN commission_amount ELSE 0 END), 0) AS reversed_amount
+             COALESCE(SUM(CASE WHEN rpc.status = 'CREDITED' THEN rpc.commission_amount ELSE 0 END), 0) AS credited_amount,
+             COALESCE(SUM(CASE WHEN rpc.status = 'REVERSED' THEN rpc.commission_amount ELSE 0 END), 0) AS reversed_amount
            FROM referral_purchase_commissions rpc
            JOIN users referrer ON rpc.referrer_user_id = referrer.id
            JOIN users referred ON rpc.referred_user_id = referred.id
