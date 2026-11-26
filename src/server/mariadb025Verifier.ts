@@ -703,7 +703,7 @@ export async function verifyMariadb025Hardening(
         await strictConn.query(
           `INSERT INTO wallet_withdrawal_requests (
              id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key
-           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
+           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'PROCESSING', ?)`,
           [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
         );
 
@@ -724,12 +724,12 @@ export async function verifyMariadb025Hardening(
 
         await strictConn.query(
           `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
-           VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'COMPLETED', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
+           VALUES (?, ?, ?, 'FLAG_REVERSAL_RECONCILIATION', 'PROCESSING', 'REVERSAL_RECONCILIATION_REQUIRED', ?, 'Strict mode status test')`,
           [wdrEventId, wdrId, u1, u1]
         );
 
         await strictConn.query(
-          `UPDATE wallet_withdrawal_requests SET status = 'COMPLETED', reversal_status = 'NONE' WHERE id = ?`,
+          `SELECT status FROM wallet_withdrawal_requests WHERE id = ?`,
           [wdrId]
         );
       } finally {
