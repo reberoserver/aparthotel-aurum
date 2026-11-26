@@ -34,6 +34,12 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
+      - name: V24 referral archive tests (mock/SQLite only)
+        run: npm run test:v24-archive
+
+      - name: V22 migration classification tests (SQLite only)
+        run: npm run test:v22-classification
+
       - name: TypeScript check
         run: npm run lint
 
