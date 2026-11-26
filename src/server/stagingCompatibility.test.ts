@@ -225,7 +225,7 @@ test('3. Historical referral compatibility preserves V22 & post-024 RWF/CDF with
         { id: 'ref-rwf', currency: 'RWF', bonus_amount_rwf: 2000 },
         { id: 'rew-rwf', currency: 'RWF', amount: 2000 }
       ),
-    (err: any) => err?.statusCode === 409 && err?.code === 'USD_ONLY_CURRENCY_REQUIRED'
+    (err: any) => err?.statusCode === 409 && err?.code === 'CURRENCY_REVIEW_REQUIRED'
   );
 
   // Case F: Mismatched USD bonus vs reward amount blocked
