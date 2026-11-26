@@ -31,10 +31,10 @@ SELECT (
   WHERE EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive m
-    WHERE m.source_table = '__ARCHIVE_STATE__'
-      AND m.source_id = 'V24_ARCHIVE_COMPLETE'
-      AND m.currency = 'CERTIFIED'
-      AND m.currency_review_status = 'VERIFIED'
+    WHERE m.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND m.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_COMPLETE' COLLATE utf8mb4_unicode_ci
+      AND m.currency COLLATE utf8mb4_unicode_ci = 'CERTIFIED' COLLATE utf8mb4_unicode_ci
+      AND m.currency_review_status COLLATE utf8mb4_unicode_ci = 'VERIFIED' COLLATE utf8mb4_unicode_ci
       AND m.currency_review_notes IS NOT NULL
       AND JSON_VALID(m.currency_review_notes) = 1
       AND CAST(JSON_VALUE(m.currency_review_notes, '$.version') AS UNSIGNED) = 2
@@ -55,8 +55,8 @@ SELECT (
   AND NOT EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive inc
-    WHERE inc.source_table = '__ARCHIVE_STATE__'
-      AND inc.source_id = 'V24_ARCHIVE_INCOMPLETE'
+    WHERE inc.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND inc.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_INCOMPLETE' COLLATE utf8mb4_unicode_ci
   )
   AND NOT EXISTS (
     SELECT 1
@@ -64,8 +64,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referral_campaigns'
-        AND a.source_id = CAST(rc.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referral_campaigns' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(rc.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
   AND NOT EXISTS (
@@ -74,8 +74,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referrals'
-        AND a.source_id = CAST(r.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referrals' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(r.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
   UNION ALL
@@ -84,10 +84,10 @@ SELECT (
   WHERE NOT EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive m
-    WHERE m.source_table = '__ARCHIVE_STATE__'
-      AND m.source_id = 'V24_ARCHIVE_COMPLETE'
-      AND m.currency = 'CERTIFIED'
-      AND m.currency_review_status = 'VERIFIED'
+    WHERE m.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND m.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_COMPLETE' COLLATE utf8mb4_unicode_ci
+      AND m.currency COLLATE utf8mb4_unicode_ci = 'CERTIFIED' COLLATE utf8mb4_unicode_ci
+      AND m.currency_review_status COLLATE utf8mb4_unicode_ci = 'VERIFIED' COLLATE utf8mb4_unicode_ci
       AND m.currency_review_notes IS NOT NULL
       AND JSON_VALID(m.currency_review_notes) = 1
       AND CAST(JSON_VALUE(m.currency_review_notes, '$.version') AS UNSIGNED) = 2
@@ -108,8 +108,8 @@ SELECT (
   OR EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive inc
-    WHERE inc.source_table = '__ARCHIVE_STATE__'
-      AND inc.source_id = 'V24_ARCHIVE_INCOMPLETE'
+    WHERE inc.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND inc.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_INCOMPLETE' COLLATE utf8mb4_unicode_ci
   )
   OR EXISTS (
     SELECT 1
@@ -117,8 +117,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referral_campaigns'
-        AND a.source_id = CAST(rc.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referral_campaigns' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(rc.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
   OR EXISTS (
@@ -127,8 +127,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referrals'
-        AND a.source_id = CAST(r.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referrals' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(r.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
   UNION ALL
@@ -137,10 +137,10 @@ SELECT (
   WHERE NOT EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive m
-    WHERE m.source_table = '__ARCHIVE_STATE__'
-      AND m.source_id = 'V24_ARCHIVE_COMPLETE'
-      AND m.currency = 'CERTIFIED'
-      AND m.currency_review_status = 'VERIFIED'
+    WHERE m.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND m.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_COMPLETE' COLLATE utf8mb4_unicode_ci
+      AND m.currency COLLATE utf8mb4_unicode_ci = 'CERTIFIED' COLLATE utf8mb4_unicode_ci
+      AND m.currency_review_status COLLATE utf8mb4_unicode_ci = 'VERIFIED' COLLATE utf8mb4_unicode_ci
       AND m.currency_review_notes IS NOT NULL
       AND JSON_VALID(m.currency_review_notes) = 1
       AND CAST(JSON_VALUE(m.currency_review_notes, '$.version') AS UNSIGNED) = 2
@@ -161,8 +161,8 @@ SELECT (
   OR EXISTS (
     SELECT 1
     FROM referral_legacy_history_archive inc
-    WHERE inc.source_table = '__ARCHIVE_STATE__'
-      AND inc.source_id = 'V24_ARCHIVE_INCOMPLETE'
+    WHERE inc.source_table COLLATE utf8mb4_unicode_ci = '__ARCHIVE_STATE__' COLLATE utf8mb4_unicode_ci
+      AND inc.source_id COLLATE utf8mb4_unicode_ci = 'V24_ARCHIVE_INCOMPLETE' COLLATE utf8mb4_unicode_ci
   )
   OR EXISTS (
     SELECT 1
@@ -170,8 +170,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referral_campaigns'
-        AND a.source_id = CAST(rc.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referral_campaigns' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(rc.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
   OR EXISTS (
@@ -180,8 +180,8 @@ SELECT (
     WHERE NOT EXISTS (
       SELECT 1
       FROM referral_legacy_history_archive a
-      WHERE a.source_table = 'referrals'
-        AND a.source_id = CAST(r.id AS CHAR)
+      WHERE a.source_table COLLATE utf8mb4_unicode_ci = 'referrals' COLLATE utf8mb4_unicode_ci
+        AND a.source_id COLLATE utf8mb4_unicode_ci = CAST(r.id AS CHAR) COLLATE utf8mb4_unicode_ci
     )
   )
 ) AS v24_archive_preflight_guard;
