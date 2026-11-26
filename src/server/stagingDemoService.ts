@@ -340,7 +340,8 @@ export async function loadStagingFixturesReport(
   // are intentionally omitted because this count measures all otherwise eligible
   // demo rows that would enter the public feed.
   const nowSql = toSqlDateTime();
-  const leakedDemoTaskRow = hasTasksTable && hasTaskIsDemo && hasTaskCurrency &&
+  const liveFeedInspectionAvailable = String(process.env.DATABASE_DRIVER ?? '').trim().toLowerCase() === 'mysql';
+  const leakedDemoTaskRow = liveFeedInspectionAvailable && hasTasksTable && hasTaskIsDemo && hasTaskCurrency &&
       taskCols.has('funding_source_type') && taskCols.has('client_id') &&
       taskCols.has('approval_status') && taskCols.has('funding_status') &&
       taskCols.has('submission_deadline') && taskCols.has('expires_at') &&

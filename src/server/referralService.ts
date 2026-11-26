@@ -505,6 +505,16 @@ export function assertReferralUsdDecisionAllowed(referral: any, reward: any): vo
     reward_amount: reward?.amount,
   });
 
+  const refCurrency = String(referral?.currency || '').trim().toUpperCase();
+  if (refCurrency && refCurrency !== 'USD' && !['UNKNOWN', 'REQUIRES_REVIEW'].includes(refCurrency)) {
+    throw Object.assign(
+      new Error(
+        `Referral '${referral?.id || 'unknown'}' is denominated in historical/non-USD currency '${refCurrency}' and is preserved read-only.`
+      ),
+      { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
+    );
+  }
+
   if (
     ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW', 'LEGACY_READ_ONLY'].includes(
       String(normalized.currency_review_status || '').toUpperCase()
@@ -515,16 +525,6 @@ export function assertReferralUsdDecisionAllowed(referral: any, reward: any): vo
         `Referral '${referral?.id || 'unknown'}' is flagged '${normalized.currency_review_status}' and must undergo manual currency review before USD approval or payout.`
       ),
       { statusCode: 409, code: 'CURRENCY_REVIEW_REQUIRED' }
-    );
-  }
-
-  const refCurrency = String(referral?.currency || '').trim().toUpperCase();
-  if (refCurrency !== 'USD') {
-    throw Object.assign(
-      new Error(
-        `Referral '${referral?.id || 'unknown'}' is denominated in historical/non-USD currency '${refCurrency || 'UNSET'}' and is preserved read-only.`
-      ),
-      { statusCode: 409, code: 'USD_ONLY_CURRENCY_REQUIRED' }
     );
   }
 

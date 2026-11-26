@@ -256,6 +256,7 @@ export function assertReadOnlySql(sql: string): void {
     const token = statement[index];
     if (token.kind !== 'word') continue;
     if (token.value === 'REPLACE' && statement[index + 1]?.value === '(') continue;
+    if (token.value === 'UPDATE' && statement[index - 1]?.value === 'FOR') continue;
     if (forbidden.has(token.value)) {
       // SHOW CREATE is a metadata read, not a CREATE statement.
       if (first === 'SHOW' && token.value === 'CREATE') continue;

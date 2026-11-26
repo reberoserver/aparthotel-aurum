@@ -5207,8 +5207,8 @@ export function createWalletRouter(deps: {
            WHERE COALESCE(u.is_demo, 0) = 0 AND COALESCE(d.currency, 'USD') = 'USD'`
         ),
         db.queryOne<any>(
-          `SELECT COALESCE(SUM(CASE WHEN status = 'SUCCESSFUL' THEN amount ELSE 0 END), 0) AS successful_amount,
-                  SUM(CASE WHEN status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
+          `SELECT COALESCE(SUM(CASE WHEN cd.status = 'SUCCESSFUL' THEN cd.amount ELSE 0 END), 0) AS successful_amount,
+                  SUM(CASE WHEN cd.status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
            FROM client_deposits cd
            JOIN external_clients ec ON cd.client_id = ec.id
            JOIN users client_user ON ec.user_id = client_user.id

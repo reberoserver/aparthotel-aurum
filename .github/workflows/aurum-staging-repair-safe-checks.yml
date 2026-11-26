@@ -53,5 +53,11 @@ jobs:
       - name: Staging compatibility tests (ephemeral CI database only)
         run: npm run test:staging-compat
 
+      - name: Wallet security audit tests
+        run: npm run test:wallet-audit
+
+      - name: Full application test suite
+        run: npm test
+
       - name: Production build
         run: npm run build
