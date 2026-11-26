@@ -385,13 +385,6 @@ export async function loadStagingFixturesReport(
     : null;
 
   const sessionCols = columns.get('login_sessions') || new Set<string>();
-  const hasDemoUserStatus = hasUsersTable && usersCols.has('is_demo') && usersCols.has('status');
-  const activeDemoUsersRow = hasDemoUserStatus
-    ? await executor.queryOne<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM users
-         WHERE COALESCE(is_demo, 0) = 1 AND UPPER(COALESCE(status, '')) = 'ACTIVE'`
-      )
-    : null;
   const activeDemoSessionsRow = hasUsersTable && usersCols.has('is_demo') &&
       sessionCols.has('user_id') && sessionCols.has('is_revoked')
     ? await executor.queryOne<{ cnt: number }>(
@@ -409,7 +402,9 @@ export async function loadStagingFixturesReport(
            AND UPPER(COALESCE(ec.account_status, '')) = 'ACTIVE'`
       )
     : null;
-  const demoAccountChecks = [activeDemoUsersRow, activeDemoSessionsRow, activeDemoClientAccountsRow];
+  // Active demo identities are expected in staging; the financial guard is evidenced by
+  // the absence of active demo sessions/client accounts and demo financial records.
+  const demoAccountChecks = [activeDemoSessionsRow, activeDemoClientAccountsRow];
   const demoAccountsBlockedFromFinancialOps: boolean | null = demoAccountChecks.every((row) => row !== null)
     ? demoAccountChecks.every((row) => Number(row?.cnt || 0) === 0)
     : null;
