@@ -22,6 +22,25 @@ import {
   validateRuntimeConfig,
   type ValidatedRuntimeConfig,
 } from './runtimeConfig.ts';
+import {
+  inspectV24ArchiveState,
+  recoverAndCertifyV24Archive,
+  V24ArchiveError,
+  V24_MIGRATION_VERSION,
+  type V24ArchiveClassification,
+  type V24ArchiveConflict,
+  type V24ArchiveInspectionReport,
+  type V24ArchiveRecoveryResult,
+} from './v24ReferralArchive.ts';
+
+export {
+  V24ArchiveError,
+  V24_MIGRATION_VERSION,
+  type V24ArchiveClassification,
+  type V24ArchiveConflict,
+  type V24ArchiveInspectionReport,
+  type V24ArchiveRecoveryResult,
+};
 
 export interface MysqlConfig {
   host: string;
@@ -87,6 +106,7 @@ export interface MigrationVerificationResult {
   isUpToDate: boolean;
   canSafelyMigrate: boolean;
   latestTargetVersion: string;
+  v24ArchiveStatus?: V24ArchiveInspectionReport;
 }
 
 export interface MigrationRunResult {
@@ -671,9 +691,17 @@ export class MysqlDatabase {
         }
       }
 
+      const v24ArchiveStatus = await inspectV24ArchiveState(conn);
+      const v24Blocking =
+        v24ArchiveStatus.classification === 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED' ||
+        v24ArchiveStatus.classification === 'V24_APPLIED_ARCHIVE_UNCERTIFIED';
+
       const appliedCount = items.filter((item) => item.applied).length;
       const canSafelyMigrate =
-        checksumMismatches.length === 0 && missingFiles.length === 0 && partialMigrations.length === 0;
+        checksumMismatches.length === 0 &&
+        missingFiles.length === 0 &&
+        partialMigrations.length === 0 &&
+        !v24Blocking;
       const isUpToDate = canSafelyMigrate && pendingVersions.length === 0 && schemaMigrationsTableExists;
       const latestTargetVersion = migrationPlan[migrationPlan.length - 1].version;
 
@@ -690,6 +718,7 @@ export class MysqlDatabase {
         isUpToDate,
         canSafelyMigrate,
         latestTargetVersion,
+        v24ArchiveStatus,
       };
     } finally {
       conn.release();
@@ -697,69 +726,59 @@ export class MysqlDatabase {
   }
 
   /**
+   * Read-only V24 historical referral archive assessment (5-state classifier).
+   */
+  public async inspectV24ArchiveState(): Promise<V24ArchiveInspectionReport> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const conn = await this.pool.getConnection();
+    try {
+      return await inspectV24ArchiveState(conn);
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Execute safe, idempotent, conflict-aware archival & certification of V22 referral evidence
+   * immediately before V24 removes legacy columns.
+   */
+  public async prepareV24ReferralArchive(
+    conn: PoolConnection,
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
+  ): Promise<V24ArchiveRecoveryResult> {
+    return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+  }
+
+  /**
+   * Public recovery entry point to inspect/recover missing archive rows (when intact legacy columns
+   * remain) and certify V24 archive completeness without executing V24 destructive DDL.
+   */
+  public async recoverV24ReferralArchive(
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
+  ): Promise<V24ArchiveRecoveryResult> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const conn = await this.pool.getConnection();
+    try {
+      return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
    * Preserve V22 referral review evidence immediately before V24 removes its legacy columns.
-   * Already-applied V24 databases require a verified pre-V24 backup/export; this cannot reconstruct lost values.
+   * Already-applied or partially-dropped uncertified V24 databases require a verified pre-V24 backup;
+   * this never overwrites conflicting archive records or fabricates missing historical values.
    */
   private async archiveLegacyReferralEvidenceBeforeV24(
     conn: PoolConnection,
     onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void
-  ): Promise<void> {
-    const createSql = `CREATE TABLE IF NOT EXISTS referral_legacy_history_archive (
-      source_table VARCHAR(40) NOT NULL,
-      source_id VARCHAR(128) NOT NULL,
-      currency VARCHAR(16) NULL,
-      currency_review_status VARCHAR(64) NULL,
-      currency_review_notes TEXT NULL,
-      bonus_amount_rwf BIGINT NULL,
-      min_qualifying_task_reward_rwf BIGINT NULL,
-      archived_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (source_table, source_id),
-      INDEX idx_referral_legacy_archive_currency (currency),
-      INDEX idx_referral_legacy_archive_review (currency_review_status)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
-    await conn.query(createSql);
-    onDdlExecuted?.(createSql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
-
-    const [columnRows] = await conn.query(`SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name
-      FROM INFORMATION_SCHEMA.COLUMNS
-      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('referral_campaigns', 'referrals')`);
-    const columns = new Map<string, Set<string>>();
-    for (const row of (Array.isArray(columnRows) ? columnRows : []) as any[]) {
-      const table = String(row.table_name || row.TABLE_NAME || '').toLowerCase();
-      if (!columns.has(table)) columns.set(table, new Set<string>());
-      columns.get(table)!.add(String(row.column_name || row.COLUMN_NAME || '').toLowerCase());
-    }
-
-    const archiveTable = async (table: 'referral_campaigns' | 'referrals') => {
-      const available = columns.get(table);
-      const required = table === 'referral_campaigns'
-        ? ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf']
-        : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf'];
-      const missing = required.filter((column) => !available?.has(column));
-      if (missing.length > 0) {
-        throw new Error(`[AURUM-REFERRAL-ARCHIVE] Cannot certify V24 history archive for ${table}; missing source column(s): ${missing.join(', ')}. Restore/verify a pre-V24 backup before proceeding.`);
-      }
-      const pick = (name: string, sqlType: string) => available?.has(name) ? '`' + name + '`' : 'CAST(NULL AS ' + sqlType + ')';
-      const sql = 'INSERT IGNORE INTO referral_legacy_history_archive (' +
-        'source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf) ' +
-        'SELECT ' +
-        "'" + table + "', CAST(id AS CHAR), " +
-        pick('currency', 'CHAR(16)') + ', ' +
-        pick('currency_review_status', 'CHAR(64)') + ', ' +
-        pick('currency_review_notes', 'CHAR(1)') + ', ' +
-        pick('bonus_amount_rwf', 'SIGNED') + ', ' +
-        (table === 'referral_campaigns' ? pick('min_qualifying_task_reward_rwf', 'SIGNED') : 'CAST(NULL AS SIGNED)') +
-        ' FROM `' + table + '`';
-      await conn.query(sql);
-      onDdlExecuted?.(sql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
-    };
-    await archiveTable('referral_campaigns');
-    await archiveTable('referrals');
-    const completionSql = `INSERT IGNORE INTO referral_legacy_history_archive
-      (source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf)
-      VALUES ('__ARCHIVE_STATE__', 'V24_ARCHIVE_COMPLETE', NULL, NULL, NULL, NULL, NULL)`;
-    await conn.query(completionSql);
-    onDdlExecuted?.(completionSql, { phase: 'migration_preflight_archive', version: '2026.11.24_v24_clean_usd_referral_schema', order: 24 });
+  ): Promise<V24ArchiveRecoveryResult> {
+    return await recoverAndCertifyV24Archive(conn, onDdlExecuted);
   }
   /**
    * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
@@ -842,6 +861,24 @@ export class MysqlDatabase {
         alreadyApplied: precheck.pendingVersions.length === 0,
         verification: precheck,
       };
+    }
+
+    if (precheck.v24ArchiveStatus?.classification === 'V24_APPLIED_ARCHIVE_UNCERTIFIED') {
+      throw new V24ArchiveError(
+        'V24_ARCHIVE_CERTIFICATION_FAILED',
+        `[AURUM-REFERRAL-ARCHIVE] Migration ${V24_MIGRATION_VERSION} is marked applied in schema_migrations, but its historical referral archive cannot be certified: ${precheck.v24ArchiveStatus.reasons.join(' ')} Restore/verify a pre-V24 backup before continuing.`,
+        precheck.v24ArchiveStatus
+      );
+    }
+
+    if (precheck.v24ArchiveStatus?.classification === 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED') {
+      throw new V24ArchiveError(
+        precheck.v24ArchiveStatus.conflicts.length > 0
+          ? 'V24_ARCHIVE_CONFLICT'
+          : 'V24_ARCHIVE_BACKUP_REQUIRED',
+        `[AURUM-REFERRAL-ARCHIVE] Halting before schema DDL: V24 historical referral archive cannot be certified without backup restoration or conflict resolution. ${precheck.v24ArchiveStatus.reasons.join(' ')}`,
+        precheck.v24ArchiveStatus
+      );
     }
 
     const conn = await this.pool.getConnection();

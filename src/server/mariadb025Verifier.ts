@@ -110,6 +110,11 @@ async function applyMigrationsUpToOrder(
     }
 
     for (const step of plan) {
+      if (step.order === 24) {
+        await runner.prepareV24ReferralArchive(conn, (sql, ctx) => {
+          ownershipTracker?.recordExecutedDdl(sql, `pre25_v24_${ctx.phase}`);
+        });
+      }
       const fullPath = path.resolve(process.cwd(), ...step.relativeParts);
       const rawSql = fs.readFileSync(fullPath, 'utf8');
       const sha = crypto.createHash('sha256').update(rawSql, 'utf8').digest('hex').toLowerCase();

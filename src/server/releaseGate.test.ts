@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -31,6 +32,7 @@ import {
   type SqlQueryable,
 } from '../../scripts/verifyMariadb025Hardening.ts';
 import { MysqlDatabase } from './dbMysql.ts';
+import { V24ArchiveError } from './v24ReferralArchive.ts';
 
 function makePassingTapOutput(auditIds: readonly string[] = REQUIRED_WALLET_AUDIT_IDS): string {
   const lines = [
@@ -1786,6 +1788,15 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
     const migrationRuns = new Map<string, { status: string; lastIdx: number; total: number; err: string | null }>();
     let hasMigrationsTbl = false;
     let hasRunsTbl = false;
+    let hasCampTbl = false;
+    let hasRefTbl = false;
+    let hasArchiveTbl = false;
+    let archiveCurrencyLen = 32;
+    const campCols = new Set<string>();
+    const refCols = new Set<string>();
+    const campRows: any[] = [];
+    const refRows: any[] = [];
+    const archiveRows: any[] = [];
     let interruptedOnce = false;
 
     const handleSql = async (sql: string, params: any[] = []): Promise<[any, any]> => {
@@ -1796,12 +1807,156 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
       if (/^SHOW TABLES LIKE 'schema_migration_runs'/i.test(trimmed)) {
         return [hasRunsTbl ? [{ Table: 'schema_migration_runs' }] : [], []];
       }
+      if (/^SHOW TABLES LIKE 'referral_campaigns'/i.test(trimmed)) {
+        return [hasCampTbl ? [{ Table: 'referral_campaigns' }] : [], []];
+      }
+      if (/^SHOW TABLES LIKE 'referrals'/i.test(trimmed)) {
+        return [hasRefTbl ? [{ Table: 'referrals' }] : [], []];
+      }
+      if (/^SHOW TABLES LIKE 'referral_legacy_history_archive'/i.test(trimmed)) {
+        return [hasArchiveTbl ? [{ Table: 'referral_legacy_history_archive' }] : [], []];
+      }
+      if (/INFORMATION_SCHEMA\.COLUMNS/i.test(trimmed)) {
+        const table = String(params[0] || '').toLowerCase();
+        if (table === 'referral_campaigns' && hasCampTbl) {
+          return [[...campCols].map((col) => ({ column_name: col, char_max_len: col === 'currency' ? 32 : null })), []];
+        }
+        if (table === 'referrals' && hasRefTbl) {
+          return [[...refCols].map((col) => ({ column_name: col, char_max_len: col === 'currency' ? 32 : null })), []];
+        }
+        if (table === 'referral_legacy_history_archive' && hasArchiveTbl) {
+          return [
+            ['source_table', 'source_id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf', 'archived_at'].map((col) => ({
+              column_name: col,
+              char_max_len: col === 'currency' ? archiveCurrencyLen : null,
+            })),
+            [],
+          ];
+        }
+        return [[], []];
+      }
       if (/^CREATE TABLE IF NOT EXISTS schema_migrations\b/i.test(trimmed)) {
         hasMigrationsTbl = true;
         return [[], []];
       }
       if (/^CREATE TABLE IF NOT EXISTS schema_migration_runs\b/i.test(trimmed)) {
         hasRunsTbl = true;
+        return [[], []];
+      }
+      if (/^CREATE TABLE IF NOT EXISTS referral_campaigns\b/i.test(trimmed)) {
+        hasCampTbl = true;
+        for (const c of ['id', 'code', 'name', 'is_active', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf', 'created_at']) {
+          campCols.add(c);
+        }
+        return [[], []];
+      }
+      if (/^CREATE TABLE IF NOT EXISTS referrals\b/i.test(trimmed)) {
+        hasRefTbl = true;
+        for (const c of ['id', 'campaign_id', 'referrer_user_id', 'referred_user_id', 'status', 'bonus_amount_rwf', 'created_at']) {
+          refCols.add(c);
+        }
+        return [[], []];
+      }
+      if (/^CREATE TABLE IF NOT EXISTS referral_legacy_history_archive\b/i.test(trimmed)) {
+        hasArchiveTbl = true;
+        archiveCurrencyLen = /currency VARCHAR\(16\)/i.test(trimmed) ? 16 : 32;
+        return [[], []];
+      }
+      if (/^ALTER TABLE referral_legacy_history_archive MODIFY COLUMN currency VARCHAR\(32\)/i.test(trimmed)) {
+        archiveCurrencyLen = 32;
+        return [[], []];
+      }
+      if (/^ALTER TABLE referral_campaigns\b/i.test(trimmed)) {
+        if (/ADD COLUMN IF NOT EXISTS currency\b/i.test(trimmed)) {
+          for (const c of ['currency', 'bonus_amount_usd_cents', 'min_qualifying_task_reward_usd_cents', 'currency_review_status', 'currency_review_notes']) {
+            campCols.add(c);
+          }
+        }
+        for (const m of trimmed.matchAll(/DROP COLUMN IF EXISTS\s+([a-z0-9_]+)/gi)) {
+          campCols.delete(m[1].toLowerCase());
+        }
+        return [[], []];
+      }
+      if (/^ALTER TABLE referrals\b/i.test(trimmed)) {
+        if (/ADD COLUMN IF NOT EXISTS currency\b/i.test(trimmed)) {
+          for (const c of ['currency', 'bonus_amount_usd_cents', 'currency_review_status', 'currency_review_notes']) {
+            refCols.add(c);
+          }
+        }
+        for (const m of trimmed.matchAll(/DROP COLUMN IF EXISTS\s+([a-z0-9_]+)/gi)) {
+          refCols.delete(m[1].toLowerCase());
+        }
+        return [[], []];
+      }
+      if (/v24_archive_preflight_guard/i.test(trimmed)) {
+        if (!hasArchiveTbl) {
+          const err: any = new Error("Table 'referral_legacy_history_archive' doesn't exist");
+          err.code = 'ER_NO_SUCH_TABLE';
+          err.errno = 1146;
+          throw err;
+        }
+        const hasComplete = archiveRows.some((r) => r.source_table === '__ARCHIVE_STATE__' && r.source_id === 'V24_ARCHIVE_COMPLETE');
+        const hasIncomplete = archiveRows.some((r) => r.source_table === '__ARCHIVE_STATE__' && r.source_id === 'V24_ARCHIVE_INCOMPLETE');
+        const campOk = campRows.every((c) => archiveRows.some((a) => a.source_table === 'referral_campaigns' && a.source_id === String(c.id)));
+        const refOk = refRows.every((r) => archiveRows.some((a) => a.source_table === 'referrals' && a.source_id === String(r.id)));
+        if (!hasComplete || hasIncomplete || !campOk || !refOk) {
+          const err: any = new Error('Subquery returns more than 1 row');
+          err.code = 'ER_SUBQUERY_NO_1_ROW';
+          err.errno = 1242;
+          throw err;
+        }
+        return [[{ v24_archive_preflight_guard: 'AURUM_V24_PREFLIGHT_OK' }], []];
+      }
+      if (/FROM referral_legacy_history_archive/i.test(trimmed) && /^SELECT/i.test(trimmed)) {
+        const filtered = /WHERE source_table IN/i.test(trimmed)
+          ? archiveRows.filter((r) => r.source_table === 'referral_campaigns' || r.source_table === 'referrals')
+          : archiveRows;
+        return [filtered.map((r) => ({ ...r })), []];
+      }
+      if (/FROM\s+`?referral_campaigns`?\s+ORDER BY/i.test(trimmed) && /^SELECT/i.test(trimmed)) {
+        return [campRows.map((r) => ({ ...r })), []];
+      }
+      if (/FROM\s+`?referrals`?\s+ORDER BY/i.test(trimmed) && /^SELECT/i.test(trimmed)) {
+        return [refRows.map((r) => ({ ...r })), []];
+      }
+      if (/^INSERT INTO referral_legacy_history_archive\b/i.test(trimmed)) {
+        if (/ON DUPLICATE KEY UPDATE/i.test(trimmed)) {
+          const [source_table, source_id, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf] = params;
+          const idx = archiveRows.findIndex((r) => r.source_table === source_table && r.source_id === source_id);
+          const next = {
+            source_table,
+            source_id,
+            currency: 'CERTIFIED',
+            currency_review_status: 'VERIFIED',
+            currency_review_notes,
+            bonus_amount_rwf,
+            min_qualifying_task_reward_rwf,
+            archived_at: '2026-11-25 00:00:00',
+          };
+          if (idx >= 0) archiveRows[idx] = next;
+          else archiveRows.push(next);
+          return [[], []];
+        }
+        const [source_table, source_id, currency, currency_review_status, currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf] = params;
+        archiveRows.push({
+          source_table,
+          source_id,
+          currency,
+          currency_review_status,
+          currency_review_notes,
+          bonus_amount_rwf,
+          min_qualifying_task_reward_rwf,
+          archived_at: '2026-11-25 00:00:00',
+        });
+        return [[], []];
+      }
+      if (/^DELETE FROM referral_legacy_history_archive WHERE source_table = \? AND source_id = \?/i.test(trimmed)) {
+        const [tbl, sid] = params;
+        for (let idx = archiveRows.length - 1; idx >= 0; idx--) {
+          if (archiveRows[idx].source_table === tbl && archiveRows[idx].source_id === sid) {
+            archiveRows.splice(idx, 1);
+          }
+        }
         return [[], []];
       }
       if (/^SELECT version, name, applied_at, checksum FROM schema_migrations/i.test(trimmed)) {
@@ -1815,6 +1970,10 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
           [],
         ];
       }
+      if (/^SELECT version FROM schema_migrations WHERE version = \? LIMIT 1/i.test(trimmed)) {
+        const ver = String(params[0] || '');
+        return [appliedVersions.has(ver) ? [{ version: ver }] : [], []];
+      }
       if (/^SELECT version, checksum FROM schema_migrations WHERE version = \?/i.test(trimmed)) {
         const ver = String(params[0] || '');
         const cs = appliedVersions.get(ver);
@@ -1824,6 +1983,10 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
         const [ver, , cs] = params;
         if (!appliedVersions.has(ver)) appliedVersions.set(ver, String(cs || ''));
         return [[], []];
+      }
+      if (/^SELECT status FROM schema_migration_runs WHERE version = \? LIMIT 1/i.test(trimmed)) {
+        const cur = migrationRuns.get(String(params[0] || ''));
+        return [cur ? [{ status: cur.status }] : [], []];
       }
       if (/^SELECT version, name, status, statements_executed/i.test(trimmed)) {
         const rows = [...migrationRuns.entries()]
@@ -1896,13 +2059,13 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
         release: () => {},
       }),
     };
-    return { pool, appliedVersions };
+    return { pool, appliedVersions, campCols, refCols, campRows, refRows, archiveRows };
   }
 
   // 1. Fresh install V1-V25 tracks schema_migrations, schema_migration_runs, and V1-V25 CREATE tables
   {
     const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
-    const { pool } = createStatefulMigrationPool();
+    const { pool, campCols, refCols } = createStatefulMigrationPool();
     runner.attachPoolForTesting(pool);
     const tracker = createModeBOwnershipTracker('newsycpt_test_fresh', emptyInv);
 
@@ -1912,12 +2075,16 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
     });
     assert.equal(res.success, true);
     assert.equal(res.appliedVersions.length, 25);
+    assert.equal(res.verification.v24ArchiveStatus?.classification, 'V24_APPLIED_ARCHIVE_VERIFIED');
+    assert.equal(campCols.has('bonus_amount_rwf'), false);
+    assert.equal(refCols.has('currency_review_status'), false);
 
     const inv = tracker.toInventory();
     assert.equal(inv.ownershipComplete, true);
     assert.ok(inv.tables.includes('schema_migrations'));
     assert.ok(inv.tables.includes('schema_migration_runs'));
     assert.ok(inv.tables.includes('users'));
+    assert.ok(inv.tables.includes('referral_legacy_history_archive'));
     assert.ok(inv.tables.includes('financial_idempotency_keys'));
   }
 
@@ -1934,6 +2101,11 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
     await conn.query('CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(100) PRIMARY KEY, name VARCHAR(150) NOT NULL, checksum VARCHAR(64))');
     tracker.recordExecutedDdl('CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(100) PRIMARY KEY)', 'pre25_bootstrap');
     for (const step of plan) {
+      if (step.order === 24) {
+        await runner.prepareV24ReferralArchive(conn as any, (sql, ctx) =>
+          tracker.recordExecutedDdl(sql, `pre25_${ctx.phase}`)
+        );
+      }
       const fullPath = path.resolve(process.cwd(), ...step.relativeParts);
       const rawSql = fs.readFileSync(fullPath, 'utf8');
       const cleaned = rawSql.split(/\r?\n/).filter((l) => !l.trimStart().startsWith('--')).join('\n');
@@ -1970,7 +2142,118 @@ test('RELGATE-16: MysqlDatabase.runSchemaMigration tracks bootstrap tables and a
     assert.equal(inv.ownershipComplete, true);
     assert.ok(inv.tables.includes('schema_migrations'));
     assert.ok(inv.tables.includes('schema_migration_runs'));
+    assert.ok(inv.tables.includes('referral_legacy_history_archive'));
     assert.ok(inv.tables.includes('financial_idempotency_keys'));
+  }
+});
+
+test('RELGATE-17: V24 archival conflicts and unrecoverable partial-DDL states halt migration runner before any destructive DDL', async () => {
+  const plan = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } }).getMigrationPlan();
+  const sha = (relParts: string[]) =>
+    crypto.createHash('sha256').update(fs.readFileSync(path.resolve(process.cwd(), ...relParts), 'utf8')).digest('hex');
+
+  function makeBlockingV24Pool(mode: 'conflict' | 'dropped_without_archive') {
+    const appliedVersions = new Map<string, string>(
+      plan.filter((s) => s.order <= 23).map((s) => [s.version, sha(s.relativeParts)])
+    );
+    const executedDropStatements: string[] = [];
+    const campCols =
+      mode === 'dropped_without_archive'
+        ? ['id', 'currency', 'bonus_amount_usd_cents', 'created_at']
+        : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf', 'bonus_amount_usd_cents', 'created_at'];
+    const refCols = ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'bonus_amount_usd_cents', 'created_at'];
+    const campRows = [
+      {
+        id: 'ref_camp_default',
+        currency: 'RWF',
+        currency_review_status: 'VERIFIED',
+        currency_review_notes: 'Legacy baseline',
+        bonus_amount_rwf: 2000,
+        min_qualifying_task_reward_rwf: 1000,
+        bonus_amount_usd_cents: null,
+        created_at: '2026-04-01 00:00:00',
+      },
+    ];
+    const archiveRows =
+      mode === 'conflict'
+        ? [
+            {
+              source_table: 'referral_campaigns',
+              source_id: 'ref_camp_default',
+              currency: 'CDF',
+              currency_review_status: 'VERIFIED',
+              currency_review_notes: 'Legacy baseline',
+              bonus_amount_rwf: 2000,
+              min_qualifying_task_reward_rwf: 1000,
+              archived_at: '2026-11-24 00:00:00',
+            },
+          ]
+        : [];
+
+    const handleSql = async (sql: string, params: any[] = []): Promise<[any, any]> => {
+      const trimmed = sql.trim();
+      if (/DROP COLUMN/i.test(trimmed)) {
+        executedDropStatements.push(trimmed);
+      }
+      if (/^SHOW TABLES LIKE 'schema_migrations'/i.test(trimmed)) return [[{ Table: 'schema_migrations' }], []];
+      if (/^SHOW TABLES LIKE 'schema_migration_runs'/i.test(trimmed)) return [[], []];
+      if (/^SHOW TABLES LIKE 'referral_campaigns'/i.test(trimmed)) return [[{ Table: 'referral_campaigns' }], []];
+      if (/^SHOW TABLES LIKE 'referrals'/i.test(trimmed)) return [[{ Table: 'referrals' }], []];
+      if (/^SHOW TABLES LIKE 'referral_legacy_history_archive'/i.test(trimmed)) {
+        return [mode === 'conflict' ? [{ Table: 'referral_legacy_history_archive' }] : [], []];
+      }
+      if (/INFORMATION_SCHEMA\.COLUMNS/i.test(trimmed)) {
+        const t = String(params[0] || '').toLowerCase();
+        if (t === 'referral_campaigns') return [campCols.map((c) => ({ column_name: c, char_max_len: c === 'currency' ? 32 : null })), []];
+        if (t === 'referrals') return [refCols.map((c) => ({ column_name: c, char_max_len: c === 'currency' ? 32 : null })), []];
+        if (t === 'referral_legacy_history_archive' && mode === 'conflict') {
+          return [['source_table', 'source_id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf', 'min_qualifying_task_reward_rwf', 'archived_at'].map((c) => ({ column_name: c, char_max_len: c === 'currency' ? 32 : null })), []];
+        }
+        return [[], []];
+      }
+      if (/^SELECT version, name, applied_at, checksum FROM schema_migrations/i.test(trimmed)) {
+        return [[...appliedVersions.entries()].map(([version, checksum]) => ({ version, name: version, applied_at: '2026-11-24 00:00:00', checksum })), []];
+      }
+      if (/^SELECT version FROM schema_migrations WHERE version = \? LIMIT 1/i.test(trimmed)) {
+        const ver = String(params[0] || '');
+        return [appliedVersions.has(ver) ? [{ version: ver }] : [], []];
+      }
+      if (/FROM referral_legacy_history_archive/i.test(trimmed)) {
+        return [archiveRows.map((r) => ({ ...r })), []];
+      }
+      if (/FROM\s+`?referral_campaigns`?\s+ORDER BY/i.test(trimmed)) {
+        return [campRows.map((r) => ({ ...r })), []];
+      }
+      if (/FROM\s+`?referrals`?\s+ORDER BY/i.test(trimmed)) {
+        return [[], []];
+      }
+      return [[], []];
+    };
+    const pool: any = {
+      query: handleSql,
+      execute: handleSql,
+      end: async () => {},
+      getConnection: async () => ({ query: handleSql, execute: handleSql, release: () => {} }),
+    };
+    return { pool, executedDropStatements };
+  }
+
+  for (const mode of ['conflict', 'dropped_without_archive'] as const) {
+    const runner = new MysqlDatabase(undefined, { env: { AURUM_ENV: 'test', NODE_ENV: 'test' } });
+    const { pool, executedDropStatements } = makeBlockingV24Pool(mode);
+    runner.attachPoolForTesting(pool);
+
+    const status = await runner.verifyMigrationState();
+    assert.equal(status.canSafelyMigrate, false);
+    assert.equal(status.v24ArchiveStatus?.classification, 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED');
+
+    await assert.rejects(
+      () => runner.runSchemaMigration({ dryRun: false, allowPartialResume: true }),
+      (err: unknown) =>
+        err instanceof V24ArchiveError &&
+        err.code === (mode === 'conflict' ? 'V24_ARCHIVE_CONFLICT' : 'V24_ARCHIVE_BACKUP_REQUIRED')
+    );
+    assert.equal(executedDropStatements.length, 0, 'V24 destructive DROP COLUMN must NEVER execute when archive certification fails');
   }
 });
 

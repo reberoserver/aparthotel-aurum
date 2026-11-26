@@ -344,22 +344,26 @@ export function normalizeHistoricalReferralRow<T extends Record<string, any>>(ro
   };
 }
 
-async function attachArchivedReferralHistory(
+export async function attachArchivedReferralHistory(
   executor: IDatabaseExecutor,
   referral: Record<string, any>
 ): Promise<Record<string, any>> {
   if (!referral?.id) return referral;
   try {
-    const archiveState = await executor.queryOne<any>(
+    const archiveStates = await executor.queryAll<any>(
       `SELECT source_id FROM referral_legacy_history_archive
-       WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
+       WHERE source_table = '__ARCHIVE_STATE__'
+         AND source_id IN ('V24_ARCHIVE_COMPLETE', 'V24_ARCHIVE_INCOMPLETE')`
     );
-    if (!archiveState) {
+    const hasComplete = archiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_COMPLETE');
+    const hasIncomplete = archiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_INCOMPLETE');
+    if (!hasComplete || hasIncomplete) {
       throw Object.assign(
         new Error('Referral historical archive is not certified complete. Verify a pre-V24 backup before making payout decisions.'),
         { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_INCOMPLETE' }
       );
     }
+
     const [archived, archivedCampaign] = await Promise.all([
       executor.queryOne<any>(
         `SELECT currency, currency_review_status, currency_review_notes, bonus_amount_rwf
@@ -377,16 +381,100 @@ async function attachArchivedReferralHistory(
           )
         : Promise.resolve(null),
     ]);
+
+    if (archived) {
+      if (
+        archived.currency !== null &&
+        archived.currency !== undefined &&
+        referral.currency !== null &&
+        referral.currency !== undefined &&
+        String(archived.currency) !== String(referral.currency)
+      ) {
+        throw Object.assign(
+          new Error(
+            `Conflicting historical currency between archive ('${archived.currency}') and referral '${referral.id}' ('${referral.currency}'). Manual reconciliation required.`
+          ),
+          { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_CONFLICT' }
+        );
+      }
+      for (const field of ['currency_review_status', 'currency_review_notes'] as const) {
+        if (
+          Object.prototype.hasOwnProperty.call(referral, field) &&
+          referral[field] !== undefined &&
+          archived[field] !== undefined &&
+          (referral[field] === null ? null : String(referral[field])) !==
+            (archived[field] === null ? null : String(archived[field]))
+        ) {
+          throw Object.assign(
+            new Error(
+              `Conflicting historical ${field} between archive and referral '${referral.id}'. Manual reconciliation required.`
+            ),
+            { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_CONFLICT' }
+          );
+        }
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(referral, 'bonus_amount_rwf') &&
+        referral.bonus_amount_rwf !== undefined &&
+        archived.bonus_amount_rwf !== undefined &&
+        (referral.bonus_amount_rwf === null ? null : Number(referral.bonus_amount_rwf)) !==
+          (archived.bonus_amount_rwf === null ? null : Number(archived.bonus_amount_rwf))
+      ) {
+        throw Object.assign(
+          new Error(
+            `Conflicting historical bonus_amount_rwf between archive (${archived.bonus_amount_rwf}) and referral '${referral.id}' (${referral.bonus_amount_rwf}).`
+          ),
+          { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_CONFLICT' }
+        );
+      }
+    } else {
+      const liveCurr = String(referral.currency || '').trim().toUpperCase();
+      const campCurr = archivedCampaign?.currency
+        ? String(archivedCampaign.currency).trim().toUpperCase()
+        : null;
+      const isCleanPostV24Usd =
+        liveCurr === 'USD' &&
+        referral.bonus_amount_usd_cents !== null &&
+        referral.bonus_amount_usd_cents !== undefined &&
+        (!campCurr || campCurr === 'USD');
+      if (!isCleanPostV24Usd) {
+        throw Object.assign(
+          new Error(
+            `Referral '${referral.id}' is missing from V24 historical archive and cannot be certified as post-V24 USD. Verify a pre-V24 backup before making payout decisions.`
+          ),
+          { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_INCOMPLETE' }
+        );
+      }
+    }
+
     return {
       ...referral,
-      currency: archived?.currency || archivedCampaign?.currency || referral.currency,
-      currency_review_status: archived?.currency_review_status || archivedCampaign?.currency_review_status || referral.currency_review_status,
-      currency_review_notes: archived?.currency_review_notes || archivedCampaign?.currency_review_notes || referral.currency_review_notes,
-      bonus_amount_rwf: archived?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? referral.bonus_amount_rwf,
-      min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? null,
+      currency:
+        archived && archived.currency !== undefined
+          ? archived.currency ?? referral.currency ?? archivedCampaign?.currency ?? null
+          : archivedCampaign?.currency ?? referral.currency,
+      currency_review_status:
+        archived && archived.currency_review_status !== undefined
+          ? archived.currency_review_status ?? referral.currency_review_status ?? archivedCampaign?.currency_review_status ?? null
+          : archivedCampaign?.currency_review_status ?? referral.currency_review_status,
+      currency_review_notes:
+        archived && archived.currency_review_notes !== undefined
+          ? archived.currency_review_notes ?? referral.currency_review_notes ?? archivedCampaign?.currency_review_notes ?? null
+          : archivedCampaign?.currency_review_notes ?? referral.currency_review_notes,
+      bonus_amount_rwf:
+        archived && archived.bonus_amount_rwf !== undefined
+          ? archived.bonus_amount_rwf ?? referral.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? null
+          : archivedCampaign?.bonus_amount_rwf ?? referral.bonus_amount_rwf ?? null,
+      min_qualifying_task_reward_rwf:
+        archivedCampaign?.min_qualifying_task_reward_rwf ??
+        referral.min_qualifying_task_reward_rwf ??
+        null,
       legacy_history_archived: Boolean(archived || archivedCampaign),
     };
-  } catch {
+  } catch (err: any) {
+    if (err?.statusCode === 409) {
+      throw err;
+    }
     // Only fall back to row fields when the archive table itself does not exist.
     // An existing but uncertified archive must never be bypassed.
     let archiveTableExists = false;
@@ -400,7 +488,9 @@ async function attachArchivedReferralHistory(
       !archiveTableExists &&
       ['currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf']
         .every((field) => Object.prototype.hasOwnProperty.call(referral, field))
-    ) return referral;
+    ) {
+      return referral;
+    }
     throw Object.assign(
       new Error('Referral historical currency-review archive is unavailable or incomplete. Verify a pre-V24 backup before making payout decisions.'),
       { statusCode: 409, code: 'LEGACY_REFERRAL_ARCHIVE_UNAVAILABLE' }
@@ -3591,25 +3681,64 @@ export function createReferralRouter(deps: {
               minQualifyingTaskRewardUsdCents: Number(rawCampaign.min_qualifying_task_reward_usd_cents ?? 0),
             }
           : null;
-        const legacyCampaigns = legacyCampaignsRaw.map((lc) => ({
-          ...localizeCampaignRow(lc, lang),
-          currency: String(lc.currency || 'UNKNOWN').trim().toUpperCase(),
-          bonusAmountUsdCents:
-            lc.bonus_amount_usd_cents !== undefined && lc.bonus_amount_usd_cents !== null
-              ? Number(lc.bonus_amount_usd_cents)
-              : null,
-          bonusAmountRwf:
-            lc.bonus_amount_rwf !== undefined && lc.bonus_amount_rwf !== null
-              ? Number(lc.bonus_amount_rwf)
-              : null,
-          minQualifyingTaskRewardRwf:
-            lc.min_qualifying_task_reward_rwf !== undefined && lc.min_qualifying_task_reward_rwf !== null
-              ? Number(lc.min_qualifying_task_reward_rwf)
-              : null,
-          currencyReviewStatus: lc.currency_review_status ? String(lc.currency_review_status) : null,
-          currencyReviewNotes: lc.currency_review_notes ? String(lc.currency_review_notes) : null,
-          isActive: Number(lc.is_active) === 1,
-        }));
+        const archivedLegacyCampaignMap = new Map<string, any>();
+        let legacyCampaignArchiveCertified = false;
+        if (legacyCampaignsRaw.length > 0) {
+          try {
+            const campArchiveStates = await db.queryAll<any>(
+              `SELECT source_id FROM referral_legacy_history_archive
+               WHERE source_table = '__ARCHIVE_STATE__'
+                 AND source_id IN ('V24_ARCHIVE_COMPLETE', 'V24_ARCHIVE_INCOMPLETE')`
+            );
+            legacyCampaignArchiveCertified =
+              campArchiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_COMPLETE') &&
+              !campArchiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_INCOMPLETE');
+            if (legacyCampaignArchiveCertified) {
+              const campIds = legacyCampaignsRaw.map((lc) => String(lc.id));
+              const ph = campIds.map(() => '?').join(', ');
+              const archCamps = await db.queryAll<any>(
+                `SELECT source_id, currency, currency_review_status, currency_review_notes,
+                        bonus_amount_rwf, min_qualifying_task_reward_rwf
+                 FROM referral_legacy_history_archive
+                 WHERE source_table = 'referral_campaigns' AND source_id IN (${ph})`,
+                campIds
+              );
+              for (const ac of archCamps) {
+                archivedLegacyCampaignMap.set(String(ac.source_id), ac);
+              }
+            }
+          } catch {
+            legacyCampaignArchiveCertified = false;
+          }
+        }
+
+        const legacyCampaigns = legacyCampaignsRaw.map((lc) => {
+          const archivedLc = archivedLegacyCampaignMap.get(String(lc.id));
+          const effCurrency = String(archivedLc?.currency ?? lc.currency ?? 'UNKNOWN').trim().toUpperCase();
+          const effBonusRwfRaw = archivedLc?.bonus_amount_rwf ?? lc.bonus_amount_rwf;
+          const effMinRewardRwfRaw = archivedLc?.min_qualifying_task_reward_rwf ?? lc.min_qualifying_task_reward_rwf;
+          const effReviewStatus = archivedLc?.currency_review_status ?? lc.currency_review_status;
+          const effReviewNotes = archivedLc?.currency_review_notes ?? lc.currency_review_notes;
+          return {
+            ...localizeCampaignRow(lc, lang),
+            currency: effCurrency,
+            bonusAmountUsdCents:
+              lc.bonus_amount_usd_cents !== undefined && lc.bonus_amount_usd_cents !== null
+                ? Number(lc.bonus_amount_usd_cents)
+                : null,
+            bonusAmountRwf:
+              effBonusRwfRaw !== undefined && effBonusRwfRaw !== null
+                ? Number(effBonusRwfRaw)
+                : null,
+            minQualifyingTaskRewardRwf:
+              effMinRewardRwfRaw !== undefined && effMinRewardRwfRaw !== null
+                ? Number(effMinRewardRwfRaw)
+                : null,
+            currencyReviewStatus: effReviewStatus ? String(effReviewStatus) : null,
+            currencyReviewNotes: effReviewNotes ? String(effReviewNotes) : null,
+            isActive: Number(lc.is_active) === 1,
+          };
+        });
         const marketingAccount = await db.queryOne<any>(
           'SELECT * FROM referral_marketing_accounts WHERE id = ?',
           [MARKETING_ACCOUNT_ID]
@@ -3694,11 +3823,14 @@ export function createReferralRouter(deps: {
         const archivedReferralHistory = new Map<string, any>();
         if (referralsRaw.length > 0) {
           try {
-            const archiveMarker = await db.queryOne<any>(
+            const archiveStates = await db.queryAll<any>(
               `SELECT source_id FROM referral_legacy_history_archive
-               WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
+               WHERE source_table = '__ARCHIVE_STATE__'
+                 AND source_id IN ('V24_ARCHIVE_COMPLETE', 'V24_ARCHIVE_INCOMPLETE')`
             );
-            referralArchiveCertified = Boolean(archiveMarker);
+            referralArchiveCertified =
+              archiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_COMPLETE') &&
+              !archiveStates.some((s) => String(s.source_id) === 'V24_ARCHIVE_INCOMPLETE');
             if (referralArchiveCertified) {
               const archiveIds = Array.from(new Set(
                 referralsRaw.flatMap((row) => [String(row.id), row.campaign_id ? String(row.campaign_id) : null].filter(Boolean) as string[])
@@ -3727,13 +3859,41 @@ export function createReferralRouter(deps: {
             const archivedReferral = archivedReferralHistory.get(`referrals:${r.id}`);
             const archivedCampaign = archivedReferralHistory.get(`referral_campaigns:${r.campaign_id}`);
             const hasDirectLegacyEvidence = schemaCompatibility.hasLegacyReferralColumns && schemaCompatibility.hasLegacyCampaignColumns;
+            const archiveCurrencyConflict = Boolean(
+              archivedReferral &&
+              archivedReferral.currency !== null &&
+              archivedReferral.currency !== undefined &&
+              r.currency !== null &&
+              r.currency !== undefined &&
+              String(archivedReferral.currency) !== String(r.currency)
+            );
+            const missingExpectedArchive =
+              referralArchiveCertified &&
+              !archivedReferral &&
+              (String(r.currency || '').trim().toUpperCase() !== 'USD' ||
+                r.bonus_amount_usd_cents === null ||
+                r.bonus_amount_usd_cents === undefined);
             r = {
               ...r,
-              currency: archivedReferral?.currency || archivedCampaign?.currency || r.currency,
-              currency_review_status: archivedReferral?.currency_review_status || archivedCampaign?.currency_review_status ||
-                (referralArchiveCertified || hasDirectLegacyEvidence ? r.currency_review_status : 'REQUIRES_REVIEW'),
-              currency_review_notes: archivedReferral?.currency_review_notes || archivedCampaign?.currency_review_notes || r.currency_review_notes ||
-                (!referralArchiveCertified && !hasDirectLegacyEvidence ? 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.' : null),
+              currency:
+                archivedReferral && archivedReferral.currency !== undefined
+                  ? archivedReferral.currency ?? r.currency ?? archivedCampaign?.currency
+                  : archivedCampaign?.currency ?? r.currency,
+              currency_review_status: archiveCurrencyConflict
+                ? 'CONFLICT_REQUIRES_REVIEW'
+                : missingExpectedArchive
+                  ? 'REQUIRES_REVIEW'
+                  : archivedReferral?.currency_review_status ??
+                    archivedCampaign?.currency_review_status ??
+                    (referralArchiveCertified || hasDirectLegacyEvidence ? r.currency_review_status : 'REQUIRES_REVIEW'),
+              currency_review_notes: archiveCurrencyConflict
+                ? `Archive currency conflict (${archivedReferral.currency} vs ${r.currency}); payout blocked pending reconciliation.`
+                : missingExpectedArchive
+                  ? 'Historical referral record missing from V24 archive; payout blocked pending backup verification.'
+                  : archivedReferral?.currency_review_notes ??
+                    archivedCampaign?.currency_review_notes ??
+                    r.currency_review_notes ??
+                    (!referralArchiveCertified && !hasDirectLegacyEvidence ? 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.' : null),
               bonus_amount_rwf: archivedReferral?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? r.bonus_amount_rwf,
               min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? r.min_qualifying_task_reward_rwf,
               legacy_history_archived: Boolean(archivedReferral || archivedCampaign),

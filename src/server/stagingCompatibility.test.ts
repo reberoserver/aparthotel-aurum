@@ -24,6 +24,7 @@ import {
 } from './stagingInspector.ts';
 import { initSqliteDevDatabase } from './db.ts';
 import { queryBusinessDirectory } from './businessDirectoryService.ts';
+import { computeV24ArchiveRecordsDigest } from './v24ReferralArchive.ts';
 
 const VALID_STAGING_ENV = {
   AURUM_ENV: 'staging',
@@ -282,7 +283,11 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
         ] as unknown as T[];
       }
       if (/FROM schema_migrations/i.test(sql)) {
-        return [{ version: '022_usd_referral_accounting_and_hardening', checksum: null }] as unknown as T[];
+        const rows = [{ version: '022_usd_referral_accounting_and_hardening', checksum: null }];
+        if (params.length > 0) {
+          return rows.filter((r) => r.version === String(params[0])) as unknown as T[];
+        }
+        return rows as unknown as T[];
       }
       if (/FROM schema_migration_runs/i.test(sql)) {
         return [
@@ -363,13 +368,66 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
       if (/FROM referrals\s+GROUP BY/i.test(sql)) {
         return [{ curr: 'RWF', cnt: 4 }, { curr: 'USD', cnt: 2 }] as unknown as T[];
       }
-      if (/currency_review_status.*FROM referrals/i.test(sql)) {
+      if (/currency_review_status.*FROM referrals/i.test(sql) && /GROUP BY/i.test(sql)) {
         return [
           { rev_status: 'REQUIRES_REVIEW', cnt: 1 },
           { rev_status: 'LEGACY_READ_ONLY', cnt: 3 },
         ] as unknown as T[];
       }
-      if (/FROM referral_campaigns/i.test(sql)) {
+      if (/FROM\s+`?referrals`?\s+ORDER BY/i.test(sql)) {
+        return [
+          {
+            id: 'ref-rwf-1',
+            currency: 'RWF',
+            bonus_amount_rwf: 2000,
+            currency_review_status: 'LEGACY_READ_ONLY',
+          },
+        ] as unknown as T[];
+      }
+      if (/FROM referral_legacy_history_archive/i.test(sql)) {
+        const campArch = {
+          source_table: 'referral_campaigns',
+          source_id: 'camp-1',
+          currency: 'RWF',
+          currency_review_status: null,
+          currency_review_notes: null,
+          bonus_amount_rwf: 2000,
+          min_qualifying_task_reward_rwf: null,
+          archived_at: '2026-11-25 00:00:00',
+        };
+        const refArch = {
+          source_table: 'referrals',
+          source_id: 'ref-rwf-1',
+          currency: 'RWF',
+          currency_review_status: 'LEGACY_READ_ONLY',
+          currency_review_notes: null,
+          bonus_amount_rwf: 2000,
+          min_qualifying_task_reward_rwf: null,
+          archived_at: '2026-11-25 00:00:00',
+        };
+        const digest = computeV24ArchiveRecordsDigest([campArch], [refArch]);
+        return [
+          {
+            source_table: '__ARCHIVE_STATE__',
+            source_id: 'V24_ARCHIVE_COMPLETE',
+            currency: 'CERTIFIED',
+            currency_review_status: 'VERIFIED',
+            currency_review_notes: JSON.stringify({
+              version: 2,
+              campaignsCount: 1,
+              referralsCount: 1,
+              recordsDigest: digest,
+              certifiedAt: '2026-11-25 00:00:00',
+            }),
+            bonus_amount_rwf: 1,
+            min_qualifying_task_reward_rwf: 1,
+            archived_at: '2026-11-25 00:00:00',
+          },
+          campArch,
+          refArch,
+        ] as unknown as T[];
+      }
+      if (/FROM\s+`?referral_campaigns`?/i.test(sql)) {
         return [
           {
             id: 'camp-1',
@@ -421,6 +479,8 @@ test('4. inspectStagingDatabaseReadOnly inspects staging metadata with zero muta
   assert.equal(report.schemaCapabilities.hasFinancialIdempotencyKeysTable, true);
   assert.equal(report.schemaCapabilities.referralLegacyHistoryArchiveTableExists, true);
   assert.equal(report.schemaCapabilities.referralLegacyHistoryArchiveCertified, true);
+  assert.equal(report.schemaCapabilities.v24ArchiveStatus.classification, 'ARCHIVE_COMPLETE_VERIFIED');
+  assert.equal(report.schemaCapabilities.v24ArchiveStatus.digestVerified, true);
   assert.equal(report.demoFixtures.demoTasksTotal, 50);
   assert.equal(report.demoFixtures.demoBusinessesTotal, 12);
   assert.equal(report.demoFixtures.demoWalletTransactionsTotal, 0);

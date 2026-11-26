@@ -64,7 +64,7 @@ AURUM v1.3.6: Wallet security hardening (`Migration 025` central transactional `
 | `db/migrations/021_usd_only_and_remove_demo.sql` | `f4650676dd40038cbf9c29aaceba59d4f4bab9e28a2c5af5191ba7633056a99a` |
 | `db/migrations/022_usd_referral_accounting_and_hardening.sql` | `ed763637886aac7a77776eaac83b76363c204cf5341d8054d5de99d5c5b4cd34` |
 | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | `6039eb4393af5e380d6c85a0c9f67f411039f8004c8d7fccbf807ef26932558e` |
-| `db/migrations/024_clean_usd_referral_schema.sql` | `168c359e433ddd3a6d93dbe976ffaaa44a2169016fec2b96860965bee52106af` |
+| `db/migrations/024_clean_usd_referral_schema.sql` | `252a251b702ab2b9a8a8f3b6186bcf327c01af74d31304b6eb108ed6769fe3a1` |
 | `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | `1d994ff873bae95cc6ff141553320a134b9861fa70837e79c673ded8a1ba0d34` |
 
 ## Deployment Instructions (Staging / Authorized Production Window)

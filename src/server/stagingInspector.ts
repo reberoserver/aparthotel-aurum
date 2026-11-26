@@ -8,6 +8,11 @@ import {
   evaluateStagingDemoCompatibility,
 } from './stagingCompatibility.ts';
 import { MysqlDatabase } from './dbMysql.ts';
+import {
+  inspectV24ArchiveState,
+  type V24ArchiveInspectionReport,
+  type V24SqlQueryable,
+} from './v24ReferralArchive.ts';
 
 export interface ReadOnlyQueryExecutor {
   queryAll<T = any>(sql: string, params?: any[]): Promise<T[]>;
@@ -41,6 +46,7 @@ export interface StagingInspectionReport {
     referralsColumns: string[];
     referralLegacyHistoryArchiveTableExists: boolean;
     referralLegacyHistoryArchiveCertified: boolean;
+    v24ArchiveStatus: V24ArchiveInspectionReport;
     withdrawalsHasV25ProofColumns: boolean;
     hasFinancialIdempotencyKeysTable: boolean;
   };
@@ -191,13 +197,16 @@ export async function inspectStagingDatabaseReadOnly(
     refCampColSet.has('bonus_amount_rwf') && refCampColSet.has('currency_review_status');
   const referralsHasLegacyRwfColumns =
     refColSet.has('bonus_amount_rwf') && refColSet.has('currency_review_status');
-  const archiveStateRow = referralLegacyHistoryArchiveTableExists
-    ? await safeQueryOne<any>(
-        `SELECT source_id FROM referral_legacy_history_archive
-         WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE' LIMIT 1`
-      )
-    : null;
-  const referralLegacyHistoryArchiveCertified = Boolean(archiveStateRow);
+  const readOnlyQueryable: V24SqlQueryable = {
+    async query(sql: string, params: any[] = []) {
+      const rows = await safeQueryAll(sql, params);
+      return [rows, []];
+    },
+  };
+  const v24ArchiveStatus = await inspectV24ArchiveState(readOnlyQueryable);
+  const referralLegacyHistoryArchiveCertified =
+    v24ArchiveStatus.classification === 'ARCHIVE_COMPLETE_VERIFIED' ||
+    v24ArchiveStatus.classification === 'V24_APPLIED_ARCHIVE_VERIFIED';
 
   const requiredV25ProofColumns = [
     'reversal_status',
@@ -367,6 +376,7 @@ export async function inspectStagingDatabaseReadOnly(
       referralsColumns,
       referralLegacyHistoryArchiveTableExists,
       referralLegacyHistoryArchiveCertified,
+      v24ArchiveStatus,
       withdrawalsHasV25ProofColumns,
       hasFinancialIdempotencyKeysTable,
     },

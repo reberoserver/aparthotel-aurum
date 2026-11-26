@@ -75,6 +75,13 @@ Target Engine: MariaDB 11.4.13-cll-lve / InnoDB (utf8mb4_unicode_ci)
      `reversal_external_reference`) on `wallet_withdrawal_requests`.
    - Migration 024 removes obsolete RWF referral columns (`currency_review_status`, `currency_review_notes`,
      `bonus_amount_rwf`, `min_qualifying_task_reward_rwf`) while preserving `bonus_amount_usd_cents` and `min_qualifying_task_reward_usd_cents`.
+     CRITICAL: Migration 024 MUST be executed ONLY via `node migrate.js --apply` (`MysqlDatabase.runSchemaMigration`).
+     Direct manual SQL execution is prohibited and guarded by an inline SQL preflight check (`referral_legacy_history_archive`
+     must exist with `V24_ARCHIVE_COMPLETE`, no `V24_ARCHIVE_INCOMPLETE`, and every row of `referral_campaigns`/`referrals` archived).
+     Before any V24 DDL executes (including `--resume-partial` retries), `archiveLegacyReferralEvidenceBeforeV24()` verifies
+     surviving columns against `referral_legacy_history_archive`, halts on any conflict without overwriting preserved records,
+     recovers missing rows idempotently only if required legacy columns remain intact, certifies a SHA-256 record digest, and
+     refuses destructive DDL (requiring pre-V24 backup restoration) whenever columns were dropped before certification completed.
    - Migration 025 adds the central `financial_idempotency_keys` binding registry, canonical `idempotency_payload_hash`
      columns across all financial ledger/request tables, and completed-payout reversal evidence & dual-control proof columns.
    - Requires MariaDB 11.4+ ONLY (`ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, and `CREATE INDEX IF NOT EXISTS` use MariaDB dialect).
