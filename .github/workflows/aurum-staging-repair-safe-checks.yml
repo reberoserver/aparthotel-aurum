@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - aurum-staging-compatibility-repair
+      - aurum-phase2a-repair-2026-11-26
   pull_request:
     branches:
       - aurum-staging-compatibility-repair
