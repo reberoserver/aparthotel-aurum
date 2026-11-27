@@ -1619,6 +1619,9 @@ export class MysqlDatabase {
           continue;
         }
 
+        // Ensure MariaDB 11.4+ never retains utf8mb4_uca1400_ai_ci from an earlier script's bare `SET NAMES utf8mb4`
+        await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'");
+
         const isV24Migration =
           fileRel.endsWith('024_clean_usd_referral_schema.sql') ||
           step.version === V24_MIGRATION_VERSION;
@@ -1735,6 +1738,8 @@ export class MysqlDatabase {
           await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
         }
 
+        await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'").catch(() => {});
+
         // Recorded ONLY after all statements in this migration file succeeded
         await conn.query(
           `UPDATE schema_migration_runs
@@ -1768,6 +1773,7 @@ export class MysqlDatabase {
         verification: postCheck,
       };
     } finally {
+      await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'").catch(() => {});
       this.certifiedV24Connections.delete(conn);
       this.verifiedFreshInstallV24Connections.delete(conn);
       conn.release();

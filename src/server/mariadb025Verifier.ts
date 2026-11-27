@@ -110,6 +110,7 @@ async function applyMigrationsUpToOrder(
     }
 
     for (const step of plan) {
+      await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'");
       if (step.order === 24) {
         await runner.prepareV24ReferralArchive(conn, (sql, ctx) => {
           ownershipTracker?.recordExecutedDdl(sql, `pre25_v24_${ctx.phase}`);
@@ -122,6 +123,7 @@ async function applyMigrationsUpToOrder(
         await conn.query(stmt);
         ownershipTracker?.recordExecutedDdl(stmt, `pre25_v${step.order}_${step.version}`);
       }
+      await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'");
       await conn.query(
         'INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
         [step.version, step.name, sha]
@@ -132,6 +134,7 @@ async function applyMigrationsUpToOrder(
       );
     }
   } finally {
+    await conn.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+00:00'").catch(() => {});
     if (changedFk) {
       await conn.query(`SET FOREIGN_KEY_CHECKS = ${priorFkChecks === 0 ? 0 : 1}`).catch(() => {});
     }
@@ -677,13 +680,56 @@ export async function verifyMariadb025Hardening(
       const rbKeyRow = await adapter.queryOne<any>('SELECT * FROM financial_idempotency_keys WHERE idempotency_key = ?', [rbKey]);
       assert(rolledBack && !rbKeyRow, 'Expected rollback to remove uncommitted financial_idempotency_keys row');
 
+      const wdrId = generateId('wdr_p3');
+      const wdrReqEventId = generateId('wwe_p3r');
+      const wdrSettleEventId = generateId('wwe_p3s');
+      const wdrEventId = generateId('wwe_p3');
+      const wdrExternalRef = `EXT-P3-${ts}`;
+
+      const reserveRes = await adapter.transaction((trx) =>
+        applyWalletTransactionInTrx(trx, {
+          userId: u1,
+          transactionType: 'WITHDRAWAL_RESERVED',
+          transactionCategory: 'WITHDRAWAL',
+          direction: 'DEBIT',
+          amount: 500,
+          currency: 'USD',
+          bucketTarget: 'RESERVE_HOLD',
+          referenceType: 'WITHDRAWAL',
+          referenceId: wdrId,
+          fundingSourceType: 'WALLET_AVAILABLE',
+          isWithdrawable: true,
+          actorId: u1,
+          description: 'Phase 3 strict-mode withdrawal reserve hold',
+          idempotencyKey: `P3-WDR-RES-${ts}`,
+        })
+      );
+      const disburseRes = await adapter.transaction((trx) =>
+        applyWalletTransactionInTrx(trx, {
+          userId: u1,
+          transactionType: 'PAYOUT_DISBURSED',
+          transactionCategory: 'WITHDRAWAL_SETTLEMENT',
+          direction: 'NEUTRAL',
+          amount: 500,
+          currency: 'USD',
+          bucketTarget: 'RESERVED_SETTLEMENT',
+          status: 'COMPLETED',
+          referenceType: 'WITHDRAWAL_SETTLEMENT',
+          referenceId: wdrId,
+          fundingSourceType: 'MANUAL_TREASURY_USD',
+          isWithdrawable: true,
+          actorId: u1,
+          description: 'Phase 3 strict-mode withdrawal disbursement settlement',
+          externalReference: wdrExternalRef,
+          idempotencyKey: `P3-WDR-DISB-${ts}`,
+        })
+      );
+
       // Execute strict SQL mode VARCHAR(48) tests on a single pinned connection and restore prior sql_mode cleanly
       const strictConn = await freshPool.getConnection();
       let priorSqlMode: string | null = null;
       let changedSqlMode = false;
       let sessionSqlMode = '';
-      const wdrId = generateId('wdr_p3');
-      const wdrEventId = generateId('wwe_p3');
       try {
         const [sqlModeRows]: any = await strictConn.query('SELECT @@SESSION.sql_mode AS sql_mode');
         sessionSqlMode = String(sqlModeRows?.[0]?.sql_mode || '');
@@ -702,9 +748,21 @@ export async function verifyMariadb025Hardening(
 
         await strictConn.query(
           `INSERT INTO wallet_withdrawal_requests (
-             id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method, status, idempotency_key
-           ) VALUES (?, ?, ?, ?, 1500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?)`,
-          [wdrId, `WDR-P3-${ts}`, w1, u1, `P3-WDR-${ts}`]
+             id, request_reference, wallet_id, user_id, amount, currency, destination_phone, payout_method,
+             status, reserve_tx_id, disburse_tx_id, external_reference, idempotency_key
+           ) VALUES (?, ?, ?, ?, 500, 'USD', '+243810000999', 'MANUAL_TREASURY_USD', 'COMPLETED', ?, ?, ?, ?)`,
+          [wdrId, `WDR-P3-${ts}`, w1, u1, reserveRes.transaction.id, disburseRes.transaction.id, wdrExternalRef, `P3-WDR-${ts}`]
+        );
+
+        await strictConn.query(
+          `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, notes)
+           VALUES (?, ?, ?, 'REQUESTED', 'NONE', 'PENDING', ?, 'Phase 3 strict-mode withdrawal request')`,
+          [wdrReqEventId, wdrId, u1, u1]
+        );
+        await strictConn.query(
+          `INSERT INTO wallet_withdrawal_events (id, withdrawal_id, user_id, action, from_status, to_status, actor_id, external_reference, notes)
+           VALUES (?, ?, ?, 'CONFIRM_SETTLEMENT', 'PROCESSING', 'COMPLETED', ?, ?, 'Phase 3 strict-mode settlement event')`,
+          [wdrSettleEventId, wdrId, u1, u1, wdrExternalRef]
         );
 
         await strictConn.query(
@@ -740,7 +798,10 @@ export async function verifyMariadb025Hardening(
       }
 
       const recon = await verifyWalletLedgerInvariants(u1);
-      assert(recon.isBalanced && recon.availableBalance === 1500, `Ledger reconciliation failed: ${JSON.stringify(recon)}`);
+      assert(
+        recon.isBalanced && recon.availableBalance === 1000 && recon.totalPaid === 500,
+        `Ledger reconciliation failed: ${JSON.stringify(recon)}`
+      );
 
       report.testE_mariadbBehavior = {
         status: 'PASSED',
@@ -755,6 +816,7 @@ export async function verifyMariadb025Hardening(
         rollbackCleanedIdempotencyRow: !rbKeyRow,
         walletInvariantBalanced: recon.isBalanced,
         availableBalanceCents: recon.availableBalance,
+        totalPaidCents: recon.totalPaid,
       };
     } finally {
       setDatabaseClient(prevDbClient);

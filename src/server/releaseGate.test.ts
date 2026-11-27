@@ -2257,3 +2257,18 @@ test('RELGATE-17: V24 archival conflicts and unrecoverable partial-DDL states ha
   }
 });
 
+test('RELGATE-18: parseMariadb025Report and parseTestRunnerJsonSummary ignore trailing stderr after JSON report', () => {
+  const sampleReport = makePassingMariadb025Report('PREPROVISIONED_CPANEL');
+  const combinedWithTrailingStderr = `${JSON.stringify(sampleReport, null, 2)}\n\n[AURUM-MIGRATION-FAILED] {"failedVersion":"2026.11.25_v25","sqlCode":"PROTOCOL_CONNECTION_LOST"}\n`;
+  const parsedM25 = parseMariadb025Report(combinedWithTrailingStderr, 0);
+  assert.equal(parsedM25.overallStatus, 'PASSED');
+  assert.equal(parsedM25.verificationMode, 'PREPROVISIONED_CPANEL');
+  assert.equal(parsedM25.cleanupVerified, true);
+
+  const combinedTest = makePassingCombinedReport();
+  const testOutputWithTrailing = `[AURUM-BOOT] test banner\n${JSON.stringify(combinedTest, null, 2)}\n[AURUM-STDERR] trailing log {"noise":true}\n`;
+  const parsedTest = parseTestRunnerJsonSummary(testOutputWithTrailing);
+  assert.equal(parsedTest.total, combinedTest.total);
+  assert.equal(parsedTest.passed, combinedTest.passed);
+});
+

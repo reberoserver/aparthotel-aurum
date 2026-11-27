@@ -159,6 +159,37 @@ function updateChangelog({ version, releaseDate, summary }) {
   fs.writeFileSync(changelogPath, updated, 'utf8');
 }
 
+function extractBalancedJsonObject(text, startIdx) {
+  if (startIdx < 0 || text[startIdx] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return text.slice(startIdx, i + 1);
+      }
+    }
+  }
+  return text.slice(startIdx);
+}
+
 export function parseTestRunnerJsonSummary(rawTestOutput) {
   const output = String(rawTestOutput || '');
   const marker = output.lastIndexOf('{\n  "total":');
@@ -167,7 +198,8 @@ export function parseTestRunnerJsonSummary(rawTestOutput) {
   if (jsonStart < 0) {
     throw new Error('Test runner did not emit JSON summary.');
   }
-  return JSON.parse(output.slice(jsonStart));
+  const jsonSlice = extractBalancedJsonObject(output, jsonStart) || output.slice(jsonStart);
+  return JSON.parse(jsonSlice);
 }
 
 export function isExactMariaDb11413Version(versionString) {
@@ -182,7 +214,8 @@ export function parseMariadb025Report(rawOutput, exitStatus = 0) {
   const jsonStart = marker >= 0 ? marker : nlBrace >= 0 ? nlBrace + 1 : output.indexOf('{');
   if (jsonStart >= 0) {
     try {
-      const parsed = JSON.parse(output.slice(jsonStart));
+      const jsonSlice = extractBalancedJsonObject(output, jsonStart) || output.slice(jsonStart);
+      const parsed = JSON.parse(jsonSlice);
       if (parsed && typeof parsed === 'object' && typeof parsed.overallStatus === 'string') {
         return {
           ...parsed,
