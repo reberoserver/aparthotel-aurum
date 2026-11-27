@@ -475,7 +475,7 @@ export async function attachArchivedReferralHistory(
     if (err?.statusCode === 409) {
       throw err;
     }
-    // Only fall back to row fields when the archive table itself does not exist.
+    // Only fall back when the archive table itself does not exist.
     // An existing but uncertified archive must never be bypassed.
     let archiveTableExists = false;
     try {
@@ -484,12 +484,53 @@ export async function attachArchivedReferralHistory(
     } catch {
       archiveTableExists = false;
     }
-    if (
-      !archiveTableExists &&
-      ['currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf']
-        .every((field) => Object.prototype.hasOwnProperty.call(referral, field))
-    ) {
-      return referral;
+    if (!archiveTableExists) {
+      if (
+        ['currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf']
+          .every((field) => Object.prototype.hasOwnProperty.call(referral, field))
+      ) {
+        return referral;
+      }
+      // On a verified fresh-install database where V24 completed without fabricating an archive table,
+      // clean post-V24 USD referrals (with zero non-USD referrals or non-default non-USD campaigns in DB)
+      // may proceed safely. Any non-USD/legacy/custom-campaign row still fails closed with 409.
+      const liveCurr = String(referral.currency || '').trim().toUpperCase();
+      const hasUsdCents =
+        referral.bonus_amount_usd_cents !== null &&
+        referral.bonus_amount_usd_cents !== undefined;
+      const isDefaultLegacyCamp = String(referral.campaign_id || '').trim() === 'ref_camp_default';
+      if (liveCurr === 'USD' && hasUsdCents && !isDefaultLegacyCamp) {
+        try {
+          const [nonUsdRefRow, customNonUsdCampRow] = await Promise.all([
+            executor.queryOne<any>(
+              `SELECT COUNT(*) AS cnt FROM referrals
+               WHERE UPPER(COALESCE(currency, '')) != 'USD'
+                  OR bonus_amount_usd_cents IS NULL
+                  OR campaign_id = 'ref_camp_default'`
+            ),
+            executor.queryOne<any>(
+              `SELECT COUNT(*) AS cnt FROM referral_campaigns
+               WHERE id != 'ref_camp_default'
+                 AND (UPPER(COALESCE(currency, '')) != 'USD' OR bonus_amount_usd_cents IS NULL)`
+            ),
+          ]);
+          const nonUsdRefs = Number(nonUsdRefRow?.cnt || 0);
+          const customNonUsdCamps = Number(customNonUsdCampRow?.cnt || 0);
+          if (nonUsdRefs === 0 && customNonUsdCamps === 0) {
+            return {
+              ...referral,
+              currency: 'USD',
+              currency_review_status: referral.currency_review_status ?? 'VERIFIED',
+              currency_review_notes: referral.currency_review_notes ?? null,
+              bonus_amount_rwf: null,
+              min_qualifying_task_reward_rwf: null,
+              legacy_history_archived: false,
+            };
+          }
+        } catch {
+          // Fall through to fail-closed 409 error
+        }
+      }
     }
     throw Object.assign(
       new Error('Referral historical currency-review archive is unavailable or incomplete. Verify a pre-V24 backup before making payout decisions.'),
@@ -3821,6 +3862,7 @@ export function createReferralRouter(deps: {
 
         // Load archived V22 currency-review evidence in one bounded read for the admin view.
         let referralArchiveCertified = false;
+        let freshInstallUsdOnlyVerified = false;
         const archivedReferralHistory = new Map<string, any>();
         if (referralsRaw.length > 0) {
           try {
@@ -3851,6 +3893,25 @@ export function createReferralRouter(deps: {
             }
           } catch {
             referralArchiveCertified = false;
+            try {
+              const [nonUsdRefRow, customNonUsdCampRow] = await Promise.all([
+                db.queryOne<any>(
+                  `SELECT COUNT(*) AS cnt FROM referrals
+                   WHERE UPPER(COALESCE(currency, '')) != 'USD'
+                      OR bonus_amount_usd_cents IS NULL
+                      OR campaign_id = 'ref_camp_default'`
+                ),
+                db.queryOne<any>(
+                  `SELECT COUNT(*) AS cnt FROM referral_campaigns
+                   WHERE id != 'ref_camp_default'
+                     AND (UPPER(COALESCE(currency, '')) != 'USD' OR bonus_amount_usd_cents IS NULL)`
+                ),
+              ]);
+              freshInstallUsdOnlyVerified =
+                Number(nonUsdRefRow?.cnt || 0) === 0 && Number(customNonUsdCampRow?.cnt || 0) === 0;
+            } catch {
+              freshInstallUsdOnlyVerified = false;
+            }
           }
         }
 
@@ -3874,6 +3935,12 @@ export function createReferralRouter(deps: {
               (String(r.currency || '').trim().toUpperCase() !== 'USD' ||
                 r.bonus_amount_usd_cents === null ||
                 r.bonus_amount_usd_cents === undefined);
+            const isVerifiedCleanFreshUsd =
+              freshInstallUsdOnlyVerified &&
+              String(r.currency || '').trim().toUpperCase() === 'USD' &&
+              r.bonus_amount_usd_cents !== null &&
+              r.bonus_amount_usd_cents !== undefined &&
+              String(r.campaign_id || '').trim() !== 'ref_camp_default';
             r = {
               ...r,
               currency:
@@ -3886,7 +3953,11 @@ export function createReferralRouter(deps: {
                   ? 'REQUIRES_REVIEW'
                   : archivedReferral?.currency_review_status ??
                     archivedCampaign?.currency_review_status ??
-                    (referralArchiveCertified || hasDirectLegacyEvidence ? r.currency_review_status : 'REQUIRES_REVIEW'),
+                    (referralArchiveCertified || hasDirectLegacyEvidence
+                      ? r.currency_review_status
+                      : isVerifiedCleanFreshUsd
+                        ? r.currency_review_status ?? 'VERIFIED'
+                        : 'REQUIRES_REVIEW'),
               currency_review_notes: archiveCurrencyConflict
                 ? `Archive currency conflict (${archivedReferral.currency} vs ${r.currency}); payout blocked pending reconciliation.`
                 : missingExpectedArchive
@@ -3894,7 +3965,9 @@ export function createReferralRouter(deps: {
                   : archivedReferral?.currency_review_notes ??
                     archivedCampaign?.currency_review_notes ??
                     r.currency_review_notes ??
-                    (!referralArchiveCertified && !hasDirectLegacyEvidence ? 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.' : null),
+                    (!referralArchiveCertified && !hasDirectLegacyEvidence && !isVerifiedCleanFreshUsd
+                      ? 'Historical referral currency review evidence is unavailable; payout is blocked pending backup verification.'
+                      : null),
               bonus_amount_rwf: archivedReferral?.bonus_amount_rwf ?? archivedCampaign?.bonus_amount_rwf ?? r.bonus_amount_rwf,
               min_qualifying_task_reward_rwf: archivedCampaign?.min_qualifying_task_reward_rwf ?? r.min_qualifying_task_reward_rwf,
               legacy_history_archived: Boolean(archivedReferral || archivedCampaign),

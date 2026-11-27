@@ -46,5 +46,8 @@ jobs:
       - name: Staging compatibility tests (ephemeral CI database only)
         run: npm run test:staging-compat
 
+      - name: Fresh-install V24/V25 migration & recovery tests
+        run: npm run test:fresh-install
+
       - name: Production build
         run: npm run build

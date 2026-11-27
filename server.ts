@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { db, initSqliteDevDatabase } from './src/server/db.ts';
-import { mysqlDb, MigrationExecutionError } from './src/server/dbMysql.ts';
+import {
+  evaluateStartupMigrationPolicy,
+  MigrationExecutionError,
+  mysqlDb,
+} from './src/server/dbMysql.ts';
 import { seedInitialData } from './src/server/seed.ts';
 import { apiRouter } from './src/server/routes.ts';
 import { APP_VERSION, APP_RELEASE_DATE, LATEST_MIGRATION_VERSION } from './src/version.ts';
@@ -45,11 +49,13 @@ type MigrationCliAction =
   | 'apply'
   | 'inspect-staging'
   | 'recover-v24-plan'
-  | 'recover-v24-apply';
+  | 'recover-v24-apply'
+  | 'recover-v24-fresh-install';
 
 function resolveMigrationCliAction(): MigrationCliAction | null {
   const args = new Set(process.argv.slice(2));
   if (args.has('--inspect-staging')) return 'inspect-staging';
+  if (args.has('--recover-v24-fresh-install')) return 'recover-v24-fresh-install';
   if (args.has('--recover-v24-apply')) return 'recover-v24-apply';
   if (args.has('--recover-v24-plan')) return 'recover-v24-plan';
   if (args.has('--migrate-status')) return 'status';
@@ -63,7 +69,8 @@ function resolveMigrationCliAction(): MigrationCliAction | null {
     envAction === 'apply' ||
     envAction === 'inspect-staging' ||
     envAction === 'recover-v24-plan' ||
-    envAction === 'recover-v24-apply'
+    envAction === 'recover-v24-apply' ||
+    envAction === 'recover-v24-fresh-install'
   ) {
     return envAction;
   }
@@ -189,6 +196,29 @@ async function runControlledMigrationCli(
       return;
     }
 
+    if (action === 'recover-v24-fresh-install') {
+      const confirmed =
+        process.argv.includes('--confirm-v24-fresh-install') ||
+        process.env.AURUM_V24_CONFIRM_FRESH_INSTALL === 'true';
+      const allowPartialResume =
+        process.argv.includes('--resume-partial') ||
+        process.env.AURUM_MIGRATE_RESUME_PARTIAL === 'true';
+      if (!confirmed) {
+        const plan = await mysqlDb.planV24FreshInstallRecovery();
+        console.log(JSON.stringify(plan, null, 2));
+        if (!plan.canApply) {
+          process.exit(2);
+        }
+        return;
+      }
+      const result = await mysqlDb.applyV24FreshInstallRecovery({
+        approvedByOperator: true,
+        allowPartialResume,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+
     const dryRun = action === 'dry-run';
     const allowPartialResume =
       process.argv.includes('--resume-partial') || process.env.AURUM_MIGRATE_RESUME_PARTIAL === 'true';
@@ -257,6 +287,12 @@ async function startServer() {
   console.log(`[AURUM] Configured Database Driver: ${driver.toUpperCase()}`);
 
   if (driver === 'mysql') {
+    const preConnectPolicy = evaluateStartupMigrationPolicy({ env: process.env });
+    if (!preConnectPolicy.allowed) {
+      console.error(preConnectPolicy.reason);
+      process.exit(1);
+    }
+
     console.log('[AURUM] Initializing MySQL/MariaDB Database Connection...');
     const connected = await mysqlDb.connect();
 
@@ -266,63 +302,17 @@ async function startServer() {
       process.exit(1);
     }
 
-    const autoMigrateOnStartup = process.env.AUTO_MIGRATE_ON_STARTUP === 'true';
-    if (isProdLike && !autoMigrateOnStartup) {
-      console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Production/Staging Guard)...');
-      const verification = await mysqlDb.verifyMigrationState();
-      if (verification.checksumMismatches.length > 0) {
-        console.error(
-          `[AURUM-FATAL] STARTUP REFUSED: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`
-        );
-        await mysqlDb.close();
-        process.exit(1);
-      }
-      if (verification.manifestChecksumMismatches.length > 0) {
-        console.error(
-          `[AURUM-FATAL] STARTUP REFUSED: Migration file checksum mismatch against db/MIGRATION_CHECKSUMS.sha256: ${JSON.stringify(verification.manifestChecksumMismatches)}`
-        );
-        await mysqlDb.close();
-        process.exit(1);
-      }
-      if (verification.missingFiles.length > 0) {
-        console.error(
-          `[AURUM-FATAL] STARTUP REFUSED: Required migration files missing: ${verification.missingFiles.join(', ')}`
-        );
-        await mysqlDb.close();
-        process.exit(1);
-      }
-      if (verification.partialMigrations.length > 0) {
-        console.error(
-          `[AURUM-FATAL] STARTUP REFUSED: Incomplete or failed migration run(s) detected: ${JSON.stringify(verification.partialMigrations)}. ` +
-            'Inspect database schema state with "node migrate.js --status" and recover or restore backup before restarting.'
-        );
-        await mysqlDb.close();
-        process.exit(1);
-      }
-      if (!verification.schemaMigrationsTableExists || verification.pendingVersions.length > 0) {
-        console.error(
-          `[AURUM-FATAL] STARTUP REFUSED: Database schema is not at target version (${verification.latestTargetVersion}). ` +
-            `Pending migrations: ${verification.pendingVersions.join(', ') || 'schema_migrations table missing'}. ` +
-            'Startup never runs unexpected DDL automatically unless AUTO_MIGRATE_ON_STARTUP=true. ' +
-            'Execute "node migrate.js --status" followed by "node migrate.js --apply" during your controlled maintenance window.'
-        );
-        await mysqlDb.close();
-        process.exit(1);
-      }
-      console.log(
-        `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
-      );
-    } else {
-      if (isProdLike && autoMigrateOnStartup) {
-        console.warn('[AURUM-WARN] AUTO_MIGRATE_ON_STARTUP=true enabled; executing controlled schema migration during startup...');
-      } else {
-        console.log('[AURUM] Executing MySQL/MariaDB Schema Migration & Version Check...');
-      }
-      const migrationRes = await mysqlDb.runSchemaMigration();
-      console.log(
-        `[AURUM] Schema Migration Status: ${migrationRes.alreadyApplied ? 'Up to date' : 'Applied'} (Version: ${migrationRes.version})`
-      );
+    console.log('[AURUM] Verifying MySQL/MariaDB Schema State (Read-Only Startup Guard — Auto-Migration Disabled)...');
+    const verification = await mysqlDb.verifyMigrationState();
+    const policy = evaluateStartupMigrationPolicy({ env: process.env, verification });
+    if (!policy.allowed) {
+      console.error(policy.reason);
+      await mysqlDb.close();
+      process.exit(1);
     }
+    console.log(
+      `[AURUM] Schema Verification Passed: ${verification.appliedCount}/${verification.totalMigrations} migrations verified (Version: ${verification.latestTargetVersion})`
+    );
   } else {
     if (!runtimeConfig.sqlitePermitted) {
       throw new Error(

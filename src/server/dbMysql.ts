@@ -25,28 +25,42 @@ import {
 import {
   assertSafeV24BackupSourceConfig,
   executeV24RecoveryFromBackup,
+  extractQueryRows,
   inspectV24ArchiveState,
+  isAllowedV24DropColumnStatement,
+  planV24FreshInstallRecovery,
   planV24RecoveryFromBackup,
   recoverAndCertifyV24Archive,
   V24ArchiveError,
+  V24_ARCHIVE_INCOMPLETE_ID,
+  V24_ARCHIVE_STATE_TABLE,
+  V24_ARCHIVE_TABLE,
   V24_MIGRATION_VERSION,
+  V25_MIGRATION_VERSION,
   type V24ArchiveClassification,
   type V24ArchiveConflict,
   type V24ArchiveInspectionReport,
   type V24ArchiveRecoveryResult,
   type V24BackupRecoveryApplyResult,
   type V24BackupRecoveryPlan,
+  type V24FreshInstallRecoveryPlan,
+  type V24FreshInstallRecoveryResult,
+  type V24FreshInstallVerification,
 } from './v24ReferralArchive.ts';
 
 export {
   V24ArchiveError,
   V24_MIGRATION_VERSION,
+  V25_MIGRATION_VERSION,
   type V24ArchiveClassification,
   type V24ArchiveConflict,
   type V24ArchiveInspectionReport,
   type V24ArchiveRecoveryResult,
   type V24BackupRecoveryApplyResult,
   type V24BackupRecoveryPlan,
+  type V24FreshInstallRecoveryPlan,
+  type V24FreshInstallRecoveryResult,
+  type V24FreshInstallVerification,
 };
 
 export interface MysqlConfig {
@@ -169,6 +183,101 @@ export interface MysqlDatabaseOptions {
   poolFactory?: (options: mysql.PoolOptions) => Pool;
 }
 
+export interface StartupMigrationPolicyDecision {
+  allowed: boolean;
+  errorCode?:
+    | 'AUTO_MIGRATE_PROHIBITED'
+    | 'CHECKSUM_MISMATCH'
+    | 'MANIFEST_MISMATCH'
+    | 'MISSING_FILES'
+    | 'PARTIAL_MIGRATIONS'
+    | 'V24_BLOCKING'
+    | 'PENDING_MIGRATIONS';
+  reason?: string;
+}
+
+/**
+ * Authoritative HTTP startup migration guard.
+ * Refuses `AUTO_MIGRATE_ON_STARTUP=true` in all environments and requires explicit CLI migrations
+ * (`node migrate.js --status` / `node migrate.js --apply`) before the HTTP server starts.
+ */
+export function evaluateStartupMigrationPolicy(params: {
+  env?: Record<string, string | undefined>;
+  verification?: MigrationVerificationResult;
+}): StartupMigrationPolicyDecision {
+  const env = params.env || process.env;
+  if (String(env.AUTO_MIGRATE_ON_STARTUP ?? '').trim().toLowerCase() === 'true') {
+    return {
+      allowed: false,
+      errorCode: 'AUTO_MIGRATE_PROHIBITED',
+      reason:
+        '[AURUM-FATAL] STARTUP REFUSED: AUTO_MIGRATE_ON_STARTUP=true is prohibited. ' +
+        'Database schema migrations must remain explicit and never execute automatically at application startup. ' +
+        'Unset AUTO_MIGRATE_ON_STARTUP and run "node migrate.js --status" followed by "node migrate.js --apply".',
+    };
+  }
+
+  const verification = params.verification;
+  if (!verification) {
+    return { allowed: true };
+  }
+
+  if (verification.checksumMismatches.length > 0) {
+    return {
+      allowed: false,
+      errorCode: 'CHECKSUM_MISMATCH',
+      reason: `[AURUM-FATAL] STARTUP REFUSED: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`,
+    };
+  }
+  if (verification.manifestChecksumMismatches.length > 0) {
+    return {
+      allowed: false,
+      errorCode: 'MANIFEST_MISMATCH',
+      reason: `[AURUM-FATAL] STARTUP REFUSED: Migration file checksum mismatch against db/MIGRATION_CHECKSUMS.sha256: ${JSON.stringify(verification.manifestChecksumMismatches)}`,
+    };
+  }
+  if (verification.missingFiles.length > 0) {
+    return {
+      allowed: false,
+      errorCode: 'MISSING_FILES',
+      reason: `[AURUM-FATAL] STARTUP REFUSED: Required migration files missing: ${verification.missingFiles.join(', ')}`,
+    };
+  }
+  if (verification.partialMigrations.length > 0) {
+    return {
+      allowed: false,
+      errorCode: 'PARTIAL_MIGRATIONS',
+      reason:
+        `[AURUM-FATAL] STARTUP REFUSED: Incomplete or failed migration run(s) detected: ${JSON.stringify(verification.partialMigrations)}. ` +
+        'Inspect schema state with "node migrate.js --status" before restarting.',
+    };
+  }
+  const v24Class = verification.v24ArchiveStatus?.classification;
+  if (
+    v24Class === 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED' ||
+    v24Class === 'V24_APPLIED_ARCHIVE_UNCERTIFIED'
+  ) {
+    return {
+      allowed: false,
+      errorCode: 'V24_BLOCKING',
+      reason:
+        `[AURUM-FATAL] STARTUP REFUSED: V24 state is ${v24Class}. ` +
+        'Inspect with "node migrate.js --status" or recover via "node migrate.js --recover-v24-fresh-install" (fresh install) / "--recover-v24-plan" (historical backup).',
+    };
+  }
+  if (!verification.schemaMigrationsTableExists || verification.pendingVersions.length > 0) {
+    return {
+      allowed: false,
+      errorCode: 'PENDING_MIGRATIONS',
+      reason:
+        `[AURUM-FATAL] STARTUP REFUSED: Database schema is not at target version (${verification.latestTargetVersion}). ` +
+        `Pending migrations: ${verification.pendingVersions.join(', ') || 'schema_migrations table missing'}. ` +
+        'Automatic migration at startup is disabled. Execute "node migrate.js --status" followed by "node migrate.js --apply".',
+    };
+  }
+  return { allowed: true };
+}
+
 export class MysqlDatabase {
   private pool: Pool | null = null;
   private overrides?: Partial<MysqlConfig>;
@@ -178,6 +287,14 @@ export class MysqlDatabase {
   private certifiedV24Connections = new WeakMap<
     object,
     { report: V24ArchiveInspectionReport; certifiedAt: number }
+  >();
+  private verifiedFreshInstallV24Connections = new WeakMap<
+    object,
+    {
+      report: V24ArchiveInspectionReport;
+      verifiedAt: number;
+      explicitOperatorFreshInstallRecovery: boolean;
+    }
   >();
 
   constructor(config?: Partial<MysqlConfig>, options?: MysqlDatabaseOptions) {
@@ -815,17 +932,143 @@ export class MysqlDatabase {
     );
   }
 
+  public isConnectionVerifiedFreshInstallForV24Ddl(conn: PoolConnection): boolean {
+    if (!conn || typeof conn !== 'object') return false;
+    const entry = this.verifiedFreshInstallV24Connections.get(conn);
+    if (!entry) return false;
+    const r = entry.report;
+    return (
+      r.classification !== 'NOT_APPLICABLE_PRE_V4' &&
+      r.freshInstallVerification.verified === true &&
+      !r.freshInstallVerification.hasHistoricalRecords &&
+      r.conflicts.length === 0 &&
+      r.digestVerified !== false &&
+      (r.classification === 'FRESH_INSTALL_NO_HISTORICAL_RECORDS' ||
+        entry.explicitOperatorFreshInstallRecovery === true)
+    );
+  }
+
   public assertConnectionCertifiedForV24Ddl(conn: PoolConnection, statement?: string): void {
-    if (!this.isConnectionCertifiedForV24Ddl(conn)) {
+    if (!this.isConnectionCertifiedForV24Ddl(conn) && !this.isConnectionVerifiedFreshInstallForV24Ddl(conn)) {
       throw new Error(
-        `[AURUM-REFERRAL-ARCHIVE] Refusing V24 destructive DDL: programmatic archive certification has not completed on this migration connection.${statement ? ` Blocked statement: ${statement.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`
+        `[AURUM-REFERRAL-ARCHIVE] Refusing V24 destructive DDL: programmatic archive certification has not completed on this migration connection (and connection is not a verified fresh install).${statement ? ` Blocked statement: ${statement.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`
       );
     }
   }
 
   public async executeV24MigrationStatement(conn: PoolConnection, stmt: string): Promise<any> {
     this.assertConnectionCertifiedForV24Ddl(conn, stmt);
+    if (this.isConnectionCertifiedForV24Ddl(conn)) {
+      return await conn.query(stmt);
+    }
+    // Verified fresh-install connection: never run SQL guard expecting fabricated V24_ARCHIVE_COMPLETE marker,
+    // and strictly allow ONLY V24 DROP COLUMN IF EXISTS statements.
+    if (/v24_archive_preflight_guard/i.test(stmt)) {
+      return [[{ v24_archive_preflight_guard: 'AURUM_V24_FRESH_INSTALL_VERIFIED_SKIPPED' }], []];
+    }
+    if (!isAllowedV24DropColumnStatement(stmt)) {
+      throw new Error(
+        `[AURUM-REFERRAL-ARCHIVE] Refusing unapproved SQL statement in V24 fresh-install mode: ${stmt.replace(/\s+/g, ' ').slice(0, 120)}`
+      );
+    }
     return await conn.query(stmt);
+  }
+
+  /**
+   * Read-only V25 preflight guard verifying that `wallet_withdrawal_requests.status`
+   * and `wallet_withdrawal_events.{action, from_status, to_status}` contain zero NULL,
+   * empty, or >48-character values before V25 runs `MODIFY COLUMN ... VARCHAR(48) NOT NULL`.
+   */
+  public async verifyV25StatusColumnSafety(externalConn?: PoolConnection): Promise<{
+    safe: boolean;
+    checkedTables: string[];
+    maxStatusLength: number;
+    maxEventLength: number;
+    invalidRows: Array<{ table: string; column: string; count: number }>;
+  }> {
+    if (!externalConn && (!this.pool || !this.isConnected)) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const conn = externalConn ?? (await this.pool!.getConnection());
+    try {
+      const checkedTables: string[] = [];
+      const invalidRows: Array<{ table: string; column: string; count: number }> = [];
+      let maxStatusLength = 0;
+      let maxEventLength = 0;
+
+      const reqTableRows = extractQueryRows(await conn.query("SHOW TABLES LIKE 'wallet_withdrawal_requests'"));
+      if (reqTableRows.length > 0) {
+        checkedTables.push('wallet_withdrawal_requests');
+        const rows = extractQueryRows(
+          await conn.query(
+            `SELECT
+               SUM(CASE WHEN status IS NULL OR TRIM(status) = '' THEN 1 ELSE 0 END) AS empty_cnt,
+               SUM(CASE WHEN CHAR_LENGTH(status) > 48 THEN 1 ELSE 0 END) AS overlen_cnt,
+               COALESCE(MAX(CHAR_LENGTH(status)), 0) AS max_len
+             FROM wallet_withdrawal_requests`
+          )
+        );
+        const first = rows[0] || {};
+        const emptyCnt = Number(first.empty_cnt || 0);
+        const overLenCnt = Number(first.overlen_cnt || 0);
+        maxStatusLength = Math.max(maxStatusLength, Number(first.max_len || 0));
+        if (emptyCnt > 0 || overLenCnt > 0) {
+          invalidRows.push({
+            table: 'wallet_withdrawal_requests',
+            column: 'status',
+            count: emptyCnt + overLenCnt,
+          });
+        }
+      }
+
+      const evtTableRows = extractQueryRows(await conn.query("SHOW TABLES LIKE 'wallet_withdrawal_events'"));
+      if (evtTableRows.length > 0) {
+        checkedTables.push('wallet_withdrawal_events');
+        const rows = extractQueryRows(
+          await conn.query(
+            `SELECT
+               SUM(CASE WHEN action IS NULL OR TRIM(action) = '' OR CHAR_LENGTH(action) > 48 THEN 1 ELSE 0 END) AS bad_action_cnt,
+               SUM(CASE WHEN from_status IS NULL OR TRIM(from_status) = '' OR CHAR_LENGTH(from_status) > 48 THEN 1 ELSE 0 END) AS bad_from_cnt,
+               SUM(CASE WHEN to_status IS NULL OR TRIM(to_status) = '' OR CHAR_LENGTH(to_status) > 48 THEN 1 ELSE 0 END) AS bad_to_cnt,
+               COALESCE(MAX(GREATEST(CHAR_LENGTH(COALESCE(action, '')), CHAR_LENGTH(COALESCE(from_status, '')), CHAR_LENGTH(COALESCE(to_status, '')))), 0) AS max_len
+             FROM wallet_withdrawal_events`
+          )
+        );
+        const first = rows[0] || {};
+        const badAction = Number(first.bad_action_cnt || 0);
+        const badFrom = Number(first.bad_from_cnt || 0);
+        const badTo = Number(first.bad_to_cnt || 0);
+        maxEventLength = Math.max(maxEventLength, Number(first.max_len || 0));
+        if (badAction > 0) {
+          invalidRows.push({ table: 'wallet_withdrawal_events', column: 'action', count: badAction });
+        }
+        if (badFrom > 0) {
+          invalidRows.push({ table: 'wallet_withdrawal_events', column: 'from_status', count: badFrom });
+        }
+        if (badTo > 0) {
+          invalidRows.push({ table: 'wallet_withdrawal_events', column: 'to_status', count: badTo });
+        }
+      }
+
+      if (invalidRows.length > 0) {
+        const desc = invalidRows.map((i) => `${i.table}.${i.column} (${i.count} row(s))`).join(', ');
+        throw new Error(
+          `[AURUM-MIGRATION-HALT] Refusing V25 status-column modification: found NULL, empty, or >48-char values in ${desc} that would be truncated or fail NOT NULL constraint.`
+        );
+      }
+
+      return {
+        safe: true,
+        checkedTables,
+        maxStatusLength,
+        maxEventLength,
+        invalidRows,
+      };
+    } finally {
+      if (!externalConn) {
+        conn.release();
+      }
+    }
   }
 
   private async runAndRecordV24CertificationOnConnection(
@@ -999,6 +1242,204 @@ export class MysqlDatabase {
       targetConn.release();
       if (backupConn) backupConn.release();
       await backupPool.end().catch(() => {});
+    }
+  }
+
+  /**
+   * Generates a strictly read-only V24 fresh-install recovery plan verifying that zero
+   * historical/financial/customer/referral records exist and only system default configuration remains.
+   */
+  public async planV24FreshInstallRecovery(): Promise<V24FreshInstallRecoveryPlan> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const conn = await this.pool.getConnection();
+    try {
+      return await planV24FreshInstallRecovery(conn);
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Completes V24 on an independently verified fresh installation without backup restoration
+   * and without fabricating archive rows, digests, or certification markers.
+   */
+  public async applyV24FreshInstallRecovery(options: {
+    approvedByOperator: boolean;
+    allowPartialResume?: boolean;
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void;
+  }): Promise<V24FreshInstallRecoveryResult> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    if (options.approvedByOperator !== true) {
+      const report = await this.inspectV24ArchiveState();
+      throw new V24ArchiveError(
+        'V24_ARCHIVE_BACKUP_REQUIRED',
+        '[AURUM-V24-FRESH-INSTALL] Explicit operator confirmation (--confirm-v24-fresh-install) is required to apply V24 fresh-install recovery.',
+        report
+      );
+    }
+
+    const migrationPlan = this.getMigrationPlan();
+    const v24Step = migrationPlan.find((s) => s.version === V24_MIGRATION_VERSION);
+    if (!v24Step) {
+      throw new Error(`Migration step ${V24_MIGRATION_VERSION} not found in migration plan.`);
+    }
+    const v24FilePath = this.resolveMigrationFile(v24Step.relativeParts);
+    if (!v24FilePath) {
+      throw new Error(`Migration file not found for ${V24_MIGRATION_VERSION}.`);
+    }
+    const v24SqlContent = fs.readFileSync(v24FilePath, 'utf-8');
+    const v24Checksum = crypto.createHash('sha256').update(v24SqlContent).digest('hex');
+
+    const precheck = await this.verifyMigrationState();
+    if (precheck.checksumMismatches.length > 0) {
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Checksum mismatch detected for previously applied migration(s). Refusing V24 fresh-install recovery.`
+      );
+    }
+    if (precheck.manifestChecksumMismatches.length > 0) {
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Manifest checksum mismatch detected against db/MIGRATION_CHECKSUMS.sha256. Refusing V24 fresh-install recovery.`
+      );
+    }
+    const nonV24Partials = precheck.partialMigrations.filter(
+      (p) => p.version !== V24_MIGRATION_VERSION
+    );
+    if (nonV24Partials.length > 0) {
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Unresolved partial migration(s) detected outside V24 (${nonV24Partials.map((p) => p.version).join(', ')}). Resolve those first.`
+      );
+    }
+    const v24Partial = precheck.partialMigrations.find(
+      (p) => p.version === V24_MIGRATION_VERSION
+    );
+    if (v24Partial && !options.allowPartialResume) {
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Partial/failed V24 run detected (${v24Partial.status} at ${v24Partial.lastStatementIndex}/${v24Partial.totalStatements}). Pass "--resume-partial" after reviewing "--recover-v24-fresh-install".`
+      );
+    }
+
+    const conn = await this.pool.getConnection();
+    try {
+      const plan = await planV24FreshInstallRecovery(conn);
+      if (!plan.canApply) {
+        const report = await inspectV24ArchiveState(conn);
+        throw new V24ArchiveError(
+          report.conflicts.length > 0 ? 'V24_ARCHIVE_CONFLICT' : 'V24_ARCHIVE_BACKUP_REQUIRED',
+          `[AURUM-V24-FRESH-INSTALL] Refusing fresh-install recovery: ${plan.blockers.join(' ')}`,
+          report
+        );
+      }
+
+      const preReport = await inspectV24ArchiveState(conn);
+      let clearedStaleIncompleteMarker = false;
+      if (preReport.archiveTableExists && preReport.hasIncompleteMarker) {
+        const delSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+        await conn.query(delSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_INCOMPLETE_ID]);
+        clearedStaleIncompleteMarker = true;
+        options.onDdlExecuted?.(delSql, {
+          phase: 'v24_fresh_install_cleanup',
+          version: V24_MIGRATION_VERSION,
+          order: 24,
+        });
+      }
+
+      this.verifiedFreshInstallV24Connections.set(conn, {
+        report: preReport,
+        verifiedAt: Date.now(),
+        explicitOperatorFreshInstallRecovery: true,
+      });
+
+      const dropStatements: string[] = [];
+      for (const col of plan.remainingCampaignLegacyColumns) {
+        dropStatements.push(`ALTER TABLE referral_campaigns DROP COLUMN IF EXISTS ${col}`);
+      }
+      for (const col of plan.remainingReferralLegacyColumns) {
+        dropStatements.push(`ALTER TABLE referrals DROP COLUMN IF EXISTS ${col}`);
+      }
+
+      let droppedStatementsCount = 0;
+      if (dropStatements.length > 0) {
+        await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+        try {
+          for (const stmt of dropStatements) {
+            await this.executeV24MigrationStatement(conn, stmt);
+            droppedStatementsCount++;
+            options.onDdlExecuted?.(stmt, {
+              phase: 'v24_fresh_install_ddl',
+              version: V24_MIGRATION_VERSION,
+              order: 24,
+            });
+          }
+        } finally {
+          await conn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+        }
+      }
+
+      let recordedV24Migration = false;
+      if (!plan.v24RecordedInSchemaMigrations) {
+        if (precheck.schemaMigrationRunsTableExists) {
+          const allV24Stmts = this.splitSqlStatements(v24SqlContent).length;
+          await conn.query(
+            `INSERT INTO schema_migration_runs (version, name, checksum, status, statements_executed, total_statements, last_statement_index, error_message, started_at, updated_at, completed_at)
+             VALUES (?, ?, ?, 'COMPLETED', ?, ?, ?, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE
+               status = 'COMPLETED',
+               statements_executed = VALUES(statements_executed),
+               total_statements = VALUES(total_statements),
+               last_statement_index = VALUES(last_statement_index),
+               error_message = NULL,
+               completed_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP`,
+            [V24_MIGRATION_VERSION, v24Step.name, v24Checksum, allV24Stmts, allV24Stmts, allV24Stmts]
+          );
+        }
+        await conn.query(
+          'INSERT IGNORE INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
+          [V24_MIGRATION_VERSION, v24Step.name, v24Checksum]
+        );
+        recordedV24Migration = true;
+      }
+
+      const postReport = await inspectV24ArchiveState(conn);
+      const validPostClass =
+        postReport.classification === 'V24_APPLIED_FRESH_INSTALL_VERIFIED' ||
+        postReport.classification === 'V24_APPLIED_ARCHIVE_VERIFIED';
+      if (!validPostClass) {
+        throw new V24ArchiveError(
+          'V24_ARCHIVE_CERTIFICATION_FAILED',
+          `[AURUM-V24-FRESH-INSTALL] Post-recovery classification did not reach verified fresh-install state (${postReport.classification}): ${postReport.reasons.join(' ')}`,
+          postReport
+        );
+      }
+
+      const applied =
+        clearedStaleIncompleteMarker || droppedStatementsCount > 0 || recordedV24Migration;
+
+      return {
+        mode: 'FRESH_INSTALL_APPLY',
+        applied,
+        clearedStaleIncompleteMarker,
+        droppedStatementsCount,
+        recordedV24Migration,
+        postReport,
+        summaryLines: [
+          `V24 Fresh-Install Recovery ${applied ? 'Applied' : 'Verified (No Changes Needed)'}`,
+          `  Fresh Install Mode     : ${postReport.freshInstallVerification.mode}`,
+          `  Post Classification    : ${postReport.classification}`,
+          `  Cleared Stale Marker   : ${String(clearedStaleIncompleteMarker)}`,
+          `  Dropped Legacy Columns : ${droppedStatementsCount}`,
+          `  Recorded V24 Migration : ${String(recordedV24Migration)}`,
+          `  Fabricated Archive Data: NONE`,
+          `  Next Step              : Run "node migrate.js --status" and "node migrate.js --apply" to apply any pending V25 migration.`,
+        ],
+      };
+    } finally {
+      this.verifiedFreshInstallV24Connections.delete(conn);
+      conn.release();
     }
   }
   /**
@@ -1181,11 +1622,43 @@ export class MysqlDatabase {
         const isV24Migration =
           fileRel.endsWith('024_clean_usd_referral_schema.sql') ||
           step.version === V24_MIGRATION_VERSION;
+        const isV25Migration =
+          fileRel.endsWith('025_wallet_hardening_idempotency_and_reversal_proof.sql') ||
+          step.version === V25_MIGRATION_VERSION;
 
         if (isV24Migration) {
           this.certifiedV24Connections.delete(conn);
-          await this.archiveLegacyReferralEvidenceBeforeV24(conn, onDdlExecuted);
-          this.assertConnectionCertifiedForV24Ddl(conn);
+          this.verifiedFreshInstallV24Connections.delete(conn);
+          const liveV24Report = await inspectV24ArchiveState(conn);
+          if (
+            liveV24Report.classification === 'FRESH_INSTALL_NO_HISTORICAL_RECORDS' &&
+            liveV24Report.freshInstallVerification.verified &&
+            !liveV24Report.freshInstallVerification.hasHistoricalRecords &&
+            liveV24Report.conflicts.length === 0 &&
+            liveV24Report.digestVerified !== false
+          ) {
+            if (liveV24Report.archiveTableExists && liveV24Report.hasIncompleteMarker) {
+              const delSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+              await conn.query(delSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_INCOMPLETE_ID]);
+              onDdlExecuted?.(delSql, {
+                phase: 'v24_fresh_install_cleanup',
+                version: V24_MIGRATION_VERSION,
+                order: 24,
+              });
+            }
+            this.verifiedFreshInstallV24Connections.set(conn, {
+              report: liveV24Report,
+              verifiedAt: Date.now(),
+              explicitOperatorFreshInstallRecovery: false,
+            });
+          } else {
+            await this.archiveLegacyReferralEvidenceBeforeV24(conn, onDdlExecuted);
+            this.assertConnectionCertifiedForV24Ddl(conn);
+          }
+        }
+
+        if (isV25Migration) {
+          await this.verifyV25StatusColumnSafety(conn);
         }
 
         const statements = this.splitSqlStatements(sqlContent);
@@ -1296,6 +1769,7 @@ export class MysqlDatabase {
       };
     } finally {
       this.certifiedV24Connections.delete(conn);
+      this.verifiedFreshInstallV24Connections.delete(conn);
       conn.release();
     }
   }

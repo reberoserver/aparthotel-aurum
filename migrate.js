@@ -79,6 +79,10 @@ if (args.includes('--help') || args.includes('-h')) {
       '  node migrate.js --dry-run                  Verify checksums and inspect pending statements without executing SQL',
       '  node migrate.js --apply                    Execute pending migrations sequentially (halts on partial/failed runs)',
       '  node migrate.js --apply --resume-partial   Resume after manual DB verification of an incomplete/failed migration run',
+      '  node migrate.js --recover-v24-fresh-install',
+      '                                             Read-only verification checking whether DB is a verified fresh install eligible for V24 without backup',
+      '  node migrate.js --recover-v24-fresh-install --confirm-v24-fresh-install [--resume-partial]',
+      '                                             Complete V24 on a verified fresh install without fabricating archive rows, digests, or markers',
       '  node migrate.js --recover-v24-plan --backup-db=<db>',
       '                                             Read-only plan verifying a separate pre-V24 backup copy for V24 archive recovery',
       '  node migrate.js --recover-v24-apply --backup-db=<db> --confirm-v24-backup-recovery --plan-digest=<sha256>',
@@ -94,6 +98,8 @@ const KNOWN_EXACT_FLAGS = new Set([
   '--dry-run',
   '--apply',
   '--resume-partial',
+  '--recover-v24-fresh-install',
+  '--confirm-v24-fresh-install',
   '--recover-v24-plan',
   '--recover-v24-apply',
   '--confirm-v24-backup-recovery',
@@ -133,9 +139,12 @@ const resumePartial = flagSet.has('--resume-partial');
 const backupDbArg = readFlagValue(args, '--backup-db');
 const planDigestArg = readFlagValue(args, '--plan-digest');
 const confirmV24BackupRecovery = flagSet.has('--confirm-v24-backup-recovery');
+const confirmV24FreshInstall = flagSet.has('--confirm-v24-fresh-install');
 
 let action = 'status';
-if (flagSet.has('--recover-v24-apply')) {
+if (flagSet.has('--recover-v24-fresh-install')) {
+  action = 'recover-v24-fresh-install';
+} else if (flagSet.has('--recover-v24-apply')) {
   action = 'recover-v24-apply';
 } else if (flagSet.has('--recover-v24-plan')) {
   action = 'recover-v24-plan';
@@ -170,5 +179,8 @@ if (planDigestArg) {
 }
 if (confirmV24BackupRecovery) {
   process.env.AURUM_V24_CONFIRM_RECOVERY = 'true';
+}
+if (confirmV24FreshInstall) {
+  process.env.AURUM_V24_CONFIRM_FRESH_INSTALL = 'true';
 }
 require(serverBundlePath);

@@ -35,13 +35,110 @@ export const V24_REFERRAL_REQUIRED_LEGACY_COLUMNS = [
   ...V24_REFERRAL_DROPPED_COLUMNS,
 ] as const;
 
+export const V24_SYSTEM_DEFAULT_CAMPAIGN_IDS = [
+  'ref_camp_default',
+  'ref_camp_usd_default',
+] as const;
+
+export const V24_SYSTEM_DEFAULT_MARKETING_ACCOUNT_IDS = [
+  'mkt_ref_main',
+  'ref_mkt_usd',
+] as const;
+
+/**
+ * All V1-V23 customer, operational, financial, payout, task, client, company-fund,
+ * referral, and audit tables that MUST exist and have strictly 0 rows before a database
+ * can be independently verified as a fresh installation with zero historical records.
+ */
+export const V24_FRESH_INSTALL_REQUIRED_EMPTY_TABLES = [
+  'users',
+  'user_profiles',
+  'user_kyc',
+  'login_sessions',
+  'external_clients',
+  'wallets',
+  'wallet_transactions',
+  'wallet_deposit_requests',
+  'wallet_deposit_events',
+  'wallet_withdrawal_requests',
+  'wallet_withdrawal_events',
+  'wallet_adjustment_requests',
+  'wallet_freeze_history',
+  'wallet_statements',
+  'subscriptions',
+  'membership_payments',
+  'subscription_events',
+  'payment_attempts',
+  'reconciliation_records',
+  'tasks',
+  'task_budgets',
+  'task_reward_rules',
+  'task_assignments',
+  'task_submissions',
+  'task_reviews',
+  'task_approval_events',
+  'reward_approvals',
+  'payout_batches',
+  'payout_items',
+  'client_funding_accounts',
+  'client_deposits',
+  'client_funding_transactions',
+  'company_funds',
+  'company_fund_transactions',
+  'company_fund_events',
+  'referral_profiles',
+  'referral_marketing_transactions',
+  'referrals',
+  'referral_rewards',
+  'referral_events',
+  'referral_purchase_commissions',
+  'fraud_flags',
+  'disputes',
+  'audit_logs',
+  'admin_audit_logs',
+] as const;
+
+export const V24_FRESH_INSTALL_REQUIRED_CONFIG_TABLES = [
+  'referral_campaigns',
+  'referral_marketing_accounts',
+] as const;
+
+export const V24_FRESH_INSTALL_OPTIONAL_EMPTY_TABLES = [
+  'financial_idempotency_keys',
+] as const;
+
+export const V25_MIGRATION_VERSION = '2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof';
+
 export type V24ArchiveClassification =
   | 'NOT_APPLICABLE_PRE_V4'
   | 'ARCHIVE_COMPLETE_VERIFIED'
   | 'ARCHIVE_INCOMPLETE_RECOVERABLE'
   | 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED'
+  | 'FRESH_INSTALL_NO_HISTORICAL_RECORDS'
   | 'V24_APPLIED_ARCHIVE_VERIFIED'
+  | 'V24_APPLIED_FRESH_INSTALL_VERIFIED'
   | 'V24_APPLIED_ARCHIVE_UNCERTIFIED';
+
+export interface V24FreshInstallVerification {
+  verified: boolean;
+  mode: 'TRULY_EMPTY' | 'DEFAULT_SYSTEM_CONFIG_ONLY' | 'NOT_FRESH';
+  hasHistoricalRecords: boolean;
+  missingRequiredTables: string[];
+  nonEmptyHistoricalTables: Array<{ table: string; rowCount: number }>;
+  unexpectedReferralCampaignIds: string[];
+  defaultCampaignIdsPresent: string[];
+  refCampDefaultVerifiedAsSystemDefault: boolean | null;
+  unexpectedMarketingAccountIds: string[];
+  nonZeroMarketingAccounts: Array<{
+    id: string;
+    totalAllocated: string;
+    availableBalance: string;
+    reservedBalance: string;
+    disbursedBalance: string;
+  }>;
+  unexpectedArchiveRecordsCount: number;
+  reasons: string[];
+}
 
 export interface V24SqlQueryable {
   query(sql: string, params?: any[]): Promise<[any, any] | any>;
@@ -88,6 +185,7 @@ export interface V24ArchiveInspectionReport {
   digestVerified: boolean | null;
   canProceedWithV24Ddl: boolean;
   requiresBackupRestoration: boolean;
+  freshInstallVerification: V24FreshInstallVerification;
   campaigns: V24TableArchiveAssessment;
   referrals: V24TableArchiveAssessment;
   conflicts: V24ArchiveConflict[];
@@ -420,6 +518,338 @@ function isLegacyOrPreV24UnarchivedRow(
   return false;
 }
 
+async function listAllTables(conn: V24SqlQueryable): Promise<Set<string>> {
+  const rows = extractQueryRows(await conn.query('SHOW TABLES'));
+  const tables = new Set<string>();
+  for (const row of rows) {
+    for (const val of Object.values(row || {})) {
+      const name = String(val || '').trim().toLowerCase();
+      if (name) tables.add(name);
+    }
+  }
+  return tables;
+}
+
+function parseExactCountRow(rows: any[]): number | null {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const first = rows[0];
+  if (!first || typeof first !== 'object') return null;
+  const raw =
+    first.cnt ??
+    first.CNT ??
+    first.count ??
+    first.COUNT ??
+    Object.values(first)[0];
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 0) return null;
+  return num;
+}
+
+/**
+ * Strictly read-only verification proving whether the connected MariaDB/MySQL database
+ * is a fresh installation containing zero customer, wallet, financial, task, client,
+ * deposit, withdrawal, referral, or historical ledger records, and at most known
+ * system default referral/marketing configuration singletons.
+ *
+ * Fail-closed: if ANY required V1-V23 table is missing from `SHOW TABLES` or fails to
+ * return an exact row count, returns `verified: false`. Never assumes missing = empty.
+ */
+export async function verifyFreshInstallState(
+  conn: V24SqlQueryable,
+  context?: {
+    v25RecordedInSchemaMigrations?: boolean;
+    conflictsCount?: number;
+    digestVerified?: boolean | null;
+    archiveTableExists?: boolean;
+    archivedCampaignRows?: V24ArchivedRecordRow[];
+    archivedReferralRows?: V24ArchivedRecordRow[];
+  }
+): Promise<V24FreshInstallVerification> {
+  const existingTables = await listAllTables(conn);
+  const missingRequiredTables: string[] = [];
+  const nonEmptyHistoricalTables: Array<{ table: string; rowCount: number }> = [];
+  const unexpectedReferralCampaignIds: string[] = [];
+  const defaultCampaignIdsPresent: string[] = [];
+  let refCampDefaultVerifiedAsSystemDefault: boolean | null = null;
+  const unexpectedMarketingAccountIds: string[] = [];
+  const nonZeroMarketingAccounts: Array<{
+    id: string;
+    totalAllocated: string;
+    availableBalance: string;
+    reservedBalance: string;
+    disbursedBalance: string;
+  }> = [];
+  const reasons: string[] = [];
+  let hasHistoricalRecords = false;
+
+  const requiredTables = [
+    ...V24_FRESH_INSTALL_REQUIRED_EMPTY_TABLES,
+    ...V24_FRESH_INSTALL_REQUIRED_CONFIG_TABLES,
+    ...(context?.v25RecordedInSchemaMigrations ? V24_FRESH_INSTALL_OPTIONAL_EMPTY_TABLES : []),
+  ];
+
+  for (const tbl of requiredTables) {
+    if (!existingTables.has(tbl)) {
+      missingRequiredTables.push(tbl);
+    }
+  }
+
+  if (missingRequiredTables.length > 0) {
+    reasons.push(
+      `Cannot verify fresh-install state: missing or uninspectable required table(s): ${missingRequiredTables.slice(0, 8).join(', ')}${missingRequiredTables.length > 8 ? ` (+${missingRequiredTables.length - 8} more)` : ''}.`
+    );
+  }
+
+  const tablesToVerifyZero = [
+    ...V24_FRESH_INSTALL_REQUIRED_EMPTY_TABLES.filter((tbl) => existingTables.has(tbl)),
+    ...V24_FRESH_INSTALL_OPTIONAL_EMPTY_TABLES.filter((tbl) => existingTables.has(tbl)),
+  ];
+
+  for (const tbl of tablesToVerifyZero) {
+    const countRows = extractQueryRows(
+      await conn.query(`SELECT COUNT(*) AS cnt FROM \`${tbl}\``)
+    );
+    const cnt = parseExactCountRow(countRows);
+    if (cnt === null) {
+      missingRequiredTables.push(tbl);
+      reasons.push(`Cannot verify row count for table '${tbl}'.`);
+      continue;
+    }
+    if (cnt > 0) {
+      nonEmptyHistoricalTables.push({ table: tbl, rowCount: cnt });
+      hasHistoricalRecords = true;
+    }
+  }
+
+  if (nonEmptyHistoricalTables.length > 0) {
+    reasons.push(
+      `Non-empty operational/financial/customer table(s) detected: ${nonEmptyHistoricalTables
+        .slice(0, 6)
+        .map((t) => `${t.table}(${t.rowCount})`)
+        .join(', ')}.`
+    );
+  }
+
+  // Verify referral_marketing_accounts only contains zero-balance system default singletons
+  let marketingAccountCount = 0;
+  if (existingTables.has('referral_marketing_accounts')) {
+    const mktColsMeta = await readTableColumns(conn, 'referral_marketing_accounts');
+    const selectFields = ['id'];
+    if (mktColsMeta.columns.has('currency')) selectFields.push('currency');
+    for (const balCol of [
+      'total_allocated',
+      'available_balance',
+      'reserved_balance',
+      'disbursed_balance',
+    ]) {
+      if (mktColsMeta.columns.has(balCol)) {
+        selectFields.push(`CAST(\`${balCol}\` AS CHAR) AS \`${balCol}\``);
+      }
+    }
+    const mktRows = extractQueryRows(
+      await conn.query(`SELECT ${selectFields.join(', ')} FROM referral_marketing_accounts ORDER BY id ASC`)
+    );
+    marketingAccountCount = mktRows.length;
+    for (const mkt of mktRows) {
+      const mktId = String(mkt.id ?? '').trim();
+      if (!(V24_SYSTEM_DEFAULT_MARKETING_ACCOUNT_IDS as readonly string[]).includes(mktId)) {
+        unexpectedMarketingAccountIds.push(mktId || '(empty)');
+        hasHistoricalRecords = true;
+      }
+      const totalAllocated = normalizeExactNullableBigInt(mkt.total_allocated ?? '0', `mkt#${mktId}.total_allocated`) ?? '0';
+      const availableBalance = normalizeExactNullableBigInt(mkt.available_balance ?? '0', `mkt#${mktId}.available_balance`) ?? '0';
+      const reservedBalance = normalizeExactNullableBigInt(mkt.reserved_balance ?? '0', `mkt#${mktId}.reserved_balance`) ?? '0';
+      const disbursedBalance = normalizeExactNullableBigInt(mkt.disbursed_balance ?? '0', `mkt#${mktId}.disbursed_balance`) ?? '0';
+      if (
+        totalAllocated !== '0' ||
+        availableBalance !== '0' ||
+        reservedBalance !== '0' ||
+        disbursedBalance !== '0'
+      ) {
+        nonZeroMarketingAccounts.push({
+          id: mktId,
+          totalAllocated,
+          availableBalance,
+          reservedBalance,
+          disbursedBalance,
+        });
+        hasHistoricalRecords = true;
+      }
+    }
+    if (unexpectedMarketingAccountIds.length > 0) {
+      reasons.push(
+        `Unexpected non-default referral_marketing_accounts row(s): ${unexpectedMarketingAccountIds.join(', ')}.`
+      );
+    }
+    if (nonZeroMarketingAccounts.length > 0) {
+      reasons.push(
+        `Non-zero referral marketing budget balance(s) detected on account(s): ${nonZeroMarketingAccounts.map((a) => a.id).join(', ')}.`
+      );
+    }
+  }
+
+  // Verify referral_campaigns only contains known system default configuration singletons
+  if (existingTables.has('referral_campaigns')) {
+    const campColsMeta = await readTableColumns(conn, 'referral_campaigns');
+    const campSelectable = [
+      'id',
+      'code',
+      'currency',
+      'bonus_amount_usd_cents',
+      'min_qualifying_task_reward_usd_cents',
+      'bonus_amount_rwf',
+      'min_qualifying_task_reward_rwf',
+      'currency_review_status',
+      'currency_review_notes',
+    ].filter((col) => campColsMeta.columns.has(col));
+
+    if (!campSelectable.includes('id')) {
+      missingRequiredTables.push('referral_campaigns');
+      reasons.push('Table referral_campaigns is missing id column.');
+    } else {
+      const campRows = extractQueryRows(
+        await conn.query(
+          `SELECT ${campSelectable.map(formatV24SelectColumn).join(', ')} FROM referral_campaigns ORDER BY id ASC`
+        )
+      );
+      for (const row of campRows) {
+        const campId = String(row.id ?? '').trim();
+        if (!(V24_SYSTEM_DEFAULT_CAMPAIGN_IDS as readonly string[]).includes(campId)) {
+          unexpectedReferralCampaignIds.push(campId || '(empty)');
+          hasHistoricalRecords = true;
+          continue;
+        }
+        defaultCampaignIdsPresent.push(campId);
+
+        if (campId === 'ref_camp_default') {
+          let isValidDefault = true;
+          if (campColsMeta.columns.has('code')) {
+            const code = String(row.code ?? '').trim();
+            if (code !== 'AURUM_ONE_LEVEL') isValidDefault = false;
+          }
+          if (campColsMeta.columns.has('currency')) {
+            const curr = row.currency === null || row.currency === undefined ? '' : String(row.currency).trim().toUpperCase();
+            if (curr !== '' && curr !== 'RWF') isValidDefault = false;
+          }
+          if (campColsMeta.columns.has('bonus_amount_usd_cents') && row.bonus_amount_usd_cents !== null && row.bonus_amount_usd_cents !== undefined) {
+            isValidDefault = false;
+          }
+          if (campColsMeta.columns.has('bonus_amount_rwf') && row.bonus_amount_rwf !== null && row.bonus_amount_rwf !== undefined) {
+            const bonusRwf = normalizeExactNullableBigInt(row.bonus_amount_rwf, 'ref_camp_default.bonus_amount_rwf');
+            if (bonusRwf !== '2000') isValidDefault = false;
+          }
+          if (campColsMeta.columns.has('min_qualifying_task_reward_rwf') && row.min_qualifying_task_reward_rwf !== null && row.min_qualifying_task_reward_rwf !== undefined) {
+            const minRwf = normalizeExactNullableBigInt(row.min_qualifying_task_reward_rwf, 'ref_camp_default.min_qualifying_task_reward_rwf');
+            if (minRwf !== '1000') isValidDefault = false;
+          }
+          refCampDefaultVerifiedAsSystemDefault = isValidDefault;
+          if (!isValidDefault) {
+            hasHistoricalRecords = true;
+            reasons.push("Campaign 'ref_camp_default' deviates from system default configuration.");
+          }
+        } else if (campId === 'ref_camp_usd_default') {
+          let isValidUsdDefault = true;
+          if (campColsMeta.columns.has('code')) {
+            const code = String(row.code ?? '').trim();
+            if (code !== 'AURUM_ONE_LEVEL_USD') isValidUsdDefault = false;
+          }
+          if (campColsMeta.columns.has('currency')) {
+            const curr = row.currency === null || row.currency === undefined ? '' : String(row.currency).trim().toUpperCase();
+            if (curr !== '' && curr !== 'USD') isValidUsdDefault = false;
+          }
+          if (campColsMeta.columns.has('bonus_amount_usd_cents') && row.bonus_amount_usd_cents !== null && row.bonus_amount_usd_cents !== undefined) {
+            const cents = normalizeExactNullableBigInt(row.bonus_amount_usd_cents, 'ref_camp_usd_default.bonus_amount_usd_cents');
+            if (cents !== '200') isValidUsdDefault = false;
+          }
+          if (campColsMeta.columns.has('min_qualifying_task_reward_usd_cents') && row.min_qualifying_task_reward_usd_cents !== null && row.min_qualifying_task_reward_usd_cents !== undefined) {
+            const minCents = normalizeExactNullableBigInt(row.min_qualifying_task_reward_usd_cents, 'ref_camp_usd_default.min_qualifying_task_reward_usd_cents');
+            if (minCents !== '100') isValidUsdDefault = false;
+          }
+          if (campColsMeta.columns.has('bonus_amount_rwf') && row.bonus_amount_rwf !== null && row.bonus_amount_rwf !== undefined) {
+            const bonusRwf = normalizeExactNullableBigInt(row.bonus_amount_rwf, 'ref_camp_usd_default.bonus_amount_rwf');
+            if (bonusRwf !== '0') isValidUsdDefault = false;
+          }
+          if (!isValidUsdDefault) {
+            hasHistoricalRecords = true;
+            reasons.push("Campaign 'ref_camp_usd_default' deviates from system default configuration.");
+          }
+        }
+      }
+      if (unexpectedReferralCampaignIds.length > 0) {
+        reasons.push(
+          `Non-default referral_campaigns row(s) detected: ${unexpectedReferralCampaignIds.join(', ')}.`
+        );
+      }
+    }
+  }
+
+  // Verify any existing archive rows do not hold historical referrals or custom campaigns
+  let unexpectedArchiveRecordsCount = 0;
+  if (context?.archiveTableExists) {
+    const archivedRefs = context.archivedReferralRows ?? [];
+    const archivedCamps = context.archivedCampaignRows ?? [];
+    const customArchivedCamps = archivedCamps.filter(
+      (c) => !(V24_SYSTEM_DEFAULT_CAMPAIGN_IDS as readonly string[]).includes(String(c.source_id || ''))
+    );
+    unexpectedArchiveRecordsCount = archivedRefs.length + customArchivedCamps.length;
+    if (unexpectedArchiveRecordsCount > 0) {
+      hasHistoricalRecords = true;
+      reasons.push(
+        `Archive table ${V24_ARCHIVE_TABLE} contains ${archivedRefs.length} referral(s) and ${customArchivedCamps.length} non-default campaign record(s).`
+      );
+    }
+  }
+
+  if ((context?.conflictsCount ?? 0) > 0) {
+    reasons.push('Archive-vs-source conflicts detected; fresh-install bypass prohibited.');
+  }
+  if (context?.digestVerified === false) {
+    reasons.push('Existing archive certification digest verification failed; fresh-install bypass prohibited.');
+  }
+
+  const verified =
+    missingRequiredTables.length === 0 &&
+    !hasHistoricalRecords &&
+    nonEmptyHistoricalTables.length === 0 &&
+    unexpectedReferralCampaignIds.length === 0 &&
+    refCampDefaultVerifiedAsSystemDefault !== false &&
+    unexpectedMarketingAccountIds.length === 0 &&
+    nonZeroMarketingAccounts.length === 0 &&
+    unexpectedArchiveRecordsCount === 0 &&
+    (context?.conflictsCount ?? 0) === 0 &&
+    context?.digestVerified !== false;
+
+  const mode: V24FreshInstallVerification['mode'] = !verified
+    ? 'NOT_FRESH'
+    : defaultCampaignIdsPresent.length === 0 && marketingAccountCount === 0
+      ? 'TRULY_EMPTY'
+      : 'DEFAULT_SYSTEM_CONFIG_ONLY';
+
+  if (verified && reasons.length === 0) {
+    reasons.push(
+      mode === 'TRULY_EMPTY'
+        ? 'Verified fresh installation: all operational, financial, wallet, deposit, withdrawal, client, task, and referral tables exist and contain 0 rows.'
+        : `Verified fresh installation (system defaults only): all transactional/financial tables contain 0 rows; only verified default configuration exists (campaigns=[${defaultCampaignIdsPresent.join(', ') || 'none'}]).`
+    );
+  }
+
+  return {
+    verified,
+    mode,
+    hasHistoricalRecords,
+    missingRequiredTables,
+    nonEmptyHistoricalTables,
+    unexpectedReferralCampaignIds,
+    defaultCampaignIdsPresent,
+    refCampDefaultVerifiedAsSystemDefault,
+    unexpectedMarketingAccountIds,
+    nonZeroMarketingAccounts,
+    unexpectedArchiveRecordsCount,
+    reasons,
+  };
+}
+
 /**
  * Pure classification evaluator + DB reader (strictly read-only; never executes DDL or writes).
  * Safe to invoke during `verifyMigrationState()`, `--status`, `--dry-run`, and `inspectStagingDatabaseReadOnly`.
@@ -442,15 +872,18 @@ export async function inspectV24ArchiveState(
   ]);
 
   let v24RecordedInSchemaMigrations = false;
+  let v25RecordedInSchemaMigrations = false;
   if (schemaMigrationsExists) {
-    const migRows = extractQueryRows(
-      await conn.query('SELECT version FROM schema_migrations WHERE version = ? LIMIT 1', [
+    const [v24RowsRaw, v25RowsRaw] = await Promise.all([
+      conn.query('SELECT version FROM schema_migrations WHERE version = ? LIMIT 1', [
         V24_MIGRATION_VERSION,
-      ])
-    );
-    v24RecordedInSchemaMigrations = migRows.some(
-      (row) => String(row?.version || '').trim() === V24_MIGRATION_VERSION
-    );
+      ]),
+      conn.query('SELECT version FROM schema_migrations WHERE version = ? LIMIT 1', [
+        V25_MIGRATION_VERSION,
+      ]),
+    ]);
+    v24RecordedInSchemaMigrations = extractQueryRows(v24RowsRaw).length > 0;
+    v25RecordedInSchemaMigrations = extractQueryRows(v25RowsRaw).length > 0;
   }
 
   let v24PartialRunStatus: string | null = null;
@@ -481,6 +914,20 @@ export async function inspectV24ArchiveState(
   const referralsExists = referralsTableFlag || refColMeta.columns.size > 0;
 
   if (!campaignsExists && !referralsExists && !v24RecordedInSchemaMigrations && !archiveTableExists) {
+    const preV4Fresh: V24FreshInstallVerification = {
+      verified: false,
+      mode: 'NOT_FRESH',
+      hasHistoricalRecords: false,
+      missingRequiredTables: ['referral_campaigns', 'referrals'],
+      nonEmptyHistoricalTables: [],
+      unexpectedReferralCampaignIds: [],
+      defaultCampaignIdsPresent: [],
+      refCampDefaultVerifiedAsSystemDefault: null,
+      unexpectedMarketingAccountIds: [],
+      nonZeroMarketingAccounts: [],
+      unexpectedArchiveRecordsCount: 0,
+      reasons: ['Referral tables do not exist yet (pre-V4 schema).'],
+    };
     return {
       classification: 'NOT_APPLICABLE_PRE_V4',
       v24RecordedInSchemaMigrations: false,
@@ -493,6 +940,7 @@ export async function inspectV24ArchiveState(
       digestVerified: null,
       canProceedWithV24Ddl: false,
       requiresBackupRestoration: false,
+      freshInstallVerification: preV4Fresh,
       campaigns: {
         table: 'referral_campaigns',
         tableExists: false,
@@ -600,21 +1048,24 @@ export async function inspectV24ArchiveState(
     availableColumns: Set<string>,
     requiredColumns: readonly string[],
     archiveMap: Map<string, V24ArchivedRecordRow>
-  ): Promise<V24TableArchiveAssessment> => {
+  ): Promise<{ assessment: V24TableArchiveAssessment; rowIds: string[] }> => {
     const missingLegacyColumns = requiredColumns.filter((c) => !availableColumns.has(c));
     const hasAllLegacyColumns = exists && missingLegacyColumns.length === 0;
     if (!exists) {
       return {
-        table,
-        tableExists: false,
-        totalRows: 0,
-        archivedRowsCount: archiveMap.size,
-        availableColumns: [...availableColumns],
-        missingLegacyColumns,
-        hasAllLegacyColumns: false,
-        unarchivedRowIds: [],
-        unarchivedLegacyRowIds: [],
-        conflicts: [],
+        assessment: {
+          table,
+          tableExists: false,
+          totalRows: 0,
+          archivedRowsCount: archiveMap.size,
+          availableColumns: [...availableColumns],
+          missingLegacyColumns,
+          hasAllLegacyColumns: false,
+          unarchivedRowIds: [],
+          unarchivedLegacyRowIds: [],
+          conflicts: [],
+        },
+        rowIds: [],
       };
     }
 
@@ -642,16 +1093,19 @@ export async function inspectV24ArchiveState(
     const selectCols = selectableCandidates.filter((c) => availableColumns.has(c));
     if (!selectCols.includes('id')) {
       return {
-        table,
-        tableExists: true,
-        totalRows: 0,
-        archivedRowsCount: archiveMap.size,
-        availableColumns: [...availableColumns],
-        missingLegacyColumns,
-        hasAllLegacyColumns: false,
-        unarchivedRowIds: [],
-        unarchivedLegacyRowIds: [],
-        conflicts: [],
+        assessment: {
+          table,
+          tableExists: true,
+          totalRows: 0,
+          archivedRowsCount: archiveMap.size,
+          availableColumns: [...availableColumns],
+          missingLegacyColumns,
+          hasAllLegacyColumns: false,
+          unarchivedRowIds: [],
+          unarchivedLegacyRowIds: [],
+          conflicts: [],
+        },
+        rowIds: [],
       };
     }
 
@@ -661,12 +1115,14 @@ export async function inspectV24ArchiveState(
       )
     );
 
+    const rowIds: string[] = [];
     const unarchivedRowIds: string[] = [];
     const unarchivedLegacyRowIds: string[] = [];
     const conflicts: V24ArchiveConflict[] = [];
 
     for (const src of sourceRows) {
       const sourceId = String(src.id ?? '');
+      rowIds.push(sourceId);
       const arch = archiveMap.get(sourceId);
       if (arch) {
         const rowConflicts = compareSourceAndArchived(table, sourceId, availableColumns, src, arch);
@@ -687,20 +1143,23 @@ export async function inspectV24ArchiveState(
     }
 
     return {
-      table,
-      tableExists: true,
-      totalRows: sourceRows.length,
-      archivedRowsCount: archiveMap.size,
-      availableColumns: [...availableColumns],
-      missingLegacyColumns,
-      hasAllLegacyColumns,
-      unarchivedRowIds,
-      unarchivedLegacyRowIds,
-      conflicts,
+      assessment: {
+        table,
+        tableExists: true,
+        totalRows: sourceRows.length,
+        archivedRowsCount: archiveMap.size,
+        availableColumns: [...availableColumns],
+        missingLegacyColumns,
+        hasAllLegacyColumns,
+        unarchivedRowIds,
+        unarchivedLegacyRowIds,
+        conflicts,
+      },
+      rowIds,
     };
   };
 
-  const [campaigns, referrals] = await Promise.all([
+  const [campaignsInspect, referralsInspect] = await Promise.all([
     inspectTable(
       'referral_campaigns',
       campaignsExists,
@@ -717,6 +1176,8 @@ export async function inspectV24ArchiveState(
     ),
   ]);
 
+  const campaigns = campaignsInspect.assessment;
+  const referrals = referralsInspect.assessment;
   const conflicts = [...campaigns.conflicts, ...referrals.conflicts];
   const reasons: string[] = [];
 
@@ -757,28 +1218,108 @@ export async function inspectV24ArchiveState(
     }
   }
 
+  const unexpectedReferralCampaignIdsFromSource = campaignsInspect.rowIds.filter(
+    (id) => !(V24_SYSTEM_DEFAULT_CAMPAIGN_IDS as readonly string[]).includes(id)
+  );
+  const defaultCampaignIdsFromSource = campaignsInspect.rowIds.filter((id) =>
+    (V24_SYSTEM_DEFAULT_CAMPAIGN_IDS as readonly string[]).includes(id)
+  );
+  const customArchivedCampaignsCount = archivedCampaignsArr.filter(
+    (c) => !(V24_SYSTEM_DEFAULT_CAMPAIGN_IDS as readonly string[]).includes(String(c.source_id || ''))
+  ).length;
+  const unexpectedArchiveRecordsCount = archiveTableExists
+    ? archivedReferralsArr.length + customArchivedCampaignsCount
+    : 0;
+
+  const freshInstallDisqualifiedByReferralOrArchiveData =
+    referrals.totalRows > 0 ||
+    unexpectedReferralCampaignIdsFromSource.length > 0 ||
+    unexpectedArchiveRecordsCount > 0 ||
+    conflicts.length > 0 ||
+    digestVerified === false;
+
+  const freshInstallVerification: V24FreshInstallVerification =
+    freshInstallDisqualifiedByReferralOrArchiveData
+      ? {
+          verified: false,
+          mode: 'NOT_FRESH',
+          hasHistoricalRecords:
+            referrals.totalRows > 0 ||
+            unexpectedReferralCampaignIdsFromSource.length > 0 ||
+            unexpectedArchiveRecordsCount > 0,
+          missingRequiredTables: [],
+          nonEmptyHistoricalTables:
+            referrals.totalRows > 0 ? [{ table: 'referrals', rowCount: referrals.totalRows }] : [],
+          unexpectedReferralCampaignIds: unexpectedReferralCampaignIdsFromSource,
+          defaultCampaignIdsPresent: defaultCampaignIdsFromSource,
+          refCampDefaultVerifiedAsSystemDefault: null,
+          unexpectedMarketingAccountIds: [],
+          nonZeroMarketingAccounts: [],
+          unexpectedArchiveRecordsCount,
+          reasons: [
+            ...(referrals.totalRows > 0
+              ? [`Table referrals contains ${referrals.totalRows} row(s); fresh-install bypass prohibited.`]
+              : []),
+            ...(unexpectedReferralCampaignIdsFromSource.length > 0
+              ? [
+                  `Non-default referral_campaigns row(s) detected: ${unexpectedReferralCampaignIdsFromSource.join(', ')}.`,
+                ]
+              : []),
+            ...(unexpectedArchiveRecordsCount > 0
+              ? [
+                  `Archive table ${V24_ARCHIVE_TABLE} contains ${archivedReferralsArr.length} referral(s) and ${customArchivedCampaignsCount} non-default campaign record(s).`,
+                ]
+              : []),
+            ...(conflicts.length > 0
+              ? ['Archive-vs-source conflicts detected; fresh-install bypass prohibited.']
+              : []),
+            ...(digestVerified === false
+              ? ['Existing archive certification digest verification failed; fresh-install bypass prohibited.']
+              : []),
+          ],
+        }
+      : await verifyFreshInstallState(conn, {
+          v25RecordedInSchemaMigrations,
+          conflictsCount: conflicts.length,
+          digestVerified,
+          archiveTableExists,
+          archivedCampaignRows: archivedCampaignsArr,
+          archivedReferralRows: archivedReferralsArr,
+        });
+
   let classification: V24ArchiveClassification;
   let canProceedWithV24Ddl = false;
   let requiresBackupRestoration = false;
 
   if (v24RecordedInSchemaMigrations) {
-    const uncertifiedReasons =
-      !campaigns.tableExists ||
-      !referrals.tableExists ||
-      !archiveTableExists ||
-      !hasCompleteMarker ||
-      hasIncompleteMarker ||
-      certificationMetadata === null ||
-      digestVerified !== true ||
-      conflicts.length > 0 ||
-      campaigns.unarchivedLegacyRowIds.length > 0 ||
-      referrals.unarchivedLegacyRowIds.length > 0;
+    const standardArchiveVerified =
+      campaigns.tableExists &&
+      referrals.tableExists &&
+      archiveTableExists &&
+      hasCompleteMarker &&
+      !hasIncompleteMarker &&
+      certificationMetadata !== null &&
+      digestVerified === true &&
+      conflicts.length === 0 &&
+      campaigns.unarchivedLegacyRowIds.length === 0 &&
+      referrals.unarchivedLegacyRowIds.length === 0;
 
-    if (uncertifiedReasons) {
+    if (standardArchiveVerified) {
+      classification = 'V24_APPLIED_ARCHIVE_VERIFIED';
+    } else if (
+      freshInstallVerification.verified &&
+      conflicts.length === 0 &&
+      digestVerified !== false &&
+      !hasIncompleteMarker
+    ) {
+      classification = 'V24_APPLIED_FRESH_INSTALL_VERIFIED';
+      requiresBackupRestoration = false;
+      reasons.push(
+        `Verified fresh installation (${freshInstallVerification.mode}): V24 applied without historical records; no fabricated archive records or markers required.`
+      );
+    } else {
       classification = 'V24_APPLIED_ARCHIVE_UNCERTIFIED';
       requiresBackupRestoration = true;
-    } else {
-      classification = 'V24_APPLIED_ARCHIVE_VERIFIED';
     }
   } else {
     const tableBlocksRecovery = (tbl: V24TableArchiveAssessment): boolean => {
@@ -793,12 +1334,7 @@ export async function inspectV24ArchiveState(
       return false;
     };
 
-    if (
-      conflicts.length > 0 ||
-      digestVerified === false ||
-      tableBlocksRecovery(campaigns) ||
-      tableBlocksRecovery(referrals)
-    ) {
+    if (conflicts.length > 0 || digestVerified === false) {
       classification = 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED';
       canProceedWithV24Ddl = false;
       requiresBackupRestoration = true;
@@ -814,6 +1350,19 @@ export async function inspectV24ArchiveState(
       classification = 'ARCHIVE_COMPLETE_VERIFIED';
       canProceedWithV24Ddl = true;
       requiresBackupRestoration = false;
+    } else if (tableBlocksRecovery(campaigns) || tableBlocksRecovery(referrals)) {
+      if (freshInstallVerification.verified) {
+        classification = 'FRESH_INSTALL_NO_HISTORICAL_RECORDS';
+        canProceedWithV24Ddl = true;
+        requiresBackupRestoration = false;
+        reasons.push(
+          `Verified fresh installation (${freshInstallVerification.mode}): V24 permitted without backup restoration or fabricated archive data.`
+        );
+      } else {
+        classification = 'ARCHIVE_INCOMPLETE_BACKUP_REQUIRED';
+        canProceedWithV24Ddl = false;
+        requiresBackupRestoration = true;
+      }
     } else {
       classification = 'ARCHIVE_INCOMPLETE_RECOVERABLE';
       canProceedWithV24Ddl = false;
@@ -837,6 +1386,7 @@ export async function inspectV24ArchiveState(
     digestVerified,
     canProceedWithV24Ddl,
     requiresBackupRestoration,
+    freshInstallVerification,
     campaigns,
     referrals,
     conflicts,
@@ -2090,3 +2640,143 @@ export async function executeV24RecoveryFromBackup(
     ],
   };
 }
+
+export const V24_ALLOWED_DROP_COLUMN_STATEMENTS = [
+  'ALTER TABLE referral_campaigns DROP COLUMN IF EXISTS currency_review_status',
+  'ALTER TABLE referral_campaigns DROP COLUMN IF EXISTS currency_review_notes',
+  'ALTER TABLE referral_campaigns DROP COLUMN IF EXISTS bonus_amount_rwf',
+  'ALTER TABLE referral_campaigns DROP COLUMN IF EXISTS min_qualifying_task_reward_rwf',
+  'ALTER TABLE referrals DROP COLUMN IF EXISTS currency_review_status',
+  'ALTER TABLE referrals DROP COLUMN IF EXISTS currency_review_notes',
+  'ALTER TABLE referrals DROP COLUMN IF EXISTS bonus_amount_rwf',
+] as const;
+
+const V24_ALLOWED_DROP_COLUMN_NORMALIZED_SET = new Set(
+  V24_ALLOWED_DROP_COLUMN_STATEMENTS.map((stmt) => stmt.replace(/\s+/g, ' ').trim().toLowerCase())
+);
+
+export function isAllowedV24DropColumnStatement(statement: string): boolean {
+  const normalized = String(statement ?? '')
+    .replace(/;\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return V24_ALLOWED_DROP_COLUMN_NORMALIZED_SET.has(normalized);
+}
+
+export interface V24FreshInstallRecoveryPlan {
+  mode: 'FRESH_INSTALL_PLAN';
+  canApply: boolean;
+  requiresExplicitOperatorConfirmation: true;
+  classification: V24ArchiveClassification;
+  v24RecordedInSchemaMigrations: boolean;
+  v24PartialRunStatus: string | null;
+  remainingCampaignLegacyColumns: string[];
+  remainingReferralLegacyColumns: string[];
+  hasStaleIncompleteMarker: boolean;
+  freshInstallVerification: V24FreshInstallVerification;
+  blockers: string[];
+  summaryLines: string[];
+}
+
+export interface V24FreshInstallRecoveryResult {
+  mode: 'FRESH_INSTALL_APPLY';
+  applied: boolean;
+  clearedStaleIncompleteMarker: boolean;
+  droppedStatementsCount: number;
+  recordedV24Migration: boolean;
+  postReport: V24ArchiveInspectionReport;
+  summaryLines: string[];
+}
+
+/**
+ * Strictly read-only planner evaluating whether the connected database is an independently
+ * verified fresh installation (zero historical/customer/wallet/referral records; at most system
+ * defaults `ref_camp_default`, `ref_camp_usd_default`, zero-balance marketing reserves) eligible
+ * for V24 fresh-install completion without backup restoration or fabricated archive data.
+ */
+export async function planV24FreshInstallRecovery(
+  conn: V24SqlQueryable
+): Promise<V24FreshInstallRecoveryPlan> {
+  const report = await inspectV24ArchiveState(conn);
+  const blockers: string[] = [];
+
+  if (report.classification === 'NOT_APPLICABLE_PRE_V4') {
+    blockers.push(
+      'Database is pre-V4 (referral tables do not exist yet). Run baseline V1-V23 migrations via "node migrate.js --apply" first.'
+    );
+  }
+  if (!report.freshInstallVerification.verified || report.freshInstallVerification.hasHistoricalRecords) {
+    blockers.push(
+      ...report.freshInstallVerification.reasons.filter((r) => !blockers.includes(r))
+    );
+  }
+  if (report.conflicts.length > 0) {
+    blockers.push('Archive-vs-source conflicts detected; fresh-install recovery is prohibited.');
+  }
+  if (report.digestVerified === false) {
+    blockers.push('Existing archive digest mismatch detected; fresh-install recovery is prohibited.');
+  }
+
+  const campColSet = new Set(report.campaigns.availableColumns);
+  const refColSet = new Set(report.referrals.availableColumns);
+  const remainingCampaignLegacyColumns = V24_CAMPAIGN_DROPPED_COLUMNS.filter((c) =>
+    campColSet.has(c)
+  );
+  const remainingReferralLegacyColumns = V24_REFERRAL_DROPPED_COLUMNS.filter((c) =>
+    refColSet.has(c)
+  );
+
+  const canApply =
+    blockers.length === 0 &&
+    report.classification !== 'NOT_APPLICABLE_PRE_V4' &&
+    report.freshInstallVerification.verified &&
+    !report.freshInstallVerification.hasHistoricalRecords &&
+    report.conflicts.length === 0 &&
+    report.digestVerified !== false;
+
+  const summaryLines: string[] = [
+    `V24 Fresh-Install Recovery Plan (${canApply ? 'VERIFIED_FRESH_INSTALL' : 'BLOCKED'})`,
+    `  Classification         : ${report.classification}`,
+    `  Fresh Install Mode     : ${report.freshInstallVerification.mode}`,
+    `  V24 in schema_migrations: ${String(report.v24RecordedInSchemaMigrations)}`,
+    `  V24 partial run status : ${report.v24PartialRunStatus ?? 'NONE'}`,
+    `  ref_camp_default check : ${
+      report.freshInstallVerification.refCampDefaultVerifiedAsSystemDefault === null
+        ? 'ABSENT'
+        : report.freshInstallVerification.refCampDefaultVerifiedAsSystemDefault
+          ? 'SYSTEM_DEFAULT_VERIFIED'
+          : 'DEVIATION_DETECTED'
+    }`,
+    `  Remaining Campaign Cols: ${remainingCampaignLegacyColumns.join(', ') || 'NONE'}`,
+    `  Remaining Referral Cols: ${remainingReferralLegacyColumns.join(', ') || 'NONE'}`,
+    `  Stale Incomplete Marker: ${String(report.hasIncompleteMarker)}`,
+    `  Fabricated Archive Rows: NONE (strictly prohibited)`,
+  ];
+
+  for (const b of blockers) {
+    summaryLines.push(`  [BLOCKER] ${b}`);
+  }
+  if (canApply) {
+    const resumeFlag = report.v24PartialRunStatus ? ' --resume-partial' : '';
+    summaryLines.push(
+      `  Confirm Command        : node migrate.js --recover-v24-fresh-install --confirm-v24-fresh-install${resumeFlag}`
+    );
+  }
+
+  return {
+    mode: 'FRESH_INSTALL_PLAN',
+    canApply,
+    requiresExplicitOperatorConfirmation: true,
+    classification: report.classification,
+    v24RecordedInSchemaMigrations: report.v24RecordedInSchemaMigrations,
+    v24PartialRunStatus: report.v24PartialRunStatus,
+    remainingCampaignLegacyColumns,
+    remainingReferralLegacyColumns,
+    hasStaleIncompleteMarker: report.hasIncompleteMarker,
+    freshInstallVerification: report.freshInstallVerification,
+    blockers,
+    summaryLines,
+  };
+}
+

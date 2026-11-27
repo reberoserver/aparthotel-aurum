@@ -46,6 +46,7 @@ export interface StagingInspectionReport {
     referralsColumns: string[];
     referralLegacyHistoryArchiveTableExists: boolean;
     referralLegacyHistoryArchiveCertified: boolean;
+    v24FreshInstallVerified: boolean;
     v24ArchiveStatus: V24ArchiveInspectionReport;
     withdrawalsHasV25ProofColumns: boolean;
     hasFinancialIdempotencyKeysTable: boolean;
@@ -207,6 +208,10 @@ export async function inspectStagingDatabaseReadOnly(
   const referralLegacyHistoryArchiveCertified =
     v24ArchiveStatus.classification === 'ARCHIVE_COMPLETE_VERIFIED' ||
     v24ArchiveStatus.classification === 'V24_APPLIED_ARCHIVE_VERIFIED';
+  const v24FreshInstallVerified =
+    (v24ArchiveStatus.classification === 'FRESH_INSTALL_NO_HISTORICAL_RECORDS' ||
+      v24ArchiveStatus.classification === 'V24_APPLIED_FRESH_INSTALL_VERIFIED') &&
+    v24ArchiveStatus.freshInstallVerification.verified === true;
 
   const requiredV25ProofColumns = [
     'reversal_status',
@@ -376,6 +381,7 @@ export async function inspectStagingDatabaseReadOnly(
       referralsColumns,
       referralLegacyHistoryArchiveTableExists,
       referralLegacyHistoryArchiveCertified,
+      v24FreshInstallVerified,
       v24ArchiveStatus,
       withdrawalsHasV25ProofColumns,
       hasFinancialIdempotencyKeysTable,
