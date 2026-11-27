@@ -93,6 +93,69 @@ export const apiRouter = express.Router();
 apiRouter.use(express.json({ limit: '5mb' }));
 apiRouter.use(cookieParser());
 
+export function csrfCookieProtection(req: Request, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+
+  const hasCookieSession = Boolean(req.cookies?.aurum_session);
+  const hasExplicitTokenHeader = Boolean(req.headers.authorization || req.headers['x-session-token']);
+  if (!hasCookieSession || hasExplicitTokenHeader) {
+    return next();
+  }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return res.status(403).json({ error: 'Cross-site request blocked by CSRF protection.' });
+  }
+
+  const expectedHosts = new Set<string>();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0]?.trim().toLowerCase();
+  const directHost = String(req.get('host') || '').trim().toLowerCase();
+  if (forwardedHost) expectedHosts.add(forwardedHost);
+  if (directHost) expectedHosts.add(directHost);
+
+  const configuredAppUrl = String(process.env.APP_URL || '').trim();
+  if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+    try {
+      const parsedAppUrl = new URL(configuredAppUrl);
+      if (parsedAppUrl.host) {
+        expectedHosts.add(parsedAppUrl.host.toLowerCase());
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
+  const originHeader = String(req.headers.origin || '').trim();
+  const refererHeader = String(req.headers.referer || '').trim();
+
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (!expectedHosts.has(originHost)) {
+        return res.status(403).json({ error: 'Origin mismatch blocked by CSRF protection.' });
+      }
+    } catch {
+      return res.status(403).json({ error: 'Invalid Origin header blocked by CSRF protection.' });
+    }
+  } else if (refererHeader) {
+    try {
+      const refererHost = new URL(refererHeader).host.toLowerCase();
+      if (!expectedHosts.has(refererHost)) {
+        return res.status(403).json({ error: 'Referer mismatch blocked by CSRF protection.' });
+      }
+    } catch {
+      return res.status(403).json({ error: 'Invalid Referer header blocked by CSRF protection.' });
+    }
+  }
+
+  next();
+}
+
+apiRouter.use(csrfCookieProtection);
+
 // ----------------------------------------------------------------------------
 // HELPERS
 // ----------------------------------------------------------------------------

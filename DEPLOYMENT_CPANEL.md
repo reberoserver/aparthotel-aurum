@@ -70,18 +70,81 @@ Production runtime dependencies installed by `npm ci --omit=dev` (pure JS / WASM
 Configure the application in cPanel **Setup Node.js App** (CloudLinux Phusion Passenger) with these exact settings:
 
 - **Node.js version:** `20.20.2`
+- **npm version:** `10.8.2`
 - **Application mode:** `Production`
-- **Application root:** `<your_app_root>` (for example, `aurum` resolving to `/home/<cpanel_user>/aurum`)
-- **Application URL:** Your domain / subdomain (for example, `https://yourdomain.com`)
+- **Application root:** `paid-newsplus-aurum` (resolving to `/home/<cpanel_user>/paid-newsplus-aurum`)
+- **Application URL:** `https://paid.newsplus.ink`
 - **Application startup file:** `app.js`
-- **Environment variables:** Provided via `.env` in `<your_app_root>/.env` (and/or cPanel environment variables)
+- **Environment variables:** Provided via `.env` in `/home/<cpanel_user>/paid-newsplus-aurum/.env` (and/or cPanel environment variables)
 
 How Passenger boots AURUM safely:
 1. CloudLinux Phusion Passenger loads `app.js` using CommonJS (`"type": "commonjs"` in `package.json`).
 2. `app.js` ensures `NODE_ENV=production` (if unset), prepends existing `<app_root>/node_modules` and CloudLinux `/home/<cpanel_user>/nodevenv/<app_root>/20/lib/node_modules` directories to `NODE_PATH` (`Module._initPaths()`), and executes `require('./dist-server/server.cjs')`.
 3. `dist-server/server.cjs` loads `.env`, enforces fail-closed MySQL/MariaDB startup (`DATABASE_DRIVER=mysql` never falls back to SQLite in production), and executes **read-only schema verification (`verifyMigrationState()`)** by default (`AUTO_MIGRATE_ON_STARTUP` defaults to `false`).
-4. **Unexpected migrations NEVER run automatically on production HTTP startup.** If migrations `006–009` are pending or a checksum mismatch exists, production startup refuses to boot and logs the exact pending versions until an operator runs `node migrate.js --apply` (unless `AUTO_MIGRATE_ON_STARTUP=true` is explicitly opted in).
+4. **Unexpected migrations NEVER run automatically on production HTTP startup.** If migrations `001–025` are pending or a checksum mismatch exists, production startup refuses to boot and logs the exact pending versions until an operator runs `node migrate.js --apply`.
 5. Production security middleware in `dist-server/server.cjs` blocks HTTP access (`404 Not Found`) to `/.env`, `/app.js`, `/migrate.js`, `/package.json`, `/package-lock.json`, `/DEPLOYMENT_CPANEL.md`, `/db/*`, `/dist-server/*`, `/node_modules/*`, and `*.zip` / `*.sql`.
+
+---
+
+## 2B. Fresh Installation & Replacing Existing Apart Hotel Deployment (`paid.newsplus.ink`)
+
+Use this procedure to deploy `aurum-cpanel-release-v<VERSION>.zip` onto a fresh MariaDB 11.4.13 database in `/home/<cpanel_user>/paid-newsplus-aurum` without root access:
+
+1. **Back up the existing Apart Hotel directory and database first** (if replacing an older installation on `paid.newsplus.ink`).
+2. **Create a fresh MariaDB 11.4.13 database and user** in cPanel **MySQL Databases** (for example `<cpanel_user>_aurum_paid` and `<cpanel_user>_aurum_usr` with `ALL PRIVILEGES` on that database only). Ensure database collation is `utf8mb4_unicode_ci`.
+3. **Upload and extract** `aurum-cpanel-release-v<VERSION>.zip` into `/home/<cpanel_user>/paid-newsplus-aurum`.
+4. **Create `/home/<cpanel_user>/paid-newsplus-aurum/.env`** from `.env.example` (chmod `600`) with exact fail-closed production settings:
+   ```ini
+   AURUM_ENV=production
+   NODE_ENV=production
+   DATABASE_DRIVER=mysql
+   AUTO_MIGRATE_ON_STARTUP=false
+   APP_URL=https://paid.newsplus.ink
+   ALLOWED_HOSTS=paid.newsplus.ink
+   MYSQL_HOST=localhost
+   MYSQL_PORT=3306
+   MYSQL_DATABASE=<cpanel_user>_aurum_paid
+   MYSQL_PROD_DATABASE=<cpanel_user>_aurum_paid
+   MYSQL_USER=<cpanel_user>_aurum_usr
+   MYSQL_PASSWORD=<strong_db_password>
+   MYSQL_POOL_SIZE=10
+   MYSQL_CONNECT_TIMEOUT_MS=8000
+   PESAPAL_ENV=sandbox
+   PESAPAL_CALLBACK_URL=https://paid.newsplus.ink/api/payments/pesapal/callback
+   PESAPAL_CONSUMER_KEY=<pesapal_key>
+   PESAPAL_CONSUMER_SECRET=<pesapal_secret>
+   PESAPAL_IPN_ID=<pesapal_ipn_id>
+   PESAPAL_LIVE_USD_VERIFIED=false
+   ADMIN_INITIAL_EMAIL=<admin_email>
+   ADMIN_INITIAL_PASSWORD=<strong_12plus_char_password>
+   ```
+5. **Create/Update the cPanel Node.js Application** in **Setup Node.js App**:
+   - Node.js version: `20.20.2`, Mode: `Production`, Root: `paid-newsplus-aurum`, URL: `paid.newsplus.ink`, Startup file: `app.js`.
+6. **Install production-only dependencies** inside the CloudLinux Node 20 virtualenv:
+   ```bash
+   source /home/<cpanel_user>/nodevenv/paid-newsplus-aurum/20/bin/activate
+   cd /home/<cpanel_user>/paid-newsplus-aurum
+   npm ci --omit=dev
+   ```
+7. **Inspect and run the ordered fresh-install migrations (`V1–V25`)**:
+   ```bash
+   node migrate.js --status
+   node migrate.js --dry-run
+   node migrate.js --apply
+   node migrate.js --status
+   ```
+   Confirm `appliedCount: 25`, `pendingVersions: []`, and `isUpToDate: true`.
+8. **Start the application** in cPanel **Setup Node.js App** and verify:
+   ```bash
+   curl -s https://paid.newsplus.ink/api/health
+   ```
+   Expected response: HTTP `200` with `"status":"HEALTHY"` and `"databaseEngine":"mysql"`.
+
+### Troubleshooting Common cPanel / Passenger Issues
+- **`[AURUM-ENV-FATAL] Missing required AURUM_ENV` or `MYSQL_DATABASE does not match MYSQL_PROD_DATABASE`**: Verify `.env` sets `AURUM_ENV=production`, `NODE_ENV=production`, `DATABASE_DRIVER=mysql`, and identical `MYSQL_DATABASE` and `MYSQL_PROD_DATABASE` values.
+- **`STARTUP REFUSED: Pending migrations`**: `app.js` never auto-migrates on boot. Run `node migrate.js --apply` via SSH inside the Node 20 virtualenv, then restart in cPanel.
+- **`Cannot find module 'express'` / `'mysql2'`**: Re-activate `/home/<cpanel_user>/nodevenv/paid-newsplus-aurum/20/bin/activate` and run `npm ci --omit=dev`; verify `nodevenv` symlinks in `app.js` logs.
+- **Initial Admin Login**: If `ADMIN_INITIAL_PASSWORD` was omitted on an empty DB, the server writes one-time bootstrap credentials (`0600`) to `data/initial_admin_setup.json`. Rotate immediately after first login.
 
 ---
 
@@ -90,9 +153,9 @@ How Passenger boots AURUM safely:
 For a brand-new installation, copy `.env.example` to `.env` inside `<your_app_root>` and populate your environment-specific values. **For an existing AURUM installation, preserve your existing `.env` untouched.**
 
 Required variable names:
-- Runtime & URL: `NODE_ENV`, `PORT`, `APP_URL`, `AUTO_MIGRATE_ON_STARTUP` (`"false"` recommended in production)
-- Database (MariaDB / MySQL): `DATABASE_DRIVER`, `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_POOL_SIZE`, `MYSQL_CONNECT_TIMEOUT_MS`
-- Payment Gateway (PesaPal v3): `PESAPAL_ENV`, `PESAPAL_CONSUMER_KEY`, `PESAPAL_CONSUMER_SECRET`, `PESAPAL_IPN_ID`, `PESAPAL_CALLBACK_URL`, `DEFAULT_CURRENCY`
+- Runtime & URL: `AURUM_ENV`, `NODE_ENV`, `PORT`, `APP_URL`, `ALLOWED_HOSTS`, `AUTO_MIGRATE_ON_STARTUP` (`"false"` required in production)
+- Database (MariaDB / MySQL): `DATABASE_DRIVER`, `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_PROD_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_POOL_SIZE`, `MYSQL_CONNECT_TIMEOUT_MS`
+- Payment Gateway (PesaPal v3): `PESAPAL_ENV`, `PESAPAL_CONSUMER_KEY`, `PESAPAL_CONSUMER_SECRET`, `PESAPAL_IPN_ID`, `PESAPAL_CALLBACK_URL`, `PESAPAL_LIVE_USD_VERIFIED`
 - Google OAuth 2.0 / OpenID Connect (Optional until enabled): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
 - Optional First-Run Empty Database Bootstrap Only: `ADMIN_INITIAL_EMAIL`, `ADMIN_INITIAL_PASSWORD`
 

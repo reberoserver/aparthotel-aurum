@@ -469,3 +469,77 @@ test('resolveAllowedHosts preserves safe defaults, parses APP_URL & ALLOWED_HOST
   assert.ok(!hosts.includes('*'));
   assert.ok(!hosts.includes('bad host'));
 });
+
+test('csrfCookieProtection blocks cross-site/origin-mismatch cookie mutations and allows same-origin or Bearer requests', async () => {
+  const { csrfCookieProtection } = await import('./routes.ts');
+
+  const runGuard = (reqInit: {
+    method: string;
+    cookies?: Record<string, string>;
+    headers?: Record<string, string>;
+  }) => {
+    let statusCode = 200;
+    let body: any = null;
+    let nextCalled = false;
+    const headersLower: Record<string, string> = {};
+    for (const [k, v] of Object.entries(reqInit.headers || {})) {
+      headersLower[k.toLowerCase()] = v;
+    }
+    const req: any = {
+      method: reqInit.method,
+      cookies: reqInit.cookies || {},
+      headers: headersLower,
+      get(name: string) {
+        return headersLower[name.toLowerCase()];
+      },
+    };
+    const res: any = {
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      json(payload: any) {
+        body = payload;
+        return res;
+      },
+    };
+    csrfCookieProtection(req, res, () => {
+      nextCalled = true;
+    });
+    return { statusCode, body, nextCalled };
+  };
+
+  // Cross-origin cookie-only POST must be blocked
+  const crossOrigin = runGuard({
+    method: 'POST',
+    cookies: { aurum_session: 'sess_abc' },
+    headers: { host: 'paid.newsplus.ink', origin: 'https://evil.example' },
+  });
+  assert.equal(crossOrigin.nextCalled, false);
+  assert.equal(crossOrigin.statusCode, 403);
+
+  // Sec-Fetch-Site: cross-site cookie-only POST must be blocked
+  const secFetchCross = runGuard({
+    method: 'DELETE',
+    cookies: { aurum_session: 'sess_abc' },
+    headers: { host: 'paid.newsplus.ink', 'sec-fetch-site': 'cross-site' },
+  });
+  assert.equal(secFetchCross.nextCalled, false);
+  assert.equal(secFetchCross.statusCode, 403);
+
+  // Same-origin cookie-only POST behind proxy X-Forwarded-Host must succeed
+  const sameOrigin = runGuard({
+    method: 'POST',
+    cookies: { aurum_session: 'sess_abc' },
+    headers: { 'x-forwarded-host': 'paid.newsplus.ink', origin: 'https://paid.newsplus.ink' },
+  });
+  assert.equal(sameOrigin.nextCalled, true);
+
+  // Explicit Bearer token API requests bypass cookie-only CSRF check
+  const bearerReq = runGuard({
+    method: 'POST',
+    cookies: { aurum_session: 'sess_abc' },
+    headers: { authorization: 'Bearer sess_abc', host: 'paid.newsplus.ink', origin: 'https://other.example' },
+  });
+  assert.equal(bearerReq.nextCalled, true);
+});

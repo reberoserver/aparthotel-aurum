@@ -21,7 +21,7 @@ import {
   ADMIN_SLUG_TO_ITEM,
   resolveAdminTabFromSlug,
 } from '../components/AdminSidebarConfig.ts';
-import { evaluatePermissionGate } from '../components/rbac/PermissionGate.tsx';
+import { evaluatePermissionGate } from '../components/rbac/permissionGateCore.ts';
 
 export interface RbacTestHarness {
   testDb: typeof db;
