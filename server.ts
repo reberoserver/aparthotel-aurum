@@ -39,11 +39,19 @@ if (fs.existsSync(envPath)) {
   dotenv.config();
 }
 
-type MigrationCliAction = 'status' | 'dry-run' | 'apply' | 'inspect-staging';
+type MigrationCliAction =
+  | 'status'
+  | 'dry-run'
+  | 'apply'
+  | 'inspect-staging'
+  | 'recover-v24-plan'
+  | 'recover-v24-apply';
 
 function resolveMigrationCliAction(): MigrationCliAction | null {
   const args = new Set(process.argv.slice(2));
   if (args.has('--inspect-staging')) return 'inspect-staging';
+  if (args.has('--recover-v24-apply')) return 'recover-v24-apply';
+  if (args.has('--recover-v24-plan')) return 'recover-v24-plan';
   if (args.has('--migrate-status')) return 'status';
   if (args.has('--migrate-dry-run')) return 'dry-run';
   if (args.has('--migrate')) return 'apply';
@@ -53,11 +61,23 @@ function resolveMigrationCliAction(): MigrationCliAction | null {
     envAction === 'status' ||
     envAction === 'dry-run' ||
     envAction === 'apply' ||
-    envAction === 'inspect-staging'
+    envAction === 'inspect-staging' ||
+    envAction === 'recover-v24-plan' ||
+    envAction === 'recover-v24-apply'
   ) {
     return envAction;
   }
   return null;
+}
+
+function readCliOption(name: string): string {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
+    if (a === name && i + 1 < argv.length) return argv[i + 1];
+  }
+  return '';
 }
 
 async function runControlledMigrationCli(
@@ -134,6 +154,38 @@ async function runControlledMigrationCli(
       if (!verification.canSafelyMigrate) {
         process.exit(2);
       }
+      return;
+    }
+
+    if (action === 'recover-v24-plan') {
+      const backupDbName =
+        readCliOption('--backup-db') ||
+        String(process.env.AURUM_V24_BACKUP_DB || process.env.MYSQL_BACKUP_DATABASE || '').trim();
+      const plan = await mysqlDb.planV24RecoveryFromBackupDb({
+        backupDatabaseName: backupDbName,
+      });
+      console.log(JSON.stringify(plan, null, 2));
+      if (!plan.canApply) {
+        process.exit(2);
+      }
+      return;
+    }
+
+    if (action === 'recover-v24-apply') {
+      const backupDbName =
+        readCliOption('--backup-db') ||
+        String(process.env.AURUM_V24_BACKUP_DB || process.env.MYSQL_BACKUP_DATABASE || '').trim();
+      const expectedPlanDigest =
+        readCliOption('--plan-digest') || String(process.env.AURUM_V24_PLAN_DIGEST || '').trim();
+      const approvedByOperator =
+        process.argv.includes('--confirm-v24-backup-recovery') ||
+        process.env.AURUM_V24_CONFIRM_RECOVERY === 'true';
+      const result = await mysqlDb.applyV24RecoveryFromBackupDb({
+        backupDatabaseName: backupDbName,
+        approvedByOperator,
+        expectedPlanDigest,
+      });
+      console.log(JSON.stringify(result, null, 2));
       return;
     }
 
@@ -221,6 +273,13 @@ async function startServer() {
       if (verification.checksumMismatches.length > 0) {
         console.error(
           `[AURUM-FATAL] STARTUP REFUSED: Applied migration checksum mismatch detected: ${JSON.stringify(verification.checksumMismatches)}`
+        );
+        await mysqlDb.close();
+        process.exit(1);
+      }
+      if (verification.manifestChecksumMismatches.length > 0) {
+        console.error(
+          `[AURUM-FATAL] STARTUP REFUSED: Migration file checksum mismatch against db/MIGRATION_CHECKSUMS.sha256: ${JSON.stringify(verification.manifestChecksumMismatches)}`
         );
         await mysqlDb.close();
         process.exit(1);

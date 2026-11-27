@@ -6275,7 +6275,10 @@ export async function runAutomatedTestSuite(): Promise<{
             if (/^SHOW TABLES LIKE 'schema_migrations'/i.test(trimmed)) {
               return [[{ Tables_in_db: 'schema_migrations' }], []];
             }
-            if (/^SHOW TABLES LIKE 'schema_migration_runs'/i.test(trimmed)) {
+            if (/^SHOW TABLES\b/i.test(trimmed)) {
+              return [[], []];
+            }
+            if (/FROM\s+INFORMATION_SCHEMA\.COLUMNS\b/i.test(trimmed)) {
               return [[], []];
             }
             if (/^SELECT version, name, applied_at, checksum FROM schema_migrations/i.test(trimmed)) {
@@ -6284,6 +6287,10 @@ export async function runAutomatedTestSuite(): Promise<{
             if (/^SELECT version, checksum FROM schema_migrations WHERE version = \?/i.test(trimmed)) {
               const found = recordedRows.find((r) => r.version === params[0]);
               return [found ? [{ version: found.version, checksum: found.checksum }] : [], []];
+            }
+            if (/^SELECT version FROM schema_migrations WHERE version = \?/i.test(trimmed)) {
+              const found = recordedRows.find((r) => r.version === params[0]);
+              return [found ? [{ version: found.version }] : [], []];
             }
             if (/^CREATE TABLE IF NOT EXISTS schema_migrations/i.test(trimmed) || /^CREATE TABLE IF NOT EXISTS schema_migration_runs/i.test(trimmed) || /^ALTER TABLE schema_migrations/i.test(trimmed) || /schema_migration_runs/i.test(trimmed)) {
               return [{}, []];

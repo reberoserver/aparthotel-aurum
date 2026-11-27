@@ -5207,19 +5207,19 @@ export function createWalletRouter(deps: {
            WHERE COALESCE(u.is_demo, 0) = 0 AND COALESCE(d.currency, 'USD') = 'USD'`
         ),
         db.queryOne<any>(
-          `SELECT COALESCE(SUM(CASE WHEN status = 'SUCCESSFUL' THEN amount ELSE 0 END), 0) AS successful_amount,
-                  SUM(CASE WHEN status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
+          `SELECT COALESCE(SUM(CASE WHEN cd.status = 'SUCCESSFUL' THEN cd.amount ELSE 0 END), 0) AS successful_amount,
+                  SUM(CASE WHEN cd.status = 'SUCCESSFUL' THEN 1 ELSE 0 END) AS successful_count
            FROM client_deposits cd
            JOIN external_clients ec ON cd.client_id = ec.id
            JOIN users client_user ON ec.user_id = client_user.id
            WHERE COALESCE(client_user.is_demo, 0) = 0 AND COALESCE(cd.currency, 'USD') = 'USD'`
         ),
         db.queryOne<any>(
-          `SELECT COALESCE(SUM(total_verified_deposits), 0) AS total_verified_deposits,
-                  COALESCE(SUM(available_balance), 0) AS available_balance,
-                  COALESCE(SUM(reserved_task_budget), 0) AS reserved_task_budget,
-                  COALESCE(SUM(spent_task_budget), 0) AS spent_task_budget,
-                  COALESCE(SUM(refunded_funds), 0) AS refunded_funds
+          `SELECT COALESCE(SUM(cfa.total_verified_deposits), 0) AS total_verified_deposits,
+                  COALESCE(SUM(cfa.available_balance), 0) AS available_balance,
+                  COALESCE(SUM(cfa.reserved_task_budget), 0) AS reserved_task_budget,
+                  COALESCE(SUM(cfa.spent_task_budget), 0) AS spent_task_budget,
+                  COALESCE(SUM(cfa.refunded_funds), 0) AS refunded_funds
            FROM client_funding_accounts cfa
            JOIN external_clients ec ON cfa.client_id = ec.id
            JOIN users client_user ON ec.user_id = client_user.id
@@ -5279,8 +5279,8 @@ export function createWalletRouter(deps: {
         ),
         db.queryOne<any>(
           `SELECT
-             COALESCE(SUM(CASE WHEN status = 'CREDITED' THEN commission_amount ELSE 0 END), 0) AS credited_amount,
-             COALESCE(SUM(CASE WHEN status = 'REVERSED' THEN commission_amount ELSE 0 END), 0) AS reversed_amount
+             COALESCE(SUM(CASE WHEN rpc.status = 'CREDITED' THEN rpc.commission_amount ELSE 0 END), 0) AS credited_amount,
+             COALESCE(SUM(CASE WHEN rpc.status = 'REVERSED' THEN rpc.commission_amount ELSE 0 END), 0) AS reversed_amount
            FROM referral_purchase_commissions rpc
            JOIN users referrer ON rpc.referrer_user_id = referrer.id
            JOIN users referred ON rpc.referred_user_id = referred.id

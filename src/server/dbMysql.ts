@@ -23,7 +23,10 @@ import {
   type ValidatedRuntimeConfig,
 } from './runtimeConfig.ts';
 import {
+  assertSafeV24BackupSourceConfig,
+  executeV24RecoveryFromBackup,
   inspectV24ArchiveState,
+  planV24RecoveryFromBackup,
   recoverAndCertifyV24Archive,
   V24ArchiveError,
   V24_MIGRATION_VERSION,
@@ -31,6 +34,8 @@ import {
   type V24ArchiveConflict,
   type V24ArchiveInspectionReport,
   type V24ArchiveRecoveryResult,
+  type V24BackupRecoveryApplyResult,
+  type V24BackupRecoveryPlan,
 } from './v24ReferralArchive.ts';
 
 export {
@@ -40,6 +45,8 @@ export {
   type V24ArchiveConflict,
   type V24ArchiveInspectionReport,
   type V24ArchiveRecoveryResult,
+  type V24BackupRecoveryApplyResult,
+  type V24BackupRecoveryPlan,
 };
 
 export interface MysqlConfig {
@@ -93,6 +100,13 @@ export interface PartialMigrationRun {
   updatedAt: string | null;
 }
 
+export interface ManifestChecksumMismatch {
+  version: string;
+  file: string;
+  manifestChecksum: string;
+  currentChecksum: string;
+}
+
 export interface MigrationVerificationResult {
   schemaMigrationsTableExists: boolean;
   schemaMigrationRunsTableExists: boolean;
@@ -100,6 +114,8 @@ export interface MigrationVerificationResult {
   appliedCount: number;
   pendingVersions: string[];
   checksumMismatches: MigrationChecksumMismatch[];
+  manifestCheckVerified: boolean;
+  manifestChecksumMismatches: ManifestChecksumMismatch[];
   missingFiles: string[];
   partialMigrations: PartialMigrationRun[];
   items: MigrationVerificationItem[];
@@ -385,6 +401,22 @@ export class MysqlDatabase {
     return candidates.find((p) => fs.existsSync(p)) || null;
   }
 
+  private loadChecksumManifest(): Map<string, string> | null {
+    const manifestPath = this.resolveMigrationFile(['db', 'MIGRATION_CHECKSUMS.sha256']);
+    if (!manifestPath) return null;
+    const map = new Map<string, string>();
+    const raw = fs.readFileSync(manifestPath, 'utf-8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const match = trimmed.match(/^([a-f0-9]{64})\s+(.+)$/i);
+      if (match) {
+        map.set(match[2].trim().replace(/\\/g, '/'), match[1].toLowerCase());
+      }
+    }
+    return map;
+  }
+
   private splitSqlStatements(sqlContent: string): string[] {
     const cleanedSql = sqlContent
       .split(/\r?\n/)
@@ -616,7 +648,9 @@ export class MysqlDatabase {
       const items: MigrationVerificationItem[] = [];
       const pendingVersions: string[] = [];
       const checksumMismatches: MigrationChecksumMismatch[] = [];
+      const manifestChecksumMismatches: ManifestChecksumMismatch[] = [];
       const missingFiles: string[] = [];
+      const checksumManifest = this.loadChecksumManifest();
 
       for (const step of migrationPlan) {
         const fileRel = step.relativeParts.join('/');
@@ -628,6 +662,18 @@ export class MysqlDatabase {
 
         if (!fileExists && step.required) {
           missingFiles.push(`${step.version} (${fileRel})`);
+        }
+
+        if (fileExists && currentChecksum && checksumManifest) {
+          const expectedManifestSha = checksumManifest.get(fileRel);
+          if (expectedManifestSha && expectedManifestSha !== currentChecksum) {
+            manifestChecksumMismatches.push({
+              version: step.version,
+              file: fileRel,
+              manifestChecksum: expectedManifestSha,
+              currentChecksum,
+            });
+          }
         }
 
         const recorded = recordedMap.get(step.version);
@@ -704,8 +750,10 @@ export class MysqlDatabase {
         v24ArchiveStatus.classification === 'V24_APPLIED_ARCHIVE_UNCERTIFIED';
 
       const appliedCount = items.filter((item) => item.applied).length;
+      const manifestCheckVerified = Boolean(checksumManifest) && manifestChecksumMismatches.length === 0;
       const canSafelyMigrate =
         checksumMismatches.length === 0 &&
+        manifestChecksumMismatches.length === 0 &&
         missingFiles.length === 0 &&
         partialMigrations.length === 0 &&
         !v24Blocking;
@@ -719,6 +767,8 @@ export class MysqlDatabase {
         appliedCount,
         pendingVersions,
         checksumMismatches,
+        manifestCheckVerified,
+        manifestChecksumMismatches,
         missingFiles,
         partialMigrations,
         items,
@@ -847,6 +897,110 @@ export class MysqlDatabase {
   ): Promise<V24ArchiveRecoveryResult> {
     return await this.runAndRecordV24CertificationOnConnection(conn, onDdlExecuted);
   }
+
+  private async openSeparateBackupReadOnlyPool(backupDatabaseName: string): Promise<{
+    targetDb: string;
+    prodDb: string;
+    backupDb: string;
+    backupPool: Pool;
+  }> {
+    const validated = this.validateBeforeConnect();
+    const { backupDb, targetDb, prodDb } = assertSafeV24BackupSourceConfig({
+      backupDatabaseName,
+      targetDatabaseName: validated.mysql.database,
+      productionDatabaseName: validated.mysql.prodDatabase,
+    });
+    const effEnv = this.getEffectiveEnv();
+    const host = String(effEnv.MYSQL_BACKUP_HOST || validated.mysql.host).trim();
+    const portRaw = String(effEnv.MYSQL_BACKUP_PORT || validated.mysql.port).trim();
+    const port = Number.parseInt(portRaw, 10) || validated.mysql.port;
+    const user = String(effEnv.MYSQL_BACKUP_USER || validated.mysql.user).trim();
+    const password =
+      effEnv.MYSQL_BACKUP_PASSWORD !== undefined
+        ? String(effEnv.MYSQL_BACKUP_PASSWORD)
+        : validated.mysql.password;
+
+    const createPoolFn = this.options?.poolFactory || mysql.createPool;
+    const backupPool = createPoolFn({
+      host,
+      port,
+      user,
+      password,
+      database: backupDb,
+      waitForConnections: true,
+      connectionLimit: 2,
+      queueLimit: 0,
+      charset: 'UTF8MB4_UNICODE_CI',
+      decimalNumbers: true,
+      connectTimeout: validated.mysql.connectTimeoutMs,
+      timezone: 'Z',
+    });
+    return { targetDb, prodDb, backupDb, backupPool };
+  }
+
+  /**
+   * Generates a strictly read-only V24 recovery plan from a separate restored copy of the
+   * pre-V24 backup database without modifying either database.
+   */
+  public async planV24RecoveryFromBackupDb(options: {
+    backupDatabaseName: string;
+  }): Promise<V24BackupRecoveryPlan> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const { targetDb, prodDb, backupDb, backupPool } = await this.openSeparateBackupReadOnlyPool(
+      options.backupDatabaseName
+    );
+    const targetConn = await this.pool.getConnection();
+    let backupConn: PoolConnection | null = null;
+    try {
+      backupConn = await backupPool.getConnection();
+      return await planV24RecoveryFromBackup(targetConn, backupConn, {
+        backupDatabaseName: backupDb,
+        targetDatabaseName: targetDb,
+        productionDatabaseName: prodDb,
+      });
+    } finally {
+      targetConn.release();
+      if (backupConn) backupConn.release();
+      await backupPool.end().catch(() => {});
+    }
+  }
+
+  /**
+   * Executes operator-approved V24 archive recovery from a separate restored backup copy into
+   * the current target DB's `referral_legacy_history_archive`. Never modifies backup DB or runs V24 DDL.
+   */
+  public async applyV24RecoveryFromBackupDb(options: {
+    backupDatabaseName: string;
+    approvedByOperator: boolean;
+    expectedPlanDigest: string;
+    onDdlExecuted?: (sql: string, context: { phase: string; version?: string; order?: number }) => void;
+  }): Promise<V24BackupRecoveryApplyResult> {
+    if (!this.pool || !this.isConnected) {
+      throw new Error('MySQL pool is not connected');
+    }
+    const { targetDb, prodDb, backupDb, backupPool } = await this.openSeparateBackupReadOnlyPool(
+      options.backupDatabaseName
+    );
+    const targetConn = await this.pool.getConnection();
+    let backupConn: PoolConnection | null = null;
+    try {
+      backupConn = await backupPool.getConnection();
+      return await executeV24RecoveryFromBackup(targetConn, backupConn, {
+        backupDatabaseName: backupDb,
+        targetDatabaseName: targetDb,
+        productionDatabaseName: prodDb,
+        approvedByOperator: options.approvedByOperator,
+        expectedPlanDigest: options.expectedPlanDigest,
+        onDdlExecuted: options.onDdlExecuted,
+      });
+    } finally {
+      targetConn.release();
+      if (backupConn) backupConn.release();
+      await backupPool.end().catch(() => {});
+    }
+  }
   /**
    * Execute controlled, sequential, checksum-verified MySQL/MariaDB schema migrations.
    * Halts immediately before DDL if any applied migration has a changed SHA-256 checksum
@@ -883,6 +1037,18 @@ export class MysqlDatabase {
         .join('; ');
       throw new Error(
         `[AURUM-MIGRATION-HALT] Checksum mismatch detected for previously applied migration(s). Deployment halted to protect database integrity: ${details}`
+      );
+    }
+
+    if (precheck.manifestChecksumMismatches.length > 0) {
+      const details = precheck.manifestChecksumMismatches
+        .map(
+          (m) =>
+            `${m.version} (${m.file}): manifest=${m.manifestChecksum} current=${m.currentChecksum}`
+        )
+        .join('; ');
+      throw new Error(
+        `[AURUM-MIGRATION-HALT] Manifest checksum mismatch detected against db/MIGRATION_CHECKSUMS.sha256. Refusing to inspect or execute altered SQL: ${details}`
       );
     }
 

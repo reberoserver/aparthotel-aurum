@@ -505,14 +505,15 @@ export function assertReferralUsdDecisionAllowed(referral: any, reward: any): vo
     reward_amount: reward?.amount,
   });
 
+  const explicitReviewStatus = String(referral?.currency_review_status || '').trim().toUpperCase();
+  const normalizedReviewStatus = String(normalized.currency_review_status || '').trim().toUpperCase();
   if (
-    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW', 'LEGACY_READ_ONLY'].includes(
-      String(normalized.currency_review_status || '').toUpperCase()
-    )
+    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW', 'LEGACY_READ_ONLY'].includes(explicitReviewStatus) ||
+    ['REQUIRES_REVIEW', 'CONFLICT_REQUIRES_REVIEW'].includes(normalizedReviewStatus)
   ) {
     throw Object.assign(
       new Error(
-        `Referral '${referral?.id || 'unknown'}' is flagged '${normalized.currency_review_status}' and must undergo manual currency review before USD approval or payout.`
+        `Referral '${referral?.id || 'unknown'}' is flagged '${explicitReviewStatus || normalizedReviewStatus}' and must undergo manual currency review before USD approval or payout.`
       ),
       { statusCode: 409, code: 'CURRENCY_REVIEW_REQUIRED' }
     );

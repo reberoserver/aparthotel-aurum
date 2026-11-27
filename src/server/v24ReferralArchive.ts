@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { assertReadOnlySql } from './stagingCompatibility.ts';
+import { isKnownProductionDatabaseName } from './runtimeConfig.ts';
 
 export const V24_MIGRATION_VERSION = '2026.11.24_v24_clean_usd_referral_schema';
 export const V24_ARCHIVE_TABLE = 'referral_legacy_history_archive';
@@ -1152,5 +1154,939 @@ export async function recoverAndCertifyV24Archive(
     insertedReferralRows,
     widenedArchiveCurrencyColumn,
     report: finalReport,
+  };
+}
+
+export interface V24BackupSourceConfig {
+  backupDatabaseName: string;
+  targetDatabaseName: string;
+  productionDatabaseName?: string;
+}
+
+export interface V24RecoveryIdEntry {
+  sourceTable: 'referral_campaigns' | 'referrals';
+  sourceId: string;
+}
+
+export interface V24BackupRecoveryPlan {
+  mode: 'PLAN';
+  backupDatabaseName: string;
+  targetDatabaseName: string;
+  canApply: boolean;
+  requiresExplicitOperatorApproval: true;
+  planDigest: string;
+  backupReadOnlyEnforced: true;
+  backupHasAllCampaignLegacyColumns: boolean;
+  backupHasAllReferralLegacyColumns: boolean;
+  backupCampaignsCount: number;
+  backupReferralsCount: number;
+  duplicateBackupIds: V24RecoveryIdEntry[];
+  duplicateTargetArchiveIds: V24RecoveryIdEntry[];
+  duplicateTargetSourceIds: V24RecoveryIdEntry[];
+  missingFromBackupIds: V24RecoveryIdEntry[];
+  extraBackupOnlyIds: V24RecoveryIdEntry[];
+  conflicts: V24ArchiveConflict[];
+  campaignsToArchive: V24ArchivedRecordRow[];
+  referralsToArchive: V24ArchivedRecordRow[];
+  alreadyArchivedCampaignsCount: number;
+  alreadyArchivedReferralsCount: number;
+  expectedFinalCampaignsCount: number;
+  expectedFinalReferralsCount: number;
+  expectedRecordsDigest: string;
+  targetPreReport: V24ArchiveInspectionReport;
+  blockers: string[];
+  warnings: string[];
+  summaryLines: string[];
+}
+
+export interface V24BackupRecoveryApplyOptions extends V24BackupSourceConfig {
+  approvedByOperator: boolean;
+  expectedPlanDigest: string;
+  onDdlExecuted?: (
+    sql: string,
+    context: { phase: string; version?: string; order?: number }
+  ) => void;
+}
+
+export interface V24BackupRecoveryApplyResult {
+  mode: 'APPLY';
+  applied: boolean;
+  backupDatabaseName: string;
+  targetDatabaseName: string;
+  planDigest: string;
+  insertedCampaignRows: number;
+  insertedReferralRows: number;
+  widenedArchiveCurrencyColumn: boolean;
+  postReport: V24ArchiveInspectionReport;
+  summaryLines: string[];
+}
+
+/**
+ * Wraps any SQL queryable handle used for reading a pre-migration backup DB so every statement
+ * passes strict read-only guard validation (never executes DML or DDL on backup).
+ */
+export function createReadOnlyBackupQueryable(backupConn: V24SqlQueryable): V24SqlQueryable {
+  return {
+    async query(sql: string, params?: any[]) {
+      assertReadOnlySql(sql);
+      return await backupConn.query(sql, params);
+    },
+  };
+}
+
+export function assertSafeV24BackupSourceConfig(config: V24BackupSourceConfig): {
+  backupDb: string;
+  targetDb: string;
+  prodDb: string;
+} {
+  const backupDb = String(config.backupDatabaseName ?? '').trim();
+  const targetDb = String(config.targetDatabaseName ?? '').trim();
+  const prodDb = String(config.productionDatabaseName ?? '').trim();
+
+  if (!backupDb) {
+    throw new Error(
+      '[AURUM-V24-RECOVERY] Backup database name is required (separate restored copy of pre-V24 backup).'
+    );
+  }
+  if (!/^[A-Za-z0-9_$-]{1,64}$/.test(backupDb)) {
+    throw new Error(
+      `[AURUM-V24-RECOVERY] Invalid backup database identifier '${backupDb}'. Expected 1..64 alphanumeric/underscore characters.`
+    );
+  }
+  if (!targetDb) {
+    throw new Error('[AURUM-V24-RECOVERY] Target database name is required.');
+  }
+  if (backupDb.toLowerCase() === targetDb.toLowerCase()) {
+    throw new Error(
+      `[AURUM-V24-RECOVERY] Refusing recovery: backup database '${backupDb}' must be a separate restored copy, never identical to target database '${targetDb}'.`
+    );
+  }
+  if (isKnownProductionDatabaseName(backupDb) || (prodDb && backupDb.toLowerCase() === prodDb.toLowerCase())) {
+    throw new Error(
+      `[AURUM-V24-RECOVERY] Refusing recovery: backup database '${backupDb}' matches protected production database.`
+    );
+  }
+  return { backupDb, targetDb, prodDb };
+}
+
+function computeV24RecoveryPlanDigest(input: {
+  backupDatabaseName: string;
+  targetDatabaseName: string;
+  canApply: boolean;
+  campaignsToArchive: V24ArchivedRecordRow[];
+  referralsToArchive: V24ArchivedRecordRow[];
+  expectedFinalCampaignsCount: number;
+  expectedFinalReferralsCount: number;
+  expectedRecordsDigest: string;
+  blockers: string[];
+}): string {
+  const canonical = JSON.stringify({
+    version: 1,
+    backupDatabaseName: input.backupDatabaseName.toLowerCase(),
+    targetDatabaseName: input.targetDatabaseName.toLowerCase(),
+    canApply: input.canApply,
+    expectedFinalCampaignsCount: input.expectedFinalCampaignsCount,
+    expectedFinalReferralsCount: input.expectedFinalReferralsCount,
+    expectedRecordsDigest: input.expectedRecordsDigest,
+    blockers: input.blockers,
+    campaignsToArchive: input.campaignsToArchive.map((r) => [
+      r.source_table,
+      r.source_id,
+      r.currency,
+      r.currency_review_status,
+      r.currency_review_notes,
+      r.bonus_amount_rwf,
+      r.min_qualifying_task_reward_rwf,
+    ]),
+    referralsToArchive: input.referralsToArchive.map((r) => [
+      r.source_table,
+      r.source_id,
+      r.currency,
+      r.currency_review_status,
+      r.currency_review_notes,
+      r.bonus_amount_rwf,
+      r.min_qualifying_task_reward_rwf,
+    ]),
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function buildRecoverySummaryLines(plan: Omit<V24BackupRecoveryPlan, 'summaryLines'>): string[] {
+  const lines: string[] = [
+    `V24 Archive Backup Recovery Plan (${plan.canApply ? 'READY_FOR_APPROVAL' : 'BLOCKED'})`,
+    `  Target DB              : ${plan.targetDatabaseName}`,
+    `  Backup Copy DB (RO)    : ${plan.backupDatabaseName} (read-only SQL guard active)`,
+    `  Target State           : ${plan.targetPreReport.classification}`,
+    `  Backup Campaigns/Refs  : ${plan.backupCampaignsCount} / ${plan.backupReferralsCount}`,
+    `  Already Archived       : ${plan.alreadyArchivedCampaignsCount} / ${plan.alreadyArchivedReferralsCount}`,
+    `  Rows To Recover        : ${plan.campaignsToArchive.length} campaigns, ${plan.referralsToArchive.length} referrals`,
+    `  Expected Final Counts  : ${plan.expectedFinalCampaignsCount} campaigns, ${plan.expectedFinalReferralsCount} referrals`,
+    `  Expected Records SHA256: ${plan.expectedRecordsDigest}`,
+    `  Plan Approval Digest   : ${plan.planDigest}`,
+  ];
+  if (plan.conflicts.length > 0) {
+    lines.push(`  Conflicts Detected     : ${plan.conflicts.length}`);
+  }
+  if (plan.duplicateBackupIds.length > 0 || plan.duplicateTargetArchiveIds.length > 0 || plan.duplicateTargetSourceIds.length > 0) {
+    lines.push(
+      `  Duplicates Detected    : backup=${plan.duplicateBackupIds.length}, archive=${plan.duplicateTargetArchiveIds.length}, targetSource=${plan.duplicateTargetSourceIds.length}`
+    );
+  }
+  if (plan.missingFromBackupIds.length > 0) {
+    lines.push(`  Missing In Backup      : ${plan.missingFromBackupIds.length}`);
+  }
+  for (const b of plan.blockers) {
+    lines.push(`  [BLOCKER] ${b}`);
+  }
+  for (const w of plan.warnings) {
+    lines.push(`  [WARN] ${w}`);
+  }
+  if (plan.canApply) {
+    lines.push(
+      `  Operator Approval Cmd  : node migrate.js --recover-v24-apply --backup-db=${plan.backupDatabaseName} --confirm-v24-backup-recovery --plan-digest=${plan.planDigest}`
+    );
+  }
+  return lines;
+}
+
+/**
+ * Strictly read-only recovery planner reading from a SEPARATE restored copy of the pre-V24 backup DB
+ * and comparing against the current staging/target DB without mutating either database.
+ */
+export async function planV24RecoveryFromBackup(
+  targetConn: V24SqlQueryable,
+  rawBackupConn: V24SqlQueryable,
+  config: V24BackupSourceConfig
+): Promise<V24BackupRecoveryPlan> {
+  const { backupDb, targetDb } = assertSafeV24BackupSourceConfig(config);
+  const backupConn = createReadOnlyBackupQueryable(rawBackupConn);
+
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  const targetPreReport = await inspectV24ArchiveState(targetConn);
+
+  const [
+    backupCampaignsExists,
+    backupReferralsExists,
+    backupCampColsMeta,
+    backupRefColsMeta,
+    targetCampColsMeta,
+    targetRefColsMeta,
+  ] = await Promise.all([
+    tableExists(backupConn, 'referral_campaigns'),
+    tableExists(backupConn, 'referrals'),
+    readTableColumns(backupConn, 'referral_campaigns'),
+    readTableColumns(backupConn, 'referrals'),
+    targetPreReport.campaigns.tableExists
+      ? readTableColumns(targetConn, 'referral_campaigns')
+      : Promise.resolve({ columns: new Set<string>(), currencyMaxLength: null }),
+    targetPreReport.referrals.tableExists
+      ? readTableColumns(targetConn, 'referrals')
+      : Promise.resolve({ columns: new Set<string>(), currencyMaxLength: null }),
+  ]);
+
+  const backupHasAllCampaignLegacyColumns =
+    backupCampaignsExists &&
+    V24_CAMPAIGN_REQUIRED_LEGACY_COLUMNS.every((col) => backupCampColsMeta.columns.has(col));
+  const backupHasAllReferralLegacyColumns =
+    backupReferralsExists &&
+    V24_REFERRAL_REQUIRED_LEGACY_COLUMNS.every((col) => backupRefColsMeta.columns.has(col));
+
+  if (!backupCampaignsExists) {
+    blockers.push(`Backup database '${backupDb}' is missing table 'referral_campaigns'.`);
+  } else if (!backupHasAllCampaignLegacyColumns) {
+    const missingCols = V24_CAMPAIGN_REQUIRED_LEGACY_COLUMNS.filter(
+      (c) => !backupCampColsMeta.columns.has(c)
+    );
+    blockers.push(
+      `Backup database '${backupDb}' table 'referral_campaigns' is missing V22 legacy column(s): ${missingCols.join(', ')}. Ensure backup is from before V24 column drops.`
+    );
+  }
+
+  if (!backupReferralsExists) {
+    blockers.push(`Backup database '${backupDb}' is missing table 'referrals'.`);
+  } else if (!backupHasAllReferralLegacyColumns) {
+    const missingCols = V24_REFERRAL_REQUIRED_LEGACY_COLUMNS.filter(
+      (c) => !backupRefColsMeta.columns.has(c)
+    );
+    blockers.push(
+      `Backup database '${backupDb}' table 'referrals' is missing V22 legacy column(s): ${missingCols.join(', ')}. Ensure backup is from before V24 column drops.`
+    );
+  }
+
+  if (!targetPreReport.campaigns.tableExists) {
+    blockers.push(`Target database '${targetDb}' is missing table 'referral_campaigns'.`);
+  }
+  if (!targetPreReport.referrals.tableExists) {
+    blockers.push(`Target database '${targetDb}' is missing table 'referrals'.`);
+  }
+
+  // Read existing archive rows & detect any duplicate (source_table, source_id) in target archive
+  const duplicateTargetArchiveIds: V24RecoveryIdEntry[] = [];
+  const targetArchiveCampMap = new Map<string, V24ArchivedRecordRow>();
+  const targetArchiveRefMap = new Map<string, V24ArchivedRecordRow>();
+  if (targetPreReport.archiveTableExists) {
+    const archRows = extractQueryRows(
+      await targetConn.query(
+        `SELECT source_table, source_id, currency, currency_review_status,
+                currency_review_notes,
+                CAST(bonus_amount_rwf AS CHAR) AS bonus_amount_rwf,
+                CAST(min_qualifying_task_reward_rwf AS CHAR) AS min_qualifying_task_reward_rwf
+         FROM ${V24_ARCHIVE_TABLE}
+         WHERE source_table IN ('referral_campaigns', 'referrals')
+         ORDER BY source_table ASC, source_id ASC`
+      )
+    );
+    for (const raw of archRows) {
+      const sourceTable = String(raw.source_table || '') as 'referral_campaigns' | 'referrals';
+      const sourceId = String(raw.source_id || '');
+      const rowCtx = `${sourceTable}#${sourceId}`;
+      const row: V24ArchivedRecordRow = {
+        source_table: sourceTable,
+        source_id: sourceId,
+        currency: normalizeNullableString(raw.currency),
+        currency_review_status: normalizeNullableString(raw.currency_review_status),
+        currency_review_notes: normalizeNullableString(raw.currency_review_notes),
+        bonus_amount_rwf: normalizeExactNullableBigInt(
+          raw.bonus_amount_rwf,
+          `${rowCtx}.bonus_amount_rwf[target_archive]`
+        ),
+        min_qualifying_task_reward_rwf: normalizeExactNullableBigInt(
+          raw.min_qualifying_task_reward_rwf,
+          `${rowCtx}.min_qualifying_task_reward_rwf[target_archive]`
+        ),
+      };
+      const targetMap = sourceTable === 'referral_campaigns' ? targetArchiveCampMap : targetArchiveRefMap;
+      if (targetMap.has(sourceId)) {
+        duplicateTargetArchiveIds.push({ sourceTable, sourceId });
+      } else {
+        targetMap.set(sourceId, row);
+      }
+    }
+  }
+
+  // Read surviving target source rows for conflict detection & duplicate ID detection
+  const duplicateTargetSourceIds: V24RecoveryIdEntry[] = [];
+  const targetSourceCampMap = new Map<string, Record<string, any>>();
+  const targetSourceRefMap = new Map<string, Record<string, any>>();
+
+  const loadTargetSourceMap = async (
+    table: 'referral_campaigns' | 'referrals',
+    cols: Set<string>,
+    destMap: Map<string, Record<string, any>>
+  ) => {
+    if (!cols.has('id')) return;
+    const candidates =
+      table === 'referral_campaigns'
+        ? [
+            'id',
+            'currency',
+            'currency_review_status',
+            'currency_review_notes',
+            'bonus_amount_rwf',
+            'min_qualifying_task_reward_rwf',
+          ]
+        : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf'];
+    const selectCols = candidates.filter((c) => cols.has(c));
+    const rows = extractQueryRows(
+      await targetConn.query(
+        `SELECT ${selectCols.map(formatV24SelectColumn).join(', ')} FROM \`${table}\` ORDER BY id ASC`
+      )
+    );
+    for (const r of rows) {
+      const id = String(r.id ?? '');
+      if (destMap.has(id)) {
+        duplicateTargetSourceIds.push({ sourceTable: table, sourceId: id });
+      } else {
+        destMap.set(id, r);
+      }
+    }
+  };
+
+  if (targetPreReport.campaigns.tableExists) {
+    await loadTargetSourceMap('referral_campaigns', targetCampColsMeta.columns, targetSourceCampMap);
+  }
+  if (targetPreReport.referrals.tableExists) {
+    await loadTargetSourceMap('referrals', targetRefColsMeta.columns, targetSourceRefMap);
+  }
+
+  // Read backup rows (read-only enforced) & detect duplicates
+  const duplicateBackupIds: V24RecoveryIdEntry[] = [];
+  const backupCampMap = new Map<string, V24ArchivedRecordRow>();
+  const backupRefMap = new Map<string, V24ArchivedRecordRow>();
+
+  const loadBackupRows = async (
+    table: 'referral_campaigns' | 'referrals',
+    hasAllCols: boolean,
+    destMap: Map<string, V24ArchivedRecordRow>
+  ): Promise<number> => {
+    if (!hasAllCols) return 0;
+    const selectCols =
+      table === 'referral_campaigns'
+        ? [
+            'id',
+            'currency',
+            'currency_review_status',
+            'currency_review_notes',
+            'bonus_amount_rwf',
+            'min_qualifying_task_reward_rwf',
+          ]
+        : ['id', 'currency', 'currency_review_status', 'currency_review_notes', 'bonus_amount_rwf'];
+    const rows = extractQueryRows(
+      await backupConn.query(
+        `SELECT ${selectCols.map(formatV24SelectColumn).join(', ')} FROM \`${table}\` ORDER BY id ASC`
+      )
+    );
+    for (const raw of rows) {
+      const sourceId = String(raw.id ?? '');
+      const rowCtx = `${table}#${sourceId}`;
+      const normalized: V24ArchivedRecordRow = {
+        source_table: table,
+        source_id: sourceId,
+        currency: normalizeNullableString(raw.currency),
+        currency_review_status: normalizeNullableString(raw.currency_review_status),
+        currency_review_notes: normalizeNullableString(raw.currency_review_notes),
+        bonus_amount_rwf: normalizeExactNullableBigInt(
+          raw.bonus_amount_rwf,
+          `${rowCtx}.bonus_amount_rwf[backup]`
+        ),
+        min_qualifying_task_reward_rwf:
+          table === 'referral_campaigns'
+            ? normalizeExactNullableBigInt(
+                raw.min_qualifying_task_reward_rwf,
+                `${rowCtx}.min_qualifying_task_reward_rwf[backup]`
+              )
+            : null,
+      };
+      if (destMap.has(sourceId)) {
+        duplicateBackupIds.push({ sourceTable: table, sourceId });
+      } else {
+        destMap.set(sourceId, normalized);
+      }
+    }
+    return rows.length;
+  };
+
+  const [backupCampaignsCount, backupReferralsCount] = await Promise.all([
+    loadBackupRows('referral_campaigns', backupHasAllCampaignLegacyColumns, backupCampMap),
+    loadBackupRows('referrals', backupHasAllReferralLegacyColumns, backupRefMap),
+  ]);
+
+  const conflicts: V24ArchiveConflict[] = [...targetPreReport.conflicts];
+  const missingFromBackupIds: V24RecoveryIdEntry[] = [];
+  const extraBackupOnlyIds: V24RecoveryIdEntry[] = [];
+  const campaignsToArchive: V24ArchivedRecordRow[] = [];
+  const referralsToArchive: V24ArchivedRecordRow[] = [];
+
+  const compareTwoArchiveRows = (
+    table: 'referral_campaigns' | 'referrals',
+    sourceId: string,
+    targetArch: V24ArchivedRecordRow,
+    backupRow: V24ArchivedRecordRow
+  ) => {
+    const strCols = ['currency', 'currency_review_status', 'currency_review_notes'] as const;
+    for (const col of strCols) {
+      const a = normalizeNullableString((targetArch as any)[col]);
+      const b = normalizeNullableString((backupRow as any)[col]);
+      if (a !== b) {
+        conflicts.push({
+          sourceTable: table,
+          sourceId,
+          column: col,
+          archivedValue: a,
+          sourceValue: b,
+        });
+      }
+    }
+    const numCols =
+      table === 'referral_campaigns'
+        ? (['bonus_amount_rwf', 'min_qualifying_task_reward_rwf'] as const)
+        : (['bonus_amount_rwf'] as const);
+    for (const col of numCols) {
+      const a = normalizeExactNullableBigInt((targetArch as any)[col], `${table}#${sourceId}.${col}[target_archive]`);
+      const b = normalizeExactNullableBigInt((backupRow as any)[col], `${table}#${sourceId}.${col}[backup]`);
+      if (a !== b) {
+        conflicts.push({
+          sourceTable: table,
+          sourceId,
+          column: col,
+          archivedValue: a,
+          sourceValue: b,
+        });
+      }
+    }
+  };
+
+  const reconcileTable = (
+    table: 'referral_campaigns' | 'referrals',
+    assessment: V24TableArchiveAssessment,
+    targetCols: Set<string>,
+    targetSourceMap: Map<string, Record<string, any>>,
+    targetArchMap: Map<string, V24ArchivedRecordRow>,
+    backupMap: Map<string, V24ArchivedRecordRow>,
+    toArchiveOut: V24ArchivedRecordRow[]
+  ) => {
+    // 1. Check all rows in backup against target archive + surviving target source columns
+    for (const [sourceId, backupRow] of backupMap.entries()) {
+      const existingArch = targetArchMap.get(sourceId);
+      const targetSrc = targetSourceMap.get(sourceId);
+      if (targetSrc) {
+        conflicts.push(...compareSourceAndArchived(table, sourceId, targetCols, targetSrc, backupRow));
+      } else if (!existingArch) {
+        extraBackupOnlyIds.push({ sourceTable: table, sourceId });
+      }
+      if (existingArch) {
+        compareTwoArchiveRows(table, sourceId, existingArch, backupRow);
+      } else {
+        toArchiveOut.push(backupRow);
+      }
+    }
+
+    // 2. Verify every unarchived target row that requires historical evidence exists in backup
+    const requiredTargetIds = targetPreReport.v24RecordedInSchemaMigrations
+      ? assessment.unarchivedLegacyRowIds
+      : assessment.unarchivedRowIds;
+    for (const sourceId of requiredTargetIds) {
+      if (!targetArchMap.has(sourceId) && !backupMap.has(sourceId)) {
+        missingFromBackupIds.push({ sourceTable: table, sourceId });
+      }
+    }
+  };
+
+  if (backupHasAllCampaignLegacyColumns && targetPreReport.campaigns.tableExists) {
+    reconcileTable(
+      'referral_campaigns',
+      targetPreReport.campaigns,
+      targetCampColsMeta.columns,
+      targetSourceCampMap,
+      targetArchiveCampMap,
+      backupCampMap,
+      campaignsToArchive
+    );
+  }
+  if (backupHasAllReferralLegacyColumns && targetPreReport.referrals.tableExists) {
+    reconcileTable(
+      'referrals',
+      targetPreReport.referrals,
+      targetRefColsMeta.columns,
+      targetSourceRefMap,
+      targetArchiveRefMap,
+      backupRefMap,
+      referralsToArchive
+    );
+  }
+
+  if (duplicateBackupIds.length > 0) {
+    blockers.push(
+      `Duplicate primary ID(s) detected in backup database '${backupDb}': ${duplicateBackupIds
+        .slice(0, 5)
+        .map((d) => `${d.sourceTable}#${d.sourceId}`)
+        .join(', ')}.`
+    );
+  }
+  if (duplicateTargetArchiveIds.length > 0) {
+    blockers.push(
+      `Duplicate record(s) detected in target '${V24_ARCHIVE_TABLE}': ${duplicateTargetArchiveIds
+        .slice(0, 5)
+        .map((d) => `${d.sourceTable}#${d.sourceId}`)
+        .join(', ')}.`
+    );
+  }
+  if (duplicateTargetSourceIds.length > 0) {
+    blockers.push(
+      `Duplicate ID(s) detected in target source tables: ${duplicateTargetSourceIds
+        .slice(0, 5)
+        .map((d) => `${d.sourceTable}#${d.sourceId}`)
+        .join(', ')}.`
+    );
+  }
+  if (conflicts.length > 0) {
+    blockers.push(
+      `Conflicting historical values detected between backup/archive/target (${conflicts.length} conflict(s), sample: ${conflicts
+        .slice(0, 5)
+        .map(
+          (c) =>
+            `${c.sourceTable}#${c.sourceId}.${c.column} (existing=${JSON.stringify(c.archivedValue)} vs source/backup=${JSON.stringify(c.sourceValue)})`
+        )
+        .join('; ')}). Refusing to overwrite existing records.`
+    );
+  }
+  if (missingFromBackupIds.length > 0) {
+    blockers.push(
+      `${missingFromBackupIds.length} target row(s) requiring legacy evidence are missing from both '${backupDb}' and '${V24_ARCHIVE_TABLE}' (sample: ${missingFromBackupIds
+        .slice(0, 5)
+        .map((m) => `${m.sourceTable}#${m.sourceId}`)
+        .join(', ')}). Refusing to invent historical records.`
+    );
+  }
+  if (extraBackupOnlyIds.length > 0) {
+    warnings.push(
+      `${extraBackupOnlyIds.length} historical record(s) exist in backup '${backupDb}' and are absent from current target tables; they will be preserved in '${V24_ARCHIVE_TABLE}' without modifying target source tables.`
+    );
+  }
+  if (
+    targetPreReport.classification === 'V24_APPLIED_ARCHIVE_VERIFIED' ||
+    targetPreReport.classification === 'ARCHIVE_COMPLETE_VERIFIED'
+  ) {
+    if (campaignsToArchive.length === 0 && referralsToArchive.length === 0) {
+      warnings.push(
+        `Target database '${targetDb}' is already ${targetPreReport.classification}; no missing rows require recovery.`
+      );
+    }
+  }
+
+  const finalCampaignRows = [...targetArchiveCampMap.values(), ...campaignsToArchive].sort((a, b) =>
+    a.source_id.localeCompare(b.source_id)
+  );
+  const finalReferralRows = [...targetArchiveRefMap.values(), ...referralsToArchive].sort((a, b) =>
+    a.source_id.localeCompare(b.source_id)
+  );
+
+  const expectedFinalCampaignsCount = finalCampaignRows.length;
+  const expectedFinalReferralsCount = finalReferralRows.length;
+  const expectedRecordsDigest = computeV24ArchiveRecordsDigest(finalCampaignRows, finalReferralRows);
+
+  const canApply = blockers.length === 0;
+  const planDigest = computeV24RecoveryPlanDigest({
+    backupDatabaseName: backupDb,
+    targetDatabaseName: targetDb,
+    canApply,
+    campaignsToArchive,
+    referralsToArchive,
+    expectedFinalCampaignsCount,
+    expectedFinalReferralsCount,
+    expectedRecordsDigest,
+    blockers,
+  });
+
+  const planBase: Omit<V24BackupRecoveryPlan, 'summaryLines'> = {
+    mode: 'PLAN',
+    backupDatabaseName: backupDb,
+    targetDatabaseName: targetDb,
+    canApply,
+    requiresExplicitOperatorApproval: true,
+    planDigest,
+    backupReadOnlyEnforced: true,
+    backupHasAllCampaignLegacyColumns,
+    backupHasAllReferralLegacyColumns,
+    backupCampaignsCount,
+    backupReferralsCount,
+    duplicateBackupIds,
+    duplicateTargetArchiveIds,
+    duplicateTargetSourceIds,
+    missingFromBackupIds,
+    extraBackupOnlyIds,
+    conflicts,
+    campaignsToArchive,
+    referralsToArchive,
+    alreadyArchivedCampaignsCount: targetArchiveCampMap.size,
+    alreadyArchivedReferralsCount: targetArchiveRefMap.size,
+    expectedFinalCampaignsCount,
+    expectedFinalReferralsCount,
+    expectedRecordsDigest,
+    targetPreReport,
+    blockers,
+    warnings,
+  };
+
+  return {
+    ...planBase,
+    summaryLines: buildRecoverySummaryLines(planBase),
+  };
+}
+
+/**
+ * Operator-approved recovery from a separate restored backup copy into `targetConn`'s
+ * `referral_legacy_history_archive`. Never touches `backupConn`, never invents rows, never fakes
+ * completion markers, and never runs V24 DROP COLUMN DDL or marks V24 applied in schema_migrations.
+ */
+export async function executeV24RecoveryFromBackup(
+  targetConn: V24SqlQueryable,
+  rawBackupConn: V24SqlQueryable,
+  options: V24BackupRecoveryApplyOptions
+): Promise<V24BackupRecoveryApplyResult> {
+  if (options.approvedByOperator !== true) {
+    const preReport = await inspectV24ArchiveState(targetConn);
+    throw new V24ArchiveError(
+      'V24_ARCHIVE_BACKUP_REQUIRED',
+      '[AURUM-V24-RECOVERY] Refusing backup recovery: explicit operator approval (--confirm-v24-backup-recovery) is required.',
+      preReport
+    );
+  }
+  const providedDigest = String(options.expectedPlanDigest ?? '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(providedDigest)) {
+    const preReport = await inspectV24ArchiveState(targetConn);
+    throw new V24ArchiveError(
+      'V24_ARCHIVE_CERTIFICATION_FAILED',
+      '[AURUM-V24-RECOVERY] Refusing backup recovery: valid 64-character SHA-256 --plan-digest from --recover-v24-plan is required.',
+      preReport
+    );
+  }
+
+  const backupConn = createReadOnlyBackupQueryable(rawBackupConn);
+  const plan = await planV24RecoveryFromBackup(targetConn, backupConn, {
+    backupDatabaseName: options.backupDatabaseName,
+    targetDatabaseName: options.targetDatabaseName,
+    productionDatabaseName: options.productionDatabaseName,
+  });
+
+  if (!plan.canApply) {
+    throw new V24ArchiveError(
+      plan.conflicts.length > 0 ? 'V24_ARCHIVE_CONFLICT' : 'V24_ARCHIVE_BACKUP_REQUIRED',
+      `[AURUM-V24-RECOVERY] Recovery halted due to blocker(s): ${plan.blockers.join(' ')}`,
+      plan.targetPreReport
+    );
+  }
+
+  if (plan.planDigest !== providedDigest) {
+    throw new V24ArchiveError(
+      'V24_ARCHIVE_CERTIFICATION_FAILED',
+      `[AURUM-V24-RECOVERY] Plan digest mismatch: operator approved '${providedDigest}', but fresh inspection computed '${plan.planDigest}'. Re-run --recover-v24-plan and review changes before applying.`,
+      plan.targetPreReport
+    );
+  }
+
+  const createSql = `CREATE TABLE IF NOT EXISTS ${V24_ARCHIVE_TABLE} (
+    source_table VARCHAR(40) NOT NULL,
+    source_id VARCHAR(128) NOT NULL,
+    currency VARCHAR(32) NULL,
+    currency_review_status VARCHAR(64) NULL,
+    currency_review_notes TEXT NULL,
+    bonus_amount_rwf BIGINT NULL,
+    min_qualifying_task_reward_rwf BIGINT NULL,
+    archived_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (source_table, source_id),
+    INDEX idx_referral_legacy_archive_currency (currency),
+    INDEX idx_referral_legacy_archive_review (currency_review_status)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
+
+  let widenedArchiveCurrencyColumn = false;
+  if (!plan.targetPreReport.archiveTableExists) {
+    await targetConn.query(createSql);
+    options.onDdlExecuted?.(createSql, {
+      phase: 'v24_backup_recovery_archive_table',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  } else if (
+    plan.targetPreReport.archiveCurrencyMaxLength !== null &&
+    plan.targetPreReport.archiveCurrencyMaxLength < 32
+  ) {
+    const widenSql = `ALTER TABLE ${V24_ARCHIVE_TABLE} MODIFY COLUMN currency VARCHAR(32) NULL`;
+    await targetConn.query(widenSql);
+    widenedArchiveCurrencyColumn = true;
+    options.onDdlExecuted?.(widenSql, {
+      phase: 'v24_backup_recovery_archive_widen',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  }
+
+  if (
+    plan.campaignsToArchive.length === 0 &&
+    plan.referralsToArchive.length === 0 &&
+    plan.targetPreReport.hasCompleteMarker &&
+    !plan.targetPreReport.hasIncompleteMarker &&
+    plan.targetPreReport.digestVerified === true &&
+    (plan.targetPreReport.classification === 'ARCHIVE_COMPLETE_VERIFIED' ||
+      plan.targetPreReport.classification === 'V24_APPLIED_ARCHIVE_VERIFIED')
+  ) {
+    return {
+      mode: 'APPLY',
+      applied: false,
+      backupDatabaseName: plan.backupDatabaseName,
+      targetDatabaseName: plan.targetDatabaseName,
+      planDigest: plan.planDigest,
+      insertedCampaignRows: 0,
+      insertedReferralRows: 0,
+      widenedArchiveCurrencyColumn,
+      postReport: plan.targetPreReport,
+      summaryLines: [
+        ...plan.summaryLines,
+        `  Result                 : NO_OP (Archive already ${plan.targetPreReport.classification})`,
+      ],
+    };
+  }
+
+  // Remove any stale completion marker and assert explicit INCOMPLETE marker before inserting
+  if (plan.targetPreReport.hasCompleteMarker) {
+    const deleteCompleteSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+    await targetConn.query(deleteCompleteSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_COMPLETE_ID]);
+    options.onDdlExecuted?.(deleteCompleteSql, {
+      phase: 'v24_backup_recovery_marker',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  }
+  if (!plan.targetPreReport.hasIncompleteMarker) {
+    const insertIncompleteSql = `INSERT INTO ${V24_ARCHIVE_TABLE} (
+      source_table, source_id, currency, currency_review_status,
+      currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+    await targetConn.query(insertIncompleteSql, [
+      V24_ARCHIVE_STATE_TABLE,
+      V24_ARCHIVE_INCOMPLETE_ID,
+      'IN_PROGRESS',
+      'PENDING',
+      `V24 backup-copy recovery in progress from '${plan.backupDatabaseName}'`,
+      null,
+      null,
+    ]);
+    options.onDdlExecuted?.(insertIncompleteSql, {
+      phase: 'v24_backup_recovery_marker',
+      version: V24_MIGRATION_VERSION,
+      order: 24,
+    });
+  }
+
+  const insertRecoveredRows = async (rows: V24ArchivedRecordRow[]): Promise<number> => {
+    let count = 0;
+    for (const row of rows) {
+      const insertSql = `INSERT INTO ${V24_ARCHIVE_TABLE} (
+        source_table, source_id, currency, currency_review_status,
+        currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+      await targetConn.query(insertSql, [
+        row.source_table,
+        row.source_id,
+        row.currency,
+        row.currency_review_status,
+        row.currency_review_notes,
+        normalizeExactNullableBigInt(
+          row.bonus_amount_rwf,
+          `${row.source_table}#${row.source_id}.bonus_amount_rwf[apply]`
+        ),
+        row.source_table === 'referral_campaigns'
+          ? normalizeExactNullableBigInt(
+              row.min_qualifying_task_reward_rwf,
+              `${row.source_table}#${row.source_id}.min_qualifying_task_reward_rwf[apply]`
+            )
+          : null,
+      ]);
+      options.onDdlExecuted?.(insertSql, {
+        phase: 'v24_backup_recovery_insert',
+        version: V24_MIGRATION_VERSION,
+        order: 24,
+      });
+      count++;
+    }
+    return count;
+  };
+
+  const insertedCampaignRows = await insertRecoveredRows(plan.campaignsToArchive);
+  const insertedReferralRows = await insertRecoveredRows(plan.referralsToArchive);
+
+  // Re-read archive rows from target DB and verify exact count & cryptographic SHA-256 digest
+  const archiveDataRows = extractQueryRows(
+    await targetConn.query(
+      `SELECT source_table, source_id, currency, currency_review_status,
+              currency_review_notes,
+              CAST(bonus_amount_rwf AS CHAR) AS bonus_amount_rwf,
+              CAST(min_qualifying_task_reward_rwf AS CHAR) AS min_qualifying_task_reward_rwf
+       FROM ${V24_ARCHIVE_TABLE}
+       WHERE source_table IN ('referral_campaigns', 'referrals')
+       ORDER BY source_table ASC, source_id ASC`
+    )
+  ) as V24ArchivedRecordRow[];
+
+  const archivedCamps = archiveDataRows.filter((r) => r.source_table === 'referral_campaigns');
+  const archivedRefs = archiveDataRows.filter((r) => r.source_table === 'referrals');
+  const actualDigest = computeV24ArchiveRecordsDigest(archivedCamps, archivedRefs);
+
+  if (
+    archivedCamps.length !== plan.expectedFinalCampaignsCount ||
+    archivedRefs.length !== plan.expectedFinalReferralsCount ||
+    actualDigest !== plan.expectedRecordsDigest
+  ) {
+    const errReport = await inspectV24ArchiveState(targetConn);
+    throw new V24ArchiveError(
+      'V24_ARCHIVE_CERTIFICATION_FAILED',
+      `[AURUM-V24-RECOVERY] Post-insert archive digest/count verification failed (expected counts=${plan.expectedFinalCampaignsCount}/${plan.expectedFinalReferralsCount}, actual=${archivedCamps.length}/${archivedRefs.length}; expected digest=${plan.expectedRecordsDigest}, actual=${actualDigest}).`,
+      errReport
+    );
+  }
+
+  const certMeta: V24ArchiveCertificationMetadata = {
+    version: 2,
+    campaignsCount: archivedCamps.length,
+    referralsCount: archivedRefs.length,
+    recordsDigest: actualDigest,
+    certifiedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
+  };
+
+  const upsertMarkerSql = `INSERT INTO ${V24_ARCHIVE_TABLE} (
+    source_table, source_id, currency, currency_review_status,
+    currency_review_notes, bonus_amount_rwf, min_qualifying_task_reward_rwf
+  ) VALUES (?, ?, 'CERTIFIED', 'VERIFIED', ?, ?, ?)
+  ON DUPLICATE KEY UPDATE
+    currency = VALUES(currency),
+    currency_review_status = VALUES(currency_review_status),
+    currency_review_notes = VALUES(currency_review_notes),
+    bonus_amount_rwf = VALUES(bonus_amount_rwf),
+    min_qualifying_task_reward_rwf = VALUES(min_qualifying_task_reward_rwf)`;
+
+  await targetConn.query(upsertMarkerSql, [
+    V24_ARCHIVE_STATE_TABLE,
+    V24_ARCHIVE_COMPLETE_ID,
+    JSON.stringify(certMeta),
+    normalizeExactNullableBigInt(certMeta.campaignsCount, 'V24_ARCHIVE_COMPLETE.campaignsCount'),
+    normalizeExactNullableBigInt(certMeta.referralsCount, 'V24_ARCHIVE_COMPLETE.referralsCount'),
+  ]);
+  options.onDdlExecuted?.(upsertMarkerSql, {
+    phase: 'v24_backup_recovery_marker',
+    version: V24_MIGRATION_VERSION,
+    order: 24,
+  });
+
+  const deleteIncompleteSql = `DELETE FROM ${V24_ARCHIVE_TABLE} WHERE source_table = ? AND source_id = ?`;
+  await targetConn.query(deleteIncompleteSql, [V24_ARCHIVE_STATE_TABLE, V24_ARCHIVE_INCOMPLETE_ID]);
+  options.onDdlExecuted?.(deleteIncompleteSql, {
+    phase: 'v24_backup_recovery_marker',
+    version: V24_MIGRATION_VERSION,
+    order: 24,
+  });
+
+  const postReport = await inspectV24ArchiveState(targetConn);
+  const validPostClass =
+    postReport.classification === 'ARCHIVE_COMPLETE_VERIFIED' ||
+    postReport.classification === 'V24_APPLIED_ARCHIVE_VERIFIED';
+  if (
+    !validPostClass ||
+    !postReport.hasCompleteMarker ||
+    postReport.hasIncompleteMarker ||
+    !postReport.certificationMetadata ||
+    postReport.digestVerified !== true ||
+    postReport.conflicts.length > 0
+  ) {
+    throw new V24ArchiveError(
+      'V24_ARCHIVE_CERTIFICATION_FAILED',
+      `[AURUM-V24-RECOVERY] Post-recovery inspection did not reach verified archive certification (${postReport.classification}): ${postReport.reasons.join(' ')}`,
+      postReport
+    );
+  }
+
+  return {
+    mode: 'APPLY',
+    applied: true,
+    backupDatabaseName: plan.backupDatabaseName,
+    targetDatabaseName: plan.targetDatabaseName,
+    planDigest: plan.planDigest,
+    insertedCampaignRows,
+    insertedReferralRows,
+    widenedArchiveCurrencyColumn,
+    postReport,
+    summaryLines: [
+      `V24 Archive Backup Recovery Applied Successfully`,
+      `  Target DB              : ${plan.targetDatabaseName}`,
+      `  Backup Copy DB (RO)    : ${plan.backupDatabaseName}`,
+      `  Plan Approval Digest   : ${plan.planDigest}`,
+      `  Recovered Campaigns    : ${insertedCampaignRows}`,
+      `  Recovered Referrals    : ${insertedReferralRows}`,
+      `  Verified Records SHA256: ${actualDigest}`,
+      `  Post-Recovery State    : ${postReport.classification}`,
+      `  canProceedWithV24Ddl   : ${String(postReport.canProceedWithV24Ddl)}`,
+      `  Next Step              : Run "node migrate.js --status" and "node migrate.js --dry-run" before "node migrate.js --apply".`,
+    ],
   };
 }

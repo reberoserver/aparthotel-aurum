@@ -79,23 +79,67 @@ if (args.includes('--help') || args.includes('-h')) {
       '  node migrate.js --dry-run                  Verify checksums and inspect pending statements without executing SQL',
       '  node migrate.js --apply                    Execute pending migrations sequentially (halts on partial/failed runs)',
       '  node migrate.js --apply --resume-partial   Resume after manual DB verification of an incomplete/failed migration run',
+      '  node migrate.js --recover-v24-plan --backup-db=<db>',
+      '                                             Read-only plan verifying a separate pre-V24 backup copy for V24 archive recovery',
+      '  node migrate.js --recover-v24-apply --backup-db=<db> --confirm-v24-backup-recovery --plan-digest=<sha256>',
+      '                                             Apply operator-approved V24 archive recovery from separate backup copy (never runs V24 DDL)',
     ].join('\n')
   );
   process.exit(0);
 }
 
-const flagSet = new Set(args);
-const resumePartial = flagSet.has('--resume-partial');
-const unknownArgs = args.filter(
-  (a) => !['--status', '--inspect-staging', '--dry-run', '--apply', '--resume-partial'].includes(a)
-);
+const KNOWN_EXACT_FLAGS = new Set([
+  '--status',
+  '--inspect-staging',
+  '--dry-run',
+  '--apply',
+  '--resume-partial',
+  '--recover-v24-plan',
+  '--recover-v24-apply',
+  '--confirm-v24-backup-recovery',
+]);
+
+function readFlagValue(argList, prefix) {
+  for (let i = 0; i < argList.length; i++) {
+    const a = argList[i];
+    if (a.startsWith(prefix + '=')) {
+      return a.slice(prefix.length + 1);
+    }
+    if (a === prefix && i + 1 < argList.length) {
+      return argList[i + 1];
+    }
+  }
+  return '';
+}
+
+const unknownArgs = [];
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (KNOWN_EXACT_FLAGS.has(a)) continue;
+  if (a.startsWith('--backup-db=') || a.startsWith('--plan-digest=')) continue;
+  if ((a === '--backup-db' || a === '--plan-digest') && i + 1 < args.length) {
+    i++;
+    continue;
+  }
+  unknownArgs.push(a);
+}
 if (unknownArgs.length > 0) {
   console.error(`[AURUM-MIGRATE] Unknown argument(s): ${unknownArgs.join(' ')}. Run "node migrate.js --help".`);
   process.exit(1);
 }
 
+const flagSet = new Set(args);
+const resumePartial = flagSet.has('--resume-partial');
+const backupDbArg = readFlagValue(args, '--backup-db');
+const planDigestArg = readFlagValue(args, '--plan-digest');
+const confirmV24BackupRecovery = flagSet.has('--confirm-v24-backup-recovery');
+
 let action = 'status';
-if (flagSet.has('--apply')) {
+if (flagSet.has('--recover-v24-apply')) {
+  action = 'recover-v24-apply';
+} else if (flagSet.has('--recover-v24-plan')) {
+  action = 'recover-v24-plan';
+} else if (flagSet.has('--apply')) {
   action = 'apply';
 } else if (flagSet.has('--dry-run')) {
   action = 'dry-run';
@@ -117,5 +161,14 @@ if (!fs.existsSync(serverBundlePath)) {
 process.env.AURUM_MIGRATE_ACTION = action;
 if (resumePartial) {
   process.env.AURUM_MIGRATE_RESUME_PARTIAL = 'true';
+}
+if (backupDbArg) {
+  process.env.AURUM_V24_BACKUP_DB = backupDbArg;
+}
+if (planDigestArg) {
+  process.env.AURUM_V24_PLAN_DIGEST = planDigestArg;
+}
+if (confirmV24BackupRecovery) {
+  process.env.AURUM_V24_CONFIRM_RECOVERY = 'true';
 }
 require(serverBundlePath);

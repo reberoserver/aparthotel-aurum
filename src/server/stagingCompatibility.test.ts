@@ -146,6 +146,9 @@ test('2. assertSafeStagingTarget & assertReadOnlySql enforce strict read-only st
   assert.doesNotThrow(() => assertReadOnlySql('WITH demo_rows AS (SELECT id FROM tasks WHERE is_demo = 1) SELECT id FROM demo_rows'));
   assert.doesNotThrow(() => assertReadOnlySql('SHOW CREATE TABLE wallets'));
   assert.doesNotThrow(() => assertReadOnlySql("SELECT REPLACE(email, 'a', 'b') FROM users"));
+  assert.doesNotThrow(() => assertReadOnlySql('-- leading comment\nSELECT 1 FROM users # trailing hash comment'));
+  assert.throws(() => assertReadOnlySql('-- safe comment\nSELECT 1; DROP TABLE users'), /Multi-statement/i);
+  assert.throws(() => assertReadOnlySql('SELECT id FROM wallets\nFOR UPDATE'), /Row-locking/i);
 
 });
 
@@ -537,29 +540,47 @@ test('5. Demo fixtures report preserves staging demo items while excluding them 
     assert.equal(report.taskTotalCount, 50);
     assert.equal(report.businessTotalCount, 12);
     assert.equal(report.demoUsersCount, 1);
-    assert.equal(report.isolation.realMarketplaceExcludesDemo, null);
-    assert.equal(report.isolation.demoTasksInRealFeedCount, null);
+    assert.equal(report.isolation.realMarketplaceExcludesDemo, false);
+    assert.equal(report.isolation.demoTasksInRealFeedCount, 50);
+    assert.equal(report.isolation.publicDirectoryExcludesDemo, true);
+    assert.equal(report.isolation.demoBusinessesInPublicFeedCount, 0);
     assert.equal(report.isolation.demoWalletTransactionsCount, 0);
-    assert.equal(report.isolation.demoAccountsBlockedFromFinancialOps, true);
+    assert.equal(report.isolation.demoAccountsBlockedFromFinancialOps, false);
     assert.equal(report.isolation.demoClientDepositsCount, 0);
     assert.equal(report.isolation.demoClientFundingAccountsCount, 0);
     assert.equal(report.isolation.demoReferralPurchaseCommissionsCount, 0);
     assert.equal(report.demoFinancialRecordsCount, 0);
-    assert.equal(report.isolatedFromLiveLedger, null);
+    assert.equal(report.isolatedFromLiveLedger, false);
     assert.equal(report.taskListTruncated, false);
     assert.equal(report.businessListTruncated, false);
+
+    // Live tasks query strictly excludes all 50 demo tasks even before V21 cancellation
+    const liveTasks = await sqliteDb.queryAll<any>(
+      "SELECT id FROM tasks WHERE status = 'PUBLISHED' AND COALESCE(is_demo, 0) = 0"
+    );
+    assert.deepEqual(liveTasks.map((t) => t.id), ['t-live-1']);
+
+    // Simulate V21 deactivation -> fixtures remain preserved read-only while isolation metrics turn clean
+    await sqliteDb.execute(`UPDATE users SET status = 'DEACTIVATED' WHERE COALESCE(is_demo, 0) = 1`);
+    await sqliteDb.execute(`UPDATE tasks SET status = 'CANCELLED', is_demo_enabled = 0 WHERE COALESCE(is_demo, 0) = 1`);
+    await sqliteDb.execute(`UPDATE business_directory SET verification_status = 'ARCHIVED' WHERE COALESCE(is_demo, 0) = 1`);
+
+    const postV21Report = await loadStagingFixturesReport(
+      sqliteDb,
+      evaluateStagingDemoCompatibility(VALID_STAGING_ENV)
+    );
+    assert.equal(postV21Report.taskTotalCount, 50);
+    assert.equal(postV21Report.businessTotalCount, 12);
+    assert.equal(postV21Report.isolation.realMarketplaceExcludesDemo, true);
+    assert.equal(postV21Report.isolation.demoTasksInRealFeedCount, 0);
+    assert.equal(postV21Report.isolation.demoAccountsBlockedFromFinancialOps, true);
+    assert.equal(postV21Report.isolatedFromLiveLedger, true);
 
     const archiveMarker = await sqliteDb.queryOne<any>(
       `SELECT source_id FROM referral_legacy_history_archive
        WHERE source_table = '__ARCHIVE_STATE__' AND source_id = 'V24_ARCHIVE_COMPLETE'`
     );
     assert.equal(archiveMarker?.source_id, 'V24_ARCHIVE_COMPLETE');
-
-    // Live tasks query strictly excludes all 50 demo tasks
-    const liveTasks = await sqliteDb.queryAll<any>(
-      "SELECT id FROM tasks WHERE status = 'PUBLISHED' AND COALESCE(is_demo, 0) = 0"
-    );
-    assert.deepEqual(liveTasks.map((t) => t.id), ['t-live-1']);
 
     // Schema capability introspection on post-024 SQLite tables matches expectations cleanly
     const caps = await getReferralSchemaCapabilities(sqliteDb);

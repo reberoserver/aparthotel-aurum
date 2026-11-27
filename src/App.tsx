@@ -1,13 +1,19 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { User, Wallet, MembershipPlan, TaskCategory, ExternalClient, ClientFundingAccount } from './types.ts';
 import type { PaymentChannelAuditItem } from './config/market.ts';
 import { api, getStoredToken } from './api.ts';
 import { Navbar, AppView } from './components/Navbar.tsx';
 import { Footer } from './components/Footer.tsx';
 import { PublicLanding } from './components/PublicLanding.tsx';
-import { MemberDashboard } from './components/MemberDashboard.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
-import { ClientDashboard } from './components/ClientDashboard.tsx';
+const MemberDashboard = React.lazy(() =>
+  import('./components/MemberDashboard.tsx').then((m) => ({ default: m.MemberDashboard }))
+);
+const AdminDashboard = React.lazy(() =>
+  import('./components/AdminDashboard.tsx').then((m) => ({ default: m.AdminDashboard }))
+);
+const ClientDashboard = React.lazy(() =>
+  import('./components/ClientDashboard.tsx').then((m) => ({ default: m.ClientDashboard }))
+);
 import { AuthModal, AuthModalMode } from './components/AuthModal.tsx';
 import { LegalModal } from './components/LegalModals.tsx';
 import { UnauthorizedAccessView } from './components/rbac/PermissionGate.tsx';
@@ -362,42 +368,52 @@ function AurumShell() {
           />
         )}
 
-        {currentView === 'MEMBER_DASHBOARD' && user && (
-          <MemberDashboard
-            user={user}
-            wallet={wallet}
-            plans={plans}
-            onRefreshUser={refreshUserData}
-            onOpenLegal={setLegalTopic}
-          />
-        )}
-
-        {currentView === 'CLIENT_DASHBOARD' && user && (
-          <ClientDashboard
-            user={user}
-            initialClient={clientProfile}
-            initialFundingAccount={clientFundingAccount}
-            onRefreshUser={refreshUserData}
-          />
-        )}
-
-        {currentView === 'ADMIN_DASHBOARD' && user && (
-          user.canAccessAdmin ? (
-            <AdminDashboard
-              user={user}
-              onRefresh={refreshUserData}
-            />
-          ) : (
-            <div className="max-w-4xl mx-auto px-4 py-12">
-              <UnauthorizedAccessView
-                onBack={() => {
-                  window.location.hash = '';
-                  setCurrentView(resolveDefaultDashboard(user));
-                }}
-              />
+        <Suspense
+          fallback={
+            <div className="min-h-[60vh] flex items-center justify-center text-slate-400">
+              <div className="text-xs font-mono tracking-widest text-amber-300/80 uppercase">
+                {t('common.initializing')}
+              </div>
             </div>
-          )
-        )}
+          }
+        >
+          {currentView === 'MEMBER_DASHBOARD' && user && (
+            <MemberDashboard
+              user={user}
+              wallet={wallet}
+              plans={plans}
+              onRefreshUser={refreshUserData}
+              onOpenLegal={setLegalTopic}
+            />
+          )}
+
+          {currentView === 'CLIENT_DASHBOARD' && user && (
+            <ClientDashboard
+              user={user}
+              initialClient={clientProfile}
+              initialFundingAccount={clientFundingAccount}
+              onRefreshUser={refreshUserData}
+            />
+          )}
+
+          {currentView === 'ADMIN_DASHBOARD' && user && (
+            user.canAccessAdmin ? (
+              <AdminDashboard
+                user={user}
+                onRefresh={refreshUserData}
+              />
+            ) : (
+              <div className="max-w-4xl mx-auto px-4 py-12">
+                <UnauthorizedAccessView
+                  onBack={() => {
+                    window.location.hash = '';
+                    setCurrentView(resolveDefaultDashboard(user));
+                  }}
+                />
+              </div>
+            )
+          )}
+        </Suspense>
       </main>
 
       {/* Professional Fintech Footer */}

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
-import { resolveAllowedHosts, validateViteEnvironment } from './src/server/runtimeConfig.ts';
+import { resolveAllowedHosts, validateViteEnvironment } from './src/server/runtimeConfigCore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,6 +27,36 @@ export default defineConfig(({ command }) => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+      },
+    },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'vendor-lucide',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                priority: 15,
+              },
+              {
+                name: 'locales-admin',
+                test: /src[\\/]i18n[\\/]locales[\\/](admin|analytics|directory|referrals|wallet)/,
+                priority: 12,
+              },
+              {
+                name: 'locales-core',
+                test: /src[\\/]i18n[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
       },
     },
     server: {
