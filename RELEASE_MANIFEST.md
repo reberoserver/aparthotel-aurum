@@ -2,33 +2,40 @@
 
 - **Release Version:** `v1.3.6`
 - **Previous Version:** `v1.3.5`
-- **Release Date:** `2026-11-27`
-- **Latest Schema Migration:** `2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof` (`V1–V25`)
+- **Release Date:** `2026-11-29`
+- **Latest Schema Migration:** `2026.11.29_v26_wallet_credit_approval_mode` (`V1–V26`)
 - **Required Verified Database Version:** `MariaDB 11.4.13`
-- **Verification Mode Used:** `PREPROVISIONED_CPANEL`
+- **Verification Mode Used:** `NOT_EXECUTED` (for V26 live MariaDB verification)
 - **Build Status:** PASSED (`vite build` + `esbuild --platform=node --target=node20 --format=cjs`)
 - **Lint Status:** PASSED (`tsc --noEmit`)
-- **Test Results:** PASSED (339/339 passed, 0 failed, 0 not executed, isolated=true)
-- **Live MariaDB 11.4.13 Verification (`TEST-163` & `verify:mariadb025`):** PASSED on `11.4.13-MariaDB-deb12` (Mode: `PREPROVISIONED_CPANEL`)
+- **Test Results:**
+  - Main Suite (`npm test`): PARTIAL (`338/339` passed, `0` failed, `1` NOT_EXECUTED [`TEST-163`], `isolated=true`)
+  - Manual Credit Approval Mode (`npm run test:credit-approval-mode`): PASSED (`6/6` CAM subtests passed, `0` failed)
+  - Fresh Install Migration (`npm run test:fresh-install`): PASSED (`6/6` passed, `0` failed)
+  - Release Gate (`npm run test:release-gate`): PASSED (`18/18` passed, `0` failed)
+  - Staging Compatibility (`npm run test:staging-compat`): PASSED (`5/5` passed, `0` failed)
+  - Runtime Config (`npm run test:runtime-config`): PASSED (`18/18` passed, `0` failed)
+  - Wallet Security Audit (`npm run test:wallet-audit`): PASSED (`7/7` AUDIT subtests passed, `0` failed)
+- **Live MariaDB 11.4.13 Verification (V26 `2026.11.29_v26_wallet_credit_approval_mode` & `TEST-163`):** `NOT_EXECUTED` (`AURUM_MARIADB_TEST_HOST` is not configured in this environment; prior `2026-11-27` verification on `11.4.13-MariaDB-deb12` covered `V1–V25` only and does not certify `V26`).
 
 ## Summary of Changes
-AURUM v1.3.6: MariaDB 11.4.13 Migration 025 cPanel verification compatibility, explicit Mode A (LOCAL_DISPOSABLE) and Mode B (PREPROVISIONED_CPANEL) safety policy, transactional idempotency & withdrawal reversal proof, and fail-closed release-gate enforcement.
+AURUM v1.3.6 (V26 — `2026.11.29_v26_wallet_credit_approval_mode`): Adds Super Admin-only persistent `WALLET_CREDIT_APPROVAL_MODE` governance (`SINGLE` or `DUAL`, defaulting to `DUAL`) exclusively for queued `MANUAL_CREDIT` adjustments above `WALLET_DUAL_APPROVAL_THRESHOLD_USD_CENTS`, preserving separation of duties (initiating administrator and wallet beneficiary cannot self-approve or self-reject in either `SINGLE` or `DUAL` mode), creation-time `requires_dual_approval` snapshots on pending requests, and independent governance for manual debits, withdrawals, compensating reversals (`WALLET_REVERSAL_REQUIRES_DUAL_APPROVAL`), and company funding, built atop V25 wallet hardening and idempotency proof.
 
 ## Core Runtime & Modified Source Areas
 - Authoritative versioning & metadata: `package.json`, `package-lock.json`, `src/version.ts`, `release-metadata.json`, `CHANGELOG.md`
 - DRC Market Config & Trilingual i18n (FR / EN / LN): `src/config/market.ts`, `src/i18n/LanguageContext.tsx`, `src/i18n/translations.ts`, `src/i18n/locales/*.ts`, `src/server/i18n.ts`
-- Server, RBAC, Referrals, Wallets & Database: `server.ts`, `src/server/routes.ts`, `src/server/referralService.ts`, `src/server/rbacService.ts`, `src/server/rbacCatalog.ts`, `src/server/businessDirectoryService.ts`, `src/server/companyFundingService.ts`, `src/server/walletService.ts`, `src/server/idempotency.ts`, `src/server/db.ts`, `src/server/dbMysql.ts`, `src/server/mariadbTestPolicy.ts`, `src/server/mariadb025Verifier.ts`, `scripts/verifyMariadb025Hardening.ts`, `src/server/seed.ts`, `src/server/tests.ts`, `src/server/rbacTests.ts`, `src/server/bilingualTests.ts`
+- Server, RBAC, Referrals, Wallets & Database: `server.ts`, `src/server/routes.ts`, `src/server/referralService.ts`, `src/server/rbacService.ts`, `src/server/rbacCatalog.ts`, `src/server/businessDirectoryService.ts`, `src/server/companyFundingService.ts`, `src/server/walletService.ts`, `src/server/idempotency.ts`, `src/server/db.ts`, `src/server/dbMysql.ts`, `src/server/mariadbTestPolicy.ts`, `src/server/mariadb025Verifier.ts`, `scripts/verifyMariadb025Hardening.ts`, `src/server/seed.ts`, `src/server/tests.ts`, `src/server/rbacTests.ts`, `src/server/bilingualTests.ts`, `src/server/walletCreditApprovalMode.test.ts`
 - Frontend & Admin Governance: `src/App.tsx`, `src/api.ts`, `src/types.ts`, `src/hooks/usePermissions.ts`, `src/components/rbac/PermissionGate.tsx`, `src/components/AdminSidebarConfig.ts`, `src/components/AdminRolesPermissionsTab.tsx`, `src/components/AdminDashboard.tsx`, `src/components/AdminReferralsTab.tsx`, `src/components/ReferralDashboardSection.tsx`, `src/components/AuthModal.tsx`, `src/components/Navbar.tsx`, `src/components/PublicLanding.tsx`, `src/components/BusinessDirectorySection.tsx`, `src/components/MemberDashboard.tsx`, `src/components/MemberWalletSection.tsx`, `src/components/ClientDashboard.tsx`, `src/components/AdminDirectoryTab.tsx`, `src/components/AdminWalletsTab.tsx`
-- Database Migrations, Pre-Migration Audit & Docs: `db/migrations/011_*.sql` through `db/migrations/025_*.sql`, `db/pre_migration_022_report.sql`, `db/MIGRATION_CHECKSUMS.sha256`, `db/MIGRATION_README.txt`, `DEPLOYMENT_CPANEL.md`
+- Database Migrations, Pre-Migration Audit & Docs: `db/migrations/011_*.sql` through `db/migrations/026_*.sql`, `db/pre_migration_022_report.sql`, `db/MIGRATION_CHECKSUMS.sha256`, `db/MIGRATION_README.txt`, `DEPLOYMENT_CPANEL.md`
 
 ## Release Packages & Checksums
-| Package Filename | Size | SHA-256 Checksum |
+| Package Filename | Status | Notes |
 | --- | --- | --- |
-| `aurum-cpanel-release-v1.3.6.zip` | 4,438,482 bytes | `df4f394282f135f332ca60b783466a6333de84b41b8d20b07b1ce109e6ef9274` |
-| `aurum-development-complete-v1.3.6.zip` | 4,536,925 bytes | `093df3a15256a437f4069f8a454151f17c51a22c6227bc03a252dc26172009c3` |
-| `aurum-db-migrations-v1.3.6.zip` | 72,892 bytes | `ef73b49c262ea247428f2daace3a5b92e6c78f3794b64270fb7ce7a20af40784` |
+| `aurum-cpanel-release-v1.3.6.zip` | `NOT_PACKAGED_FOR_V26` | V26 release archive not built; run `npm run release` after live MariaDB 11.4.13 verification |
+| `aurum-development-complete-v1.3.6.zip` | `NOT_PACKAGED_FOR_V26` | V26 release archive not built; run `npm run release` after live MariaDB 11.4.13 verification |
+| `aurum-db-migrations-v1.3.6.zip` | `NOT_PACKAGED_FOR_V26` | V26 release archive not built; run `npm run release` after live MariaDB 11.4.13 verification |
 
-## Database Migration Checksums (V1–V25)
+## Database Migration Checksums (V1–V26)
 | SQL File | SHA-256 Checksum |
 | --- | --- |
 | `db/mysql_migration.sql` | `2ccfb5532c5cc9b202f17d2058282fa3ae117b62f12362c9e512b639667a3bd2` |
@@ -56,15 +63,16 @@ AURUM v1.3.6: MariaDB 11.4.13 Migration 025 cPanel verification compatibility, e
 | `db/migrations/023_member_deposits_and_wallet_reconciliation.sql` | `6039eb4393af5e380d6c85a0c9f67f411039f8004c8d7fccbf807ef26932558e` |
 | `db/migrations/024_clean_usd_referral_schema.sql` | `9ade1c14811ef76aff728fcd0425d00e332c4b75385e4a6525ff21843119a859` |
 | `db/migrations/025_wallet_hardening_idempotency_and_reversal_proof.sql` | `1d994ff873bae95cc6ff141553320a134b9861fa70837e79c673ded8a1ba0d34` |
+| `db/migrations/026_wallet_credit_approval_mode.sql` | `7177cea786f05b51a2a36ac7da4d040b2ec34f346c2fb776528e4aebea18962b` |
 
 ## Deployment Instructions (Staging / Authorized Production Window)
 1. Back up the MariaDB database (`mysqldump --single-transaction --routines --triggers`) and preserve existing `.env` and `uploads/deposit-evidence/`.
-2. Run `db/pre_migration_022_report.sql` read-only to review RWF/CDF/USD/unknown/conflict counts before applying Migration 022.
+2. Run `db/pre_migration_022_report.sql` read-only to review RWF/CDF/USD/unknown/conflict counts before applying pending migrations.
 3. Stop the Node.js application in cPanel **Setup Node.js App** without deleting it.
-4. Extract `aurum-cpanel-release-v1.3.6.zip` and copy `dist/`, `dist-server/`, `db/`, `app.js`, `migrate.js`, `package.json`, `package-lock.json`, `DEPLOYMENT_CPANEL.md`, `release-metadata.json`, `RELEASE_MANIFEST.md`, and `CHANGELOG.md` (never delete `uploads/`).
+4. Extract the verified release package built after live MariaDB verification and copy `dist/`, `dist-server/`, `db/`, `app.js`, `migrate.js`, `package.json`, `package-lock.json`, `DEPLOYMENT_CPANEL.md`, `release-metadata.json`, `RELEASE_MANIFEST.md`, and `CHANGELOG.md` (never delete `uploads/`).
 5. Activate Node.js 20 virtualenv and run `npm ci --omit=dev`.
 6. Run `node migrate.js --status` and `node migrate.js --dry-run` (read-only), then `node migrate.js --apply` during the maintenance window.
-7. Start the Node.js application and verify `/api/health` returns `"version":"1.3.6"`.
+7. Start the Node.js application and verify `/api/health` returns `"version":"1.3.6"` and `"latestMigration":"2026.11.29_v26_wallet_credit_approval_mode"`.
 
 ## Rollback Instructions
 1. Stop the Node.js application in cPanel.
@@ -73,7 +81,7 @@ AURUM v1.3.6: MariaDB 11.4.13 Migration 025 cPanel verification compatibility, e
 4. Restart the application in cPanel.
 
 ## Known Limitations & Operational Prerequisites
-- Live MariaDB 11.4.13 verification (`TEST-163` and Migration 025 verifier) **PASSED** against `11.4.13-MariaDB-deb12` covering `V1–V25` (25/25 checksums), fresh install + V24 upgrade + interrupted migration recovery, wallet balance/ledger preservation, `VARCHAR(48)` withdrawal status/events, idempotency/concurrency/rollback, and verified cleanup (Mode B (PREPROVISIONED_CPANEL): cleaned objects in 3/3 dedicated test DBs (0 remaining objects; pre-provisioned databases preserved)). Production deployment still requires an authorized maintenance window, a verified `mysqldump` backup, and running `db/pre_migration_022_report.sql` before applying pending migrations.
+- **Live MariaDB 11.4.13 verification (`TEST-163` and Migration 026 execution) was `NOT_EXECUTED`** for `2026.11.29_v26_wallet_credit_approval_mode` (`AURUM_MARIADB_TEST_HOST` was not configured in this environment). Only static DDL/SQLite parity, mocked MariaDB 11.4 plan/fresh/upgrade/interrupted-resume checks, SHA-256 checksum verification (26/26 OK), `tsc --noEmit`, production build, and isolated SQLite tests executed here. Live execution on MariaDB 11.4.13 and running `db/pre_migration_022_report.sql` remain mandatory prerequisites before staging or production deployment.
 - Historical CDF/RWF records, legacy campaign `ref_camp_default`, and any `UNKNOWN`/`REQUIRES_REVIEW`/`CONFLICT_REQUIRES_REVIEW` historical referral records remain preserved untouched and fail closed on new USD approval/disbursement actions until reconciled manually.
 - Demo marketplace, demo navigation, demo accounts, and `ROLE_DEMO_ADMIN` are permanently removed/deactivated (Migrations 021–022).
 - Company Funding 3-way separation of duties requires at least **3 distinct active** `ROLE_FINANCE_ADMIN` / `ROLE_SUPER_ADMIN` accounts in production.

@@ -1470,7 +1470,7 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                   ? Number(r.requires_dual_approval ?? 1) !== 0
                   : true;
               const isBeneficiary = r.user_id === currentUser.id;
-              const isDualSelfLocked = itemRequiresDual && r.requested_by === currentUser.id;
+              const isRequesterSelfLocked = r.requested_by === currentUser.id;
               return (
                 <div
                   key={r.id}
@@ -1519,7 +1519,7 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                         date: formatDateTime(r.created_at),
                       })}
                     </div>
-                    {r.status === 'PENDING_APPROVAL' && !itemRequiresDual && !isBeneficiary && (
+                    {r.status === 'PENDING_APPROVAL' && !itemRequiresDual && !isBeneficiary && !isRequesterSelfLocked && (
                       <div className="text-[11px] text-sky-300">
                         {t('adminWallets.singleCreditCanApproveNote')}
                       </div>
@@ -1532,9 +1532,11 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                         <span className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
                           {t('adminWallets.beneficiaryLockSelf')}
                         </span>
-                      ) : isDualSelfLocked ? (
+                      ) : isRequesterSelfLocked ? (
                         <span className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
-                          {t('adminWallets.dualLockSelf')}
+                          {itemRequiresDual
+                            ? t('adminWallets.dualLockSelf')
+                            : t('adminWallets.singleLockSelf')}
                         </span>
                       ) : (
                         <>

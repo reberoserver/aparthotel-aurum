@@ -1,18 +1,36 @@
 {
   "version": "1.3.6",
   "previousVersion": "1.3.5",
-  "releaseDate": "2026-11-27",
-  "latestMigration": "2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof",
-  "summary": "AURUM v1.3.6: MariaDB 11.4.13 Migration 025 cPanel verification compatibility, explicit Mode A (LOCAL_DISPOSABLE) and Mode B (PREPROVISIONED_CPANEL) safety policy, transactional idempotency & withdrawal reversal proof, and fail-closed release-gate enforcement.",
+  "releaseDate": "2026-11-29",
+  "latestMigration": "2026.11.29_v26_wallet_credit_approval_mode",
+  "summary": "AURUM v1.3.6 (V26): Super Admin WALLET_CREDIT_APPROVAL_MODE (SINGLE/DUAL, default DUAL) exclusively for queued MANUAL_CREDIT requests above threshold with strict requester and beneficiary self-approval prevention, Migration 026 (INSERT IGNORE), and V25 wallet hardening.",
   "buildStatus": "PASSED",
   "lintStatus": "PASSED",
   "testSummary": {
-    "gateStatus": "PASSED",
+    "gateStatus": "PARTIAL_NOT_EXECUTED_MARIADB",
     "total": 339,
-    "passed": 339,
+    "passed": 338,
     "failed": 0,
-    "notExecuted": 0,
+    "notExecuted": 1,
     "isolationVerified": true,
+    "creditApprovalModeSummary": {
+      "total": 6,
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "freshInstallSummary": {
+      "total": 6,
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0
+    },
+    "stagingCompatSummary": {
+      "total": 5,
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0
+    },
     "walletAuditSummary": {
       "total": 7,
       "passed": 7,
@@ -31,57 +49,40 @@
       "failed": 0,
       "skipped": 0
     },
-    "liveMariaDbStatus": "PASSED",
-    "liveMariaDbVerified": true,
-    "liveMariaDbVersion": "11.4.13-MariaDB-deb12",
-    "liveMariaDbMessage": "Executed V1–V25 (including Migration 025) cleanly on live MariaDB 11.4.13-MariaDB-deb12 [verificationMode=PREPROVISIONED_CPANEL]; 25/25 checksums MATCH, V25 status/events VARCHAR(48) verified, 106 FKs verified, idempotency/concurrency/rollback/V24-upgrade/partial-resume verified, cleanupVerified=true (pre-provisioned cPanel DBs cleaned=3/3, remainingObjects=0, databasesStillExist=true, isolationVerified=true, ownershipTrackingComplete=true).",
-    "verificationMode": "PREPROVISIONED_CPANEL",
-    "modeLabel": "Mode B — Pre-provisioned cPanel test databases",
-    "migration025Verification": {
+    "liveMariaDbStatus": "NOT_EXECUTED",
+    "liveMariaDbVerified": false,
+    "liveMariaDbVersion": null,
+    "liveMariaDbMessage": "NOT_EXECUTED for V26 (2026.11.29_v26_wallet_credit_approval_mode): AURUM_MARIADB_TEST_HOST not configured in this environment. Only static SQLite/mocked-MariaDB plan checks and 26/26 SHA-256 migration checksum verification ran. Prior 2026-11-27 11.4.13-MariaDB-deb12 run covered V1-V25 only.",
+    "verificationMode": "NOT_EXECUTED",
+    "modeLabel": "NOT_EXECUTED (Live MariaDB 11.4.13 test credentials not configured)",
+    "migration026Verification": {
+      "overallStatus": "NOT_EXECUTED",
+      "targetMigration": "2026.11.29_v26_wallet_credit_approval_mode",
+      "staticSqlAndMockedRunnerVerified": true,
+      "checksumManifestVerified": true,
+      "checksumCount": 26
+    },
+    "priorV25MariaDbReference": {
       "overallStatus": "PASSED",
       "verificationMode": "PREPROVISIONED_CPANEL",
       "serverVersion": "11.4.13-MariaDB-deb12",
       "targetMigration": "2026.11.25_v25_wallet_hardening_idempotency_and_reversal_proof",
-      "targetDatabases": [
-        "aurum_test_fresh",
-        "aurum_test_upgrade",
-        "aurum_test_interrupt"
-      ],
-      "createdDatabases": [],
-      "droppedDatabases": [],
-      "cleanedDatabases": [
-        "aurum_test_fresh",
-        "aurum_test_upgrade",
-        "aurum_test_interrupt"
-      ],
-      "isolationVerified": true,
-      "ownershipTrackingComplete": true,
-      "preProvisionedDatabasesStillExist": true,
-      "droppedObjectsCount": 219,
-      "remainingObjectsAfterCleanup": {
-        "aurum_test_fresh": 0,
-        "aurum_test_upgrade": 0,
-        "aurum_test_interrupt": 0
-      },
-      "cleanupVerified": true
+      "executedAt": "2026-11-27T18:36:04.962Z",
+      "coversV26": false
     },
-    "timestamp": "2026-11-27T18:36:04.962Z"
+    "timestamp": "2026-11-29T22:26:10.820Z"
   },
   "packages": {
+    "status": "NOT_PACKAGED_FOR_V26",
+    "note": "V26 release ZIP packages have not been generated pending live MariaDB 11.4.13 verification.",
     "cpanel": {
-      "fileName": "aurum-cpanel-release-v1.3.6.zip",
-      "sizeBytes": 4438482,
-      "sha256": "df4f394282f135f332ca60b783466a6333de84b41b8d20b07b1ce109e6ef9274"
+      "fileName": "aurum-cpanel-release-v1.3.6.zip"
     },
     "development": {
-      "fileName": "aurum-development-complete-v1.3.6.zip",
-      "sizeBytes": 4536925,
-      "sha256": "093df3a15256a437f4069f8a454151f17c51a22c6227bc03a252dc26172009c3"
+      "fileName": "aurum-development-complete-v1.3.6.zip"
     },
     "migrations": {
-      "fileName": "aurum-db-migrations-v1.3.6.zip",
-      "sizeBytes": 72892,
-      "sha256": "ef73b49c262ea247428f2daace3a5b92e6c78f3794b64270fb7ce7a20af40784"
+      "fileName": "aurum-db-migrations-v1.3.6.zip"
     }
   },
   "history": [

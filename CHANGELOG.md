@@ -3,9 +3,10 @@
 All notable changes to the AURUM Platform are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) synchronized across `package.json`, `src/version.ts`, `release-metadata.json`, `RELEASE_MANIFEST.md`, and the release ZIP archives.
 
-## [1.3.6] - 2026-11-24
+## [1.3.6] - 2026-11-29 (V26)
 ### Changed
-- AURUM v1.3.6: Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V3, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.
+- **Super Admin Manual Wallet Credit Approval Control (Migration 026 — `2026.11.29_v26_wallet_credit_approval_mode`):** Added persistent `WALLET_CREDIT_APPROVAL_MODE` setting (`SINGLE` or `DUAL`, defaulting to `DUAL` via non-overwriting `INSERT IGNORE`), Super Admin UI & API control (`GET`/`PUT`/`PATCH /api/admin/wallets/settings/credit-approval-mode`), and creation-time `requires_dual_approval` snapshot enforcement in `decideWalletAdjustment()` exclusively for queued `MANUAL_CREDIT` adjustments above `WALLET_DUAL_APPROVAL_THRESHOLD_USD_CENTS`. Enforces strict separation of duties in both `SINGLE` and `DUAL` modes (both the initiating administrator and wallet beneficiary receive HTTP 403 on self-approval/rejection) while keeping manual debits, compensating reversals (`WALLET_REVERSAL_REQUIRES_DUAL_APPROVAL`), withdrawals, and company funding governance independent. Live MariaDB 11.4.13 verification for V26 remains `NOT_EXECUTED` pending test server availability.
+- AURUM v1.3.6 (V25): Wallet final hardening and financial acceptance — Migration 023 deposit event ON DELETE RESTRICT immutability, canonical withdrawal/payout-item deduplication across AURUM_WALLET_RECON_V3, Treasury Reconciliation and analytics, complete manual deposit, payout reversal and balance sheet test verification, and synchronized release artifacts.
 
 ## [1.3.5] - 2026-11-24
 ### Changed

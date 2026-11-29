@@ -262,7 +262,7 @@ test('AURUM Super Admin Single / Dual Manual Wallet Credit Approval Control', as
     assert.equal(Number(w.available_balance), 8500);
   });
 
-  await t.test('CAM-04: SINGLE mode allows one authorized admin (including initiator) to approve queued MANUAL_CREDIT while preserving threshold, beneficiary guard & idempotency', async () => {
+  await t.test('CAM-04: SINGLE mode blocks initiator self-approval (403) and beneficiary self-approval (403) while allowing another authorized admin to approve queued MANUAL_CREDIT', async () => {
     // Super Admin switches WALLET_CREDIT_APPROVAL_MODE -> SINGLE
     const putSingle = await apiCall('PUT', '/admin/wallets/settings/credit-approval-mode', {
       token: superAdmin.token,
@@ -328,27 +328,50 @@ test('AURUM Super Admin Single / Dual Manual Wallet Credit Approval Control', as
     });
     assert.equal(conflictRes.status, 409);
 
-    // Initiating admin CAN approve and post in SINGLE mode
-    const singleApprove = await apiCall('POST', `/admin/wallets/adjustments/${reqId}/decision`, {
+    // Initiating admin MUST receive HTTP 403 when attempting to APPROVE or REJECT own request in SINGLE mode
+    const initiatorSelfApprove = await apiCall('POST', `/admin/wallets/adjustments/${reqId}/decision`, {
       token: financeAdmin1.token,
-      body: { decision: 'APPROVE', notes: 'Single-admin credit verification complete' },
+      body: { decision: 'APPROVE', notes: 'Attempting self-approval in SINGLE mode' },
+    });
+    assert.equal(initiatorSelfApprove.status, 403);
+
+    const initiatorSelfReject = await apiCall('POST', `/admin/wallets/adjustments/${reqId}/decision`, {
+      token: financeAdmin1.token,
+      body: { decision: 'REJECT', notes: 'Attempting self-rejection in SINGLE mode' },
+    });
+    assert.equal(initiatorSelfReject.status, 403);
+
+    // Direct service check also enforces 403 for initiating administrator in SINGLE mode
+    await assert.rejects(
+      () => decideWalletAdjustment(testDb, { id: financeAdmin1.id, roles: ['ROLE_FINANCE_ADMIN'] }, {
+        requestId: reqId,
+        decision: 'APPROVE',
+        notes: 'Direct service self-approve check',
+      }),
+      (err: any) => err?.statusCode === 403
+    );
+
+    // Another authorized administrator (not requester, not beneficiary) CAN approve and post in SINGLE mode
+    const singleApprove = await apiCall('POST', `/admin/wallets/adjustments/${reqId}/decision`, {
+      token: financeAdmin2.token,
+      body: { decision: 'APPROVE', notes: 'Independent single-admin credit verification complete' },
     });
     assert.equal(singleApprove.status, 200);
     assert.equal(singleApprove.data?.decision, 'APPROVED');
     assert.equal(singleApprove.data?.approvalMode, 'SINGLE');
     assert.equal(singleApprove.data?.requiresDualApproval, false);
     assert.equal(singleApprove.data?.request?.requested_by, financeAdmin1.id);
-    assert.equal(singleApprove.data?.request?.approved_by, financeAdmin1.id);
+    assert.equal(singleApprove.data?.request?.approved_by, financeAdmin2.id);
     assert.ok(singleApprove.data?.transaction?.id);
 
     // Repeat decision MUST return 409 and NOT double-post
     const doubleDecide = await apiCall('POST', `/admin/wallets/adjustments/${reqId}/decision`, {
-      token: financeAdmin2.token,
+      token: superAdmin.token,
       body: { decision: 'APPROVE', notes: 'Duplicate approve attempt' },
     });
     assert.equal(doubleDecide.status, 409);
 
-    // Direct function check: wallet beneficiary cannot approve their own credit even if SINGLE mode & wallets.approve
+    // Wallet beneficiary cannot approve their own credit even in SINGLE mode, and initiator cannot self-decide it
     const fin1CreditRes = await apiCall('POST', `/admin/wallets/${financeAdmin1.id}/topup`, {
       token: financeAdmin2.token,
       body: {
@@ -368,9 +391,15 @@ test('AURUM Super Admin Single / Dual Manual Wallet Credit Approval Control', as
       }),
       (err: any) => err?.statusCode === 403
     );
-    // Cleanly reject via financeAdmin2 (single mode permits financeAdmin2 to decide)
-    const rejRes = await apiCall('POST', `/admin/wallets/adjustments/${fin1ReqId}/decision`, {
+    const fin2SelfReject = await apiCall('POST', `/admin/wallets/adjustments/${fin1ReqId}/decision`, {
       token: financeAdmin2.token,
+      body: { decision: 'REJECT', notes: 'Initiator self-reject attempt' },
+    });
+    assert.equal(fin2SelfReject.status, 403);
+
+    // Independent authorized admin (Super Admin) cleanly rejects beneficiary test request
+    const rejRes = await apiCall('POST', `/admin/wallets/adjustments/${fin1ReqId}/decision`, {
+      token: superAdmin.token,
       body: { decision: 'REJECT', notes: 'Cleaning up beneficiary test request' },
     });
     assert.equal(rejRes.status, 200);
@@ -453,13 +482,28 @@ test('AURUM Super Admin Single / Dual Manual Wallet Credit Approval Control', as
       body: { mode: 'DUAL', reason: 'Restore DUAL mode with pending SINGLE request' },
     });
 
-    const singleApproveAfterRestore = await apiCall('POST', `/admin/wallets/adjustments/${singleReqId}/decision`, {
+    // Request retains creation-time requires_dual_approval = 0 and was NOT retroactively posted
+    const preservedSingle = await testDb.queryOne<any>('SELECT * FROM wallet_adjustment_requests WHERE id = ?', [singleReqId]);
+    assert.equal(preservedSingle.status, 'PENDING_APPROVAL');
+    assert.equal(Number(preservedSingle.requires_dual_approval), 0);
+
+    // Initiator STILL receives 403 when attempting to approve preserved SINGLE request
+    const initiatorBlockedAfterRestore = await apiCall('POST', `/admin/wallets/adjustments/${singleReqId}/decision`, {
       token: financeAdmin1.token,
-      body: { decision: 'APPROVE', notes: 'Initiator approves preserved SINGLE request' },
+      body: { decision: 'APPROVE', notes: 'Initiator still blocked in SINGLE mode' },
+    });
+    assert.equal(initiatorBlockedAfterRestore.status, 403);
+
+    // Another authorized admin approves preserved SINGLE request
+    const singleApproveAfterRestore = await apiCall('POST', `/admin/wallets/adjustments/${singleReqId}/decision`, {
+      token: financeAdmin2.token,
+      body: { decision: 'APPROVE', notes: 'Independent admin approves preserved SINGLE request' },
     });
     assert.equal(singleApproveAfterRestore.status, 200);
     assert.equal(singleApproveAfterRestore.data?.approvalMode, 'SINGLE');
     assert.equal(singleApproveAfterRestore.data?.requiresDualApproval, false);
+    assert.equal(singleApproveAfterRestore.data?.request?.requested_by, financeAdmin1.id);
+    assert.equal(singleApproveAfterRestore.data?.request?.approved_by, financeAdmin2.id);
 
     const inv = await verifyWalletLedgerInvariants(memberTarget.id);
     assert.equal(inv.isBalanced, true);

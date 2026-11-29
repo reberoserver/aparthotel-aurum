@@ -1650,10 +1650,12 @@ export async function decideWalletAdjustment(
         : true;
     const approvalMode: WalletCreditApprovalMode = requiresDualApproval ? 'DUAL' : 'SINGLE';
 
-    if (requiresDualApproval && reqRow.requested_by === actor.id) {
+    if (reqRow.requested_by === actor.id) {
       throw Object.assign(
         new Error(
-          'Dual-Control Policy Violation: Initiating administrator cannot approve or reject this high-risk wallet adjustment or reversal.'
+          requiresDualApproval
+            ? 'Dual-Control Policy Violation: Initiating administrator cannot approve or reject this high-risk wallet adjustment or reversal.'
+            : 'Separation of Duties Violation: Initiating administrator cannot approve or reject their own manual wallet credit request even in SINGLE mode. Another authorized administrator must decide.'
         ),
         { statusCode: 403 }
       );
@@ -6060,7 +6062,7 @@ export function createWalletRouter(deps: {
               wallet,
               message: replayRequiresDual
                 ? `Credit request ${queued.adjReq.request_reference} already queued for secondary admin approval.`
-                : `Credit request ${queued.adjReq.request_reference} already queued for single-administrator approval.`,
+                : `Credit request ${queued.adjReq.request_reference} already queued for single-administrator approval by another authorized administrator.`,
             });
           }
 
@@ -6091,7 +6093,7 @@ export function createWalletRouter(deps: {
             wallet,
             message: creditRequiresDualApproval
               ? `Amount exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} single-admin limit. Queued (${queued.adjReq.request_reference}) for secondary administrator approval.`
-              : `Amount exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} direct-post limit. Queued (${queued.adjReq.request_reference}) for single-administrator approval.`,
+              : `Amount exceeds the ${formatCurrency(governance.dualApprovalThresholdRwf, walletCurrency)} direct-post limit. Queued (${queued.adjReq.request_reference}) for single-administrator approval by another authorized administrator.`,
           });
         }
 
