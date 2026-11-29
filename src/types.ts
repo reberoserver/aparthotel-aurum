@@ -1058,6 +1058,8 @@ export interface WalletStatementPreview {
   transactions: WalletTransaction[];
 }
 
+export type WalletCreditApprovalMode = 'SINGLE' | 'DUAL';
+
 export interface WalletAdjustmentRequest {
   id: string;
   request_reference: string;

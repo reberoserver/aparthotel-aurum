@@ -38,11 +38,21 @@ interface AdminWalletsTabProps {
 
 export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, onBanner }) => {
   const { t, tStatus, formatMoney, formatDateTime, formatNumber } = useLanguage();
+  const isSuperAdmin = Boolean(
+    currentUser?.isSuperAdmin ||
+      (Array.isArray(currentUser?.roles) && currentUser.roles.includes('ROLE_SUPER_ADMIN'))
+  );
   const [subTab, setSubTab] = useState<
     'DIRECTORY' | 'DEPOSITS' | 'APPROVALS' | 'WITHDRAWALS' | 'LEDGER' | 'RECONCILIATION' | 'TREASURY'
   >('DIRECTORY');
   const [overview, setOverview] = useState<any>(null);
   const [loading, setLoading] = useState(false);
+
+  // Super Admin Manual Credit Approval Mode Governance
+  const [creditApprovalMode, setCreditApprovalMode] = useState<'SINGLE' | 'DUAL'>('DUAL');
+  const [selectedCreditApprovalMode, setSelectedCreditApprovalMode] = useState<'SINGLE' | 'DUAL'>('DUAL');
+  const [creditModeReason, setCreditModeReason] = useState('');
+  const [creditModeSaving, setCreditModeSaving] = useState(false);
 
   // Search & Selected Member Wallet
   const [searchQuery, setSearchQuery] = useState('');
@@ -143,12 +153,17 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
   const loadOverviewAndSearch = async () => {
     setLoading(true);
     try {
-      const [ov, sr] = await Promise.all([
+      const [ov, sr, modeRes] = await Promise.all([
         api.getAdminWalletsOverview(),
         api.searchAdminWallets({ q: searchQuery.trim() || undefined, status: statusFilter }),
+        isSuperAdmin ? api.getWalletCreditApprovalMode().catch(() => null) : Promise.resolve(null),
       ]);
       setOverview(ov.overview);
       setWalletRows(sr.wallets || []);
+      const resolvedMode =
+        modeRes?.mode === 'SINGLE' || ov.overview?.creditApprovalMode === 'SINGLE' ? 'SINGLE' : 'DUAL';
+      setCreditApprovalMode(resolvedMode);
+      setSelectedCreditApprovalMode(resolvedMode);
     } catch (err: any) {
       onBanner({ type: 'error', text: err.message });
     } finally {
@@ -373,6 +388,28 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
       onBanner({ type: 'error', text: err.message });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSaveCreditApprovalMode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || selectedCreditApprovalMode === creditApprovalMode) return;
+    setCreditModeSaving(true);
+    onBanner(null);
+    try {
+      const res = await api.updateWalletCreditApprovalMode({
+        mode: selectedCreditApprovalMode,
+        reason: creditModeReason.trim() || undefined,
+      });
+      setCreditApprovalMode(res.mode);
+      setSelectedCreditApprovalMode(res.mode);
+      setCreditModeReason('');
+      onBanner({ type: 'success', text: res.message });
+      await loadOverviewAndSearch();
+    } catch (err: any) {
+      onBanner({ type: 'error', text: err.message });
+    } finally {
+      setCreditModeSaving(false);
     }
   };
 
@@ -604,6 +641,95 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
             </span>
           </div>
         </div>
+      )}
+
+      {/* SUPER ADMIN-ONLY MANUAL CREDIT APPROVAL MODE CONTROL */}
+      {isSuperAdmin && (
+        <form
+          onSubmit={handleSaveCreditApprovalMode}
+          className="p-4 rounded-2xl bg-[#101827] border border-amber-500/30 space-y-3 text-xs"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-400" />
+                <span className="font-bold text-white font-display">
+                  {t('adminWallets.creditApprovalModeTitle')}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+                    creditApprovalMode === 'SINGLE'
+                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  }`}
+                >
+                  {creditApprovalMode === 'SINGLE'
+                    ? t('adminWallets.creditApprovalModeBadgeSingle')
+                    : t('adminWallets.creditApprovalModeBadgeDual')}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                {t('adminWallets.creditApprovalModeSub')}
+              </p>
+              {overview && (
+                <div className="text-[11px] font-mono text-slate-300">
+                  {t('adminWallets.creditApprovalModeScopeNote', {
+                    mode: creditApprovalMode,
+                    threshold: formatMoney(overview.dualApprovalThresholdUsdCents || overview.dualApprovalThresholdRwf || 5000, 'USD'),
+                    reversal: overview.reversalRequiresDualApproval ? 'DUAL (ON)' : 'OFF',
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedCreditApprovalMode('DUAL')}
+                className={`px-3 py-1.5 rounded-lg font-semibold border ${
+                  selectedCreditApprovalMode === 'DUAL'
+                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/50'
+                    : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-slate-200'
+                }`}
+              >
+                {t('adminWallets.creditApprovalModeOptionDual')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCreditApprovalMode('SINGLE')}
+                className={`px-3 py-1.5 rounded-lg font-semibold border ${
+                  selectedCreditApprovalMode === 'SINGLE'
+                    ? 'bg-sky-500/20 text-sky-200 border-sky-500/50'
+                    : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-slate-200'
+                }`}
+              >
+                {t('adminWallets.creditApprovalModeOptionSingle')}
+              </button>
+            </div>
+          </div>
+
+          {selectedCreditApprovalMode !== creditApprovalMode && (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1 border-t border-slate-800/80">
+              <input
+                type="text"
+                maxLength={500}
+                value={creditModeReason}
+                onChange={(e) => setCreditModeReason(e.target.value)}
+                placeholder={t('adminWallets.creditApprovalModeReasonPlaceholder')}
+                className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+              />
+              <button
+                type="submit"
+                disabled={creditModeSaving}
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold disabled:opacity-50"
+              >
+                {creditModeSaving
+                  ? t('adminWallets.creditApprovalModeSavingBtn')
+                  : t('adminWallets.creditApprovalModeSaveBtn')}
+              </button>
+            </div>
+          )}
+        </form>
       )}
 
       {/* SUB-NAVIGATION */}
@@ -981,7 +1107,9 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                               <div>{t('adminWallets.reasonLabel')} {topUpReason}</div>
                               {topUpCents > dualThreshold && (
                                 <div className="text-amber-300 font-semibold pt-1">
-                                  {t('adminWallets.thresholdNotice')}
+                                  {overview?.creditApprovalMode === 'SINGLE'
+                                    ? t('adminWallets.thresholdNoticeSingle')
+                                    : t('adminWallets.thresholdNotice')}
                                 </div>
                               )}
                             </div>
@@ -1337,7 +1465,12 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
 
           <div className="space-y-3">
             {adjustments.map((r) => {
-              const isSelf = r.requested_by === currentUser.id;
+              const itemRequiresDual =
+                r.action_type === 'MANUAL_CREDIT'
+                  ? Number(r.requires_dual_approval ?? 1) !== 0
+                  : true;
+              const isBeneficiary = r.user_id === currentUser.id;
+              const isDualSelfLocked = itemRequiresDual && r.requested_by === currentUser.id;
               return (
                 <div
                   key={r.id}
@@ -1348,6 +1481,17 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                       <span className="font-mono font-bold text-amber-300">{r.request_reference}</span>
                       <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-200 text-[10px] font-bold">
                         {tStatus(r.action_type)}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          itemRequiresDual
+                            ? 'bg-slate-800 text-amber-200 border border-amber-500/30'
+                            : 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                        }`}
+                      >
+                        {itemRequiresDual
+                          ? t('adminWallets.adjBadgeDual')
+                          : t('adminWallets.adjBadgeSingle')}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -1375,11 +1519,20 @@ export const AdminWalletsTab: React.FC<AdminWalletsTabProps> = ({ currentUser, o
                         date: formatDateTime(r.created_at),
                       })}
                     </div>
+                    {r.status === 'PENDING_APPROVAL' && !itemRequiresDual && !isBeneficiary && (
+                      <div className="text-[11px] text-sky-300">
+                        {t('adminWallets.singleCreditCanApproveNote')}
+                      </div>
+                    )}
                   </div>
 
                   {r.status === 'PENDING_APPROVAL' && (
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                      {isSelf ? (
+                      {isBeneficiary ? (
+                        <span className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
+                          {t('adminWallets.beneficiaryLockSelf')}
+                        </span>
+                      ) : isDualSelfLocked ? (
                         <span className="px-3 py-2 rounded-lg bg-red-950/60 border border-red-800 text-red-200 text-[11px] font-semibold">
                           {t('adminWallets.dualLockSelf')}
                         </span>
